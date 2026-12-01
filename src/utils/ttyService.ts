@@ -31,6 +31,7 @@ import { findSerialTabByPortId, useAppStore } from '../stores/useAppStore';
 import { trafficStats, type PortTrafficLease } from './trafficStats';
 import { createDecoder } from './lineText';
 import { isFlowRunning } from './flowRuntime';
+import { getPortCapabilities, isRemotePortId } from './portCapabilities';
 
 /** 每端口等待批写的解码字符串队列上限（条）：超过即丢弃最旧（issue #6-10 同款策略）。 */
 export const MAX_TTY_QUEUE = 10_000;
@@ -123,7 +124,9 @@ function sendOrdered(
       appendLineEnding: lineEnding,
       expectedGeneration: useAppStore.getState().ports.find((port) => port.id === portId)?.connectionGeneration,
     });
-    trafficStats.addTx(portId, bytesWritten, lease);
+    if (!isRemotePortId(portId)) {
+      trafficStats.addTx(portId, bytesWritten, lease);
+    }
     return bytesWritten;
   };
   const pending = state.txPending ? state.txPending.then(sendBatch) : sendBatch();
@@ -135,10 +138,18 @@ function sendOrdered(
   return pending;
 }
 
-/** 键盘输入绕过 sendToPort，因此在共享写队列真正启动 I/O 前也要复查流程独占。 */
+/** 键盘输入绕过 sendToPort，因此在共享写队列真正启动 I/O 前也要复查流程独占与端口能力。 */
 function assertKeyboardSendAllowed(portId: string): void {
   if (isFlowRunning(portId)) {
     throw new Error(`Port ${portId} is occupied by an enhanced flow`);
+  }
+  const port = useAppStore.getState().ports.find((item) => item.id === portId);
+  const caps = getPortCapabilities(port);
+  if (caps.isLoaned) {
+    throw new Error(`Port ${portId} is currently loaned`);
+  }
+  if (caps.isRemote && !caps.canWrite) {
+    throw new Error(`Remote port ${portId} does not permit writing`);
   }
 }
 

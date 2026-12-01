@@ -133,7 +133,7 @@ export async function sendToPort(
     return 0;
   }
   const caps = getPortCapabilities(port);
-  if (caps.isRemote && (!caps.canWrite || caps.isLoaned)) {
+  if (caps.isLoaned || (caps.isRemote && !caps.canWrite)) {
     if (!silent) useToastStore.getState().push({
       severity: 'warning',
       messageKey: caps.isLoaned ? 'operationPanel.loanedHint' : 'operationPanel.remoteObserveHint',
@@ -164,6 +164,9 @@ export async function sendToPort(
     }
     const currentPort = useAppStore.getState().ports.find((item) => item.id === portId);
     if (!isSendablePort(currentPort)) throw new Error(`Send blocked: ${portClosedReason(currentPort)}`);
+    const currentCaps = getPortCapabilities(currentPort);
+    if (currentCaps.isLoaned) throw new Error(`Send blocked: port ${portId} is loaned`);
+    if (currentCaps.isRemote && !currentCaps.canWrite) throw new Error(`Send blocked: remote port ${portId} is read-only`);
     if (currentPort.connectionGeneration !== expectedGeneration) {
       throw new Error(`Send blocked: connection changed for ${portId}`);
     }
@@ -184,10 +187,8 @@ export async function sendToPort(
       console.warn('[sendToPort] Send blocked: connection changed before TX', portId);
       return 0;
     }
-    if (caps.isRemote) {
-      const currentCaps = getPortCapabilities(currentPort);
-      if (!currentCaps.canWrite || currentCaps.isLoaned) return 0;
-    }
+    const currentCaps = getPortCapabilities(currentPort);
+    if (currentCaps.isLoaned || (currentCaps.isRemote && !currentCaps.canWrite)) return 0;
   }
   if (!isTty && !caps.isRemote) {
     const prefix = sendPrefix ? `${sendPrefix} ` : '';

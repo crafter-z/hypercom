@@ -348,4 +348,38 @@ describe('executeQuickCommand', () => {
     expect(currentPort()).toEqual(target);
     expect(useOperationStore.getState().baudRate).toBe(9600);
   });
+
+  it('rejects setParams on remote write-only ports and loaned ports without native I/O', async () => {
+    useAppStore.setState({
+      ports: [
+        {
+          id: 'remote::lab::COM1',
+          name: 'COM1 (Lab)',
+          status: 'connected',
+          type: 'remote',
+          remoteRole: 'write',
+          isHidden: false,
+          baudRate: 115200,
+          connectionGeneration: 3,
+        },
+        {
+          ...target,
+          id: 'COM9',
+          name: 'COM9',
+          loan: { leaseId: 'l-1', holder: 'cli', acquiredAtMs: 1, autoReopen: true, connectionBound: true },
+        },
+      ],
+    });
+    await expect(applyCommandParams('remote::lab::COM1', params)).rejects.toThrow('parameter changes');
+    await expect(executeQuickCommand('remote::lab::COM1', params)).resolves.toBe(false);
+    await expect(applyCommandParams('COM9', params)).rejects.toThrow('loaned');
+    await expect(executeQuickCommand('COM9', params)).resolves.toBe(false);
+    await expect(executeQuickCommand('COM9', send)).resolves.toBe(false);
+    expect(serialService.setSerialParams).not.toHaveBeenCalled();
+    expect(sendToPort).not.toHaveBeenCalled();
+
+    const { sendToPort: realSendToPort } = await vi.importActual<typeof import('../hooks/useSerialSend')>('../hooks/useSerialSend');
+    await expect(realSendToPort('COM9', 'AT', false, 'None')).resolves.toBe(0);
+    expect(serialService.sendSerialData).not.toHaveBeenCalled();
+  });
 });

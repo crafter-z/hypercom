@@ -7,6 +7,7 @@ import { runSequential } from '../../utils/sequential';
 import { releaseViewportManager } from '../../utils/terminal/viewportManager';
 import { getTabViewPreference, getPluginViewState, dismissPluginTab } from '../../utils/pluginViewRuntime';
 import { getRxPipeline } from '../../utils/rxPipeline';
+import { getPortCapabilities } from '../../utils/portCapabilities';
 import { ttyService } from '../../utils/ttyService';
 import { timelineCoordinator } from '../../utils/timeline';
 import { closeReplayTab } from '../../utils/replay/replayRuntime';
@@ -95,7 +96,9 @@ const Pane: React.FC<PaneProps> = ({ paneId, tabIds, isFocused, isMultiPane, onF
     const portIds = [...new Set(state.tabs.map(getTabPortId).filter((id): id is string => id !== null))];
     const targets = portIds.filter(id => {
       const port = state.ports.find(item => item.id === id);
-      return port && port.status !== 'connected' && port.status !== 'connecting';
+      if (!port) return false;
+      const caps = getPortCapabilities(port);
+      return caps.canControl && !caps.isLoaned && port.status !== 'connected' && port.status !== 'connecting';
     });
     await runSequential(targets, openPort);
   }, [openPort]);
@@ -103,7 +106,13 @@ const Pane: React.FC<PaneProps> = ({ paneId, tabIds, isFocused, isMultiPane, onF
   const handleDisconnectAllTabs = useCallback(async () => {
     const state = useAppStore.getState();
     const portIds = [...new Set(state.tabs.map(getTabPortId).filter((id): id is string => id !== null))];
-    await runSequential(portIds.filter(id => state.ports.find(port => port.id === id)?.status === 'connected'), closePort);
+    const targets = portIds.filter(id => {
+      const port = state.ports.find(item => item.id === id);
+      if (!port) return false;
+      const caps = getPortCapabilities(port);
+      return caps.canControl && !caps.isLoaned && port.status === 'connected';
+    });
+    await runSequential(targets, closePort);
   }, [closePort]);
 
   // Global Ctrl/Cmd+W close-active-tab delegation: only the pane that owns

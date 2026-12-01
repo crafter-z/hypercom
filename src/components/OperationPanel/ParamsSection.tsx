@@ -56,7 +56,8 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
   const activePortId = useAppStore((s) => getActivePortId(s));
   const activePortIsRemote = activePortType === 'remote' || isRemotePortId(activePortId);
   const canRemoteControl = !activePortIsRemote || activePortRemoteRole === 'control';
-  const canSwitchMode = isPortActive && !activePortIsLoaned && (!activePortIsRemote || activePortRemoteRole === 'write' || activePortRemoteRole === 'control');
+  // V1 remote sessions support TRX only; keep TTY local-only so keyboard/resize/auto-reply stay gated.
+  const canSwitchMode = isPortActive && !activePortIsLoaned && !activePortIsRemote;
   const canConfigureSerial = isPortActive && !activePortIsLoaned && canRemoteControl && (activePortIsReal || activePortIsRemote);
   const setPortMode = useAppStore(s => s.setPortMode);
   const portMode = useAppStore((s) => {

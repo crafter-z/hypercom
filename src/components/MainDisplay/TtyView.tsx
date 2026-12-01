@@ -29,6 +29,7 @@ import { writeClipboardText } from '../../utils/clipboard';
 import { getRxPipeline } from '../../utils/rxPipeline';
 import { clearTerminal } from '../../utils/terminal/viewportManager';
 import { ttyService } from '../../utils/ttyService';
+import { getPortCapabilities } from '../../utils/portCapabilities';
 import { isFlowRunning, useFlowStatus } from '../../utils/flowRuntime';
 import ContextMenu, { type ContextMenuEntry } from '../shared/ContextMenu';
 import ConfirmDialog from '../shared/ConfirmDialog';
@@ -69,6 +70,9 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
   const backgroundImageEnabled = useAppStore((s) => s.config.backgroundImageEnabled);
   const theme = useAppStore((s) => s.config.theme);
   const portStatus = useAppStore((s) => s.ports.find((p) => p.id === portId)?.status ?? 'disconnected');
+  const canControl = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).canControl);
+  const canWrite = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).canWrite);
+  const isLoaned = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).isLoaned);
   const { toggleConnection } = useSerialConnection();
   const flowStatus = useFlowStatus(portId);
   const flowRunning = isFlowRunning(portId);
@@ -85,8 +89,17 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
       notifyError(t('sendSection.flowBusy'));
       return;
     }
-    const status = useAppStore.getState().ports.find((p) => p.id === portId)?.status;
-    if (status !== 'connected') {
+    const port = useAppStore.getState().ports.find((p) => p.id === portId);
+    const caps = getPortCapabilities(port);
+    if (caps.isLoaned) {
+      notifyError(t('operationPanel.loanedHint'));
+      return;
+    }
+    if (!caps.canWrite) {
+      notifyError(t('operationPanel.remoteObserveHint'));
+      return;
+    }
+    if (port?.status !== 'connected') {
       notifyError(t('sendSection.portClosedWarning'));
       return;
     }
@@ -177,6 +190,10 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
       // `ttyService.send` bypasses `sendToPort`, so the shared guard cannot see it.
       if (isFlowRunning(portId)) {
         console.warn('[TtyView] Keystroke dropped: enhanced flow owns port', portId);
+        return;
+      }
+      const caps = getPortCapabilities(useAppStore.getState().ports.find((p) => p.id === portId));
+      if (!caps.canWrite || caps.isLoaned) {
         return;
       }
       ttyService.send(portId, data);
@@ -356,12 +373,12 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
     const hasSelection = !!termRef.current?.hasSelection();
     const items: ContextMenuEntry[] = [
       { label: t('contextMenu.copy'), icon: <Copy size={14} />, disabled: !hasSelection, onClick: handleCopy },
-      { label: t('contextMenu.paste'), icon: <ClipboardPaste size={14} />, disabled: flowRunning || portStatus !== 'connected', onClick: () => { void handlePaste(); } },
+      { label: t('contextMenu.paste'), icon: <ClipboardPaste size={14} />, disabled: flowRunning || portStatus !== 'connected' || !canWrite || isLoaned, onClick: () => { void handlePaste(); } },
       { type: 'separator' },
       { label: t('sendSection.clearButton'), icon: <Trash2 size={14} />, onClick: handleClear },
     ];
     setContextMenu({ x: e.clientX, y: e.clientY, items });
-  }, [t, handleCopy, handlePaste, handleClear, flowRunning, portStatus]);
+  }, [t, handleCopy, handlePaste, handleClear, flowRunning, portStatus, canWrite, isLoaned]);
 
   return (
     <div ref={rootRef} className={`tty-view${hidden ? ' tty-view-hidden' : ''}`}>
@@ -375,7 +392,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
         <button
           type="button"
           className={`btn btn-sm tty-connect-btn${portStatus === 'connected' ? '' : ' btn-primary'}`}
-          disabled={portStatus === 'connecting'}
+          disabled={portStatus === 'connecting' || !canControl || isLoaned}
           onClick={() => { void toggleConnection(portId); }}
         >
           {portStatus === 'connected'
@@ -397,7 +414,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
           <button
             type="button"
             className="icon-btn"
-            disabled={flowRunning || portStatus !== 'connected'}
+            disabled={flowRunning || portStatus !== 'connected' || !canWrite || isLoaned}
             title={t('tty.action.paste')}
             aria-label={t('contextMenu.paste')}
             onClick={() => { void handlePaste(); }}

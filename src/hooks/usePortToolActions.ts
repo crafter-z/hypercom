@@ -6,6 +6,7 @@ import { toolService } from '../services/tauri';
 import { waitForToolOutputListener } from './useToolOutput';
 import { notifyError } from '../stores/useToastStore';
 import { partitionGroupPorts } from '../utils/groupTool';
+import { isRemotePort, isRemotePortId } from '../utils/portCapabilities';
 import type { PortGroup, SerialPort } from '../types';
 
 /**
@@ -47,7 +48,8 @@ export function usePortToolActions() {
   const [groupToolState, setGroupToolState] = useState<GroupToolDialogState | null>(null);
   const runTool = useCallback(async (portId: string) => {
     const port = useAppStore.getState().ports.find(p => p.id === portId);
-    if (toolRunsInFlight.has(portId) || port?.toolRunning || port?.pluginToolRunning) return;
+    if (isRemotePortId(portId) || isRemotePort(port)) return;
+    if (toolRunsInFlight.has(portId) || port?.toolRunning || port?.pluginToolRunning || port?.loan) return;
     const config = useRuleStore.getState().findToolConfigByPort(portId);
     if (!config) {
       // 未配置 → 跳转配置页

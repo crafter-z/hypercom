@@ -303,4 +303,37 @@ describe('file send ownership and asynchronous boundaries', () => {
     await act(async () => { await controls.startFileSend(); });
     expect(serialService.sendFile).toHaveBeenCalledTimes(2);
   });
+
+  it('blocks file sends on remote ports and loaned ports before opening the picker', async () => {
+    useAppStore.setState({
+      ports: [
+        {
+          id: 'remote::lab::COM1',
+          name: 'COM1 (Lab)',
+          status: 'connected',
+          type: 'remote',
+          remoteRole: 'control',
+          isHidden: false,
+          connectionGeneration: 1,
+        },
+        {
+          id: 'COM1',
+          name: 'COM1',
+          status: 'connected',
+          type: 'real',
+          isHidden: false,
+          connectionGeneration: 1,
+          loan: { leaseId: 'l-1', holder: 'cli', acquiredAtMs: 1, autoReopen: true, connectionBound: true },
+        },
+      ],
+    });
+
+    await render('remote::lab::COM1');
+    await act(async () => { await controls.startFileSend(); });
+    await render('COM1');
+    await act(async () => { await controls.startFileSend(); });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(serialService.sendFile).not.toHaveBeenCalled();
+  });
 });

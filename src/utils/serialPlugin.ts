@@ -107,13 +107,24 @@ function pluginPort(port: PluginSerialPort): PluginSerialPort {
 }
 
 function runtimePort(port: PluginSerialPort): SerialPort {
+  const existing = useAppStore.getState().ports.find(item => item.id === port.id);
+  const type = port.type === 'sim' || port.type === 'virtual' || port.type === 'remote'
+    ? port.type
+    : 'real';
   return {
     id: port.id, name: port.name, isHidden: false,
     status: port.status === 'connected' || port.status === 'connecting' || port.status === 'error' ? port.status : 'disconnected',
-    type: port.type === 'sim' || port.type === 'virtual' ? port.type : 'real',
+    type,
     mode: port.mode === 'tty' ? 'tty' : 'trx',
     baudRate: port.baudRate,
     connectionGeneration: port.status === 'connected' ? port.connectionGeneration : undefined,
+    ...(type === 'remote' ? {
+      hostId: existing?.hostId,
+      hostLabel: existing?.hostLabel,
+      remotePortId: existing?.remotePortId,
+      remoteRole: existing?.remoteRole,
+      remoteAllowLoan: existing?.remoteAllowLoan,
+    } : {}),
   };
 }
 

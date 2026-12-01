@@ -510,6 +510,52 @@ describe('ttyService — send (TX path, P0-2 合批)', () => {
     expect(useSystemStore.getState().trafficStats.COM1?.txTotal).toBe(6);
   });
 
+  it('blocks keyboard sends on loaned or remote observe ports and avoids local TX stats for remote ports', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    useAppStore.setState({
+      ports: [
+        {
+          id: 'COM1',
+          name: 'COM1',
+          status: 'connected',
+          type: 'real',
+          mode: 'tty',
+          isHidden: false,
+          loan: { leaseId: 'l-1', holder: 'esptool', acquiredAtMs: 1, autoReopen: true, connectionBound: true },
+        },
+        {
+          id: 'remote::lab::COM2',
+          name: 'COM2 (Lab)',
+          status: 'connected',
+          type: 'remote',
+          remoteRole: 'observe',
+          mode: 'tty',
+          isHidden: false,
+        },
+        {
+          id: 'remote::lab::COM3',
+          name: 'COM3 (Lab)',
+          status: 'connected',
+          type: 'remote',
+          remoteRole: 'write',
+          mode: 'tty',
+          isHidden: false,
+        },
+      ],
+    });
+    vi.mocked(serialService.sendSerialData).mockResolvedValue(4);
+    ttyService.send('COM1', 'loan');
+    ttyService.send('remote::lab::COM2', 'read');
+    ttyService.send('remote::lab::COM3', 'ping');
+    vi.advanceTimersByTime(TX_COALESCE_MS);
+    await drainMicrotasks();
+    expect(vi.mocked(serialService.sendSerialData).mock.calls.map(([a]) => a.portId)).toEqual(['remote::lab::COM3']);
+    trafficStats.flushNow();
+    // Remote TX traffic is accounted via host serial:external-tx, not locally duplicated.
+    expect(useSystemStore.getState().trafficStats['remote::lab::COM3']).toBeUndefined();
+    errorSpy.mockRestore();
+  });
+
   it('logs and swallows send errors (no toast / no throw)', async () => {
     vi.mocked(serialService.sendSerialData).mockRejectedValue(new Error('port closed'));
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});

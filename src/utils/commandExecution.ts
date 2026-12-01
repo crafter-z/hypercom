@@ -6,6 +6,7 @@ import { notifyError, useToastStore } from '../stores/useToastStore';
 import { sendToPort } from '../hooks/useSerialSend';
 import { getCommandStepKind, validateCommandStep } from './commandSteps';
 import { getFlowStatus, isFlowRunning, isSerialTaskRunning, setFlowStatus } from './flowRuntime';
+import { getPortCapabilities } from './portCapabilities';
 import { isSendablePort } from './sendGuard';
 
 /** Shared by cyclic flows and one-shot execution: only change baud, retaining
@@ -17,6 +18,9 @@ export async function applyCommandParams(
 ): Promise<boolean> {
   const port = useAppStore.getState().ports.find(item => item.id === portId);
   if (!isSendablePort(port)) throw new Error(`Port unavailable: ${portId}`);
+  const caps = getPortCapabilities(port);
+  if (caps.isLoaned) throw new Error(`Port is currently loaned: ${portId}`);
+  if (!caps.canControl) throw new Error(`Port does not permit parameter changes: ${portId}`);
   if (getCommandStepKind(command) !== 'setParams' || validateCommandStep(command)) throw new Error('Invalid command baud rate');
   if (!isCurrent()) return false;
   const operation = useOperationStore.getState();
@@ -59,12 +63,17 @@ export async function executeQuickCommand(portId: string, command: SendCommand, 
     return false;
   }
   if (isFlowRunning(portId)) return reject('sendSection.flowBusy');
-  if (!isSendablePort(useAppStore.getState().ports.find(item => item.id === portId))) {
+  const targetPort = useAppStore.getState().ports.find(item => item.id === portId);
+  if (!isSendablePort(targetPort)) {
     return reject('sendSection.portClosedWarning');
   }
+  const caps = getPortCapabilities(targetPort);
+  if (caps.isLoaned) return reject('operationPanel.loanedHint');
   if (getCommandStepKind(command) === 'send') {
+    if (!caps.canWrite) return reject('operationPanel.remoteObserveHint');
     return (await sendData(portId, command.content, command.type === 'hex', command.appendLineEnding)) > 0;
   }
+  if (!caps.canControl) return reject('operationPanel.remoteObserveHint');
 
   const status = {
     portId, runId: `quick-${crypto.randomUUID()}`, name: command.name,
