@@ -16,7 +16,7 @@ use crate::{control, remote_client, serial, AppState};
 fn map_host_error(err: HostError) -> CommandError {
     match err.code.as_str() {
         "invalid_request" | "invalid_invite" | "pin_mismatch" | "unauthorized" | "revoked"
-        | "forbidden" => CommandError::Other(err.to_string()),
+        | "forbidden" | "unknown_client" => CommandError::Other(err.to_string()),
         "profile_io" => CommandError::Io(err.to_string()),
         _ => CommandError::Serial(err.to_string()),
     }
@@ -123,6 +123,16 @@ pub async fn remote_host_revoke_client(
         .revoke_client(&client_id)
         .await
         .map_err(map_host_error)
+}
+
+#[tauri::command]
+pub async fn remote_host_forget_client(
+    client_id: String,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    super::plugin::require_main_window(&window)?;
+    state.control_hub.forget_client(client_id).await.map_err(map_host_error)
 }
 
 #[tauri::command]

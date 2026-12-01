@@ -34,6 +34,54 @@ test('remote observe role receives data and a history gap without enabling write
 });
 
 
+test('settings can delete historical pairings on both sides through a visible confirmation', async ({ page }) => {
+  await page.addInitScript({ content: createTauriMock({
+    config: { language: 'zh-CN' },
+    remoteClients: [{
+      clientId: 'past-client', label: 'Previous client', revoked: false,
+      permissions: { role: 'observe', ports: [], allowLoan: false, devicePlugins: false },
+    }],
+    remoteProfiles: [{
+      id: 'past-host', label: 'Previous host', endpoint: '127.0.0.1:7372', serverId: 's1',
+      certificateSha256: '00', clientId: 'c1', role: 'observe', ports: [],
+      allowLoan: false, devicePlugins: false, status: 'error', error: 'Offline', portCount: 0,
+    }],
+  }) });
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const path = '/src/stores/useSystemStore.ts';
+    const { useSystemStore } = await import(path);
+    useSystemStore.getState().setConfigActiveTab('collaboration');
+    useSystemStore.getState().toggleConfigModal(true);
+  });
+
+  const client = page.locator('.collab-list-row').filter({ hasText: 'Previous client' });
+  await client.getByRole('button', { name: '撤销', exact: true }).click();
+  await page.getByRole('dialog', { name: '撤销客户端权限' }).getByRole('button', { name: '确定' }).click();
+  await expect(client).toContainText('已撤销');
+  await client.getByRole('button', { name: '删除' }).click();
+  const deleteClient = page.getByRole('dialog', { name: '删除客户端记录' });
+  await expect(deleteClient).toContainText('也会撤销其访问权限');
+  await deleteClient.getByRole('button', { name: '取消' }).click();
+  await expect(client).toBeVisible();
+  await client.getByRole('button', { name: '删除' }).click();
+  await deleteClient.getByRole('button', { name: '确定' }).click();
+  await expect(client).toHaveCount(0);
+
+  const host = page.locator('.collab-list-row').filter({ hasText: 'Previous host' });
+  await host.getByRole('button', { name: '删除' }).click();
+  const deleteHost = page.getByRole('dialog', { name: '删除远程主机记录' });
+  await expect(deleteHost).toContainText('不会撤销该主机上的授权');
+  await page.keyboard.press('Escape');
+  await expect(deleteHost).toHaveCount(0);
+  await expect(host).toBeVisible();
+  await host.getByRole('button', { name: '删除' }).click();
+  await deleteHost.getByRole('button', { name: '确定' }).click();
+  await expect(host).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(1);
+});
+
+
 test('remote writes use the host echo exactly once, not an optimistic local echo', async ({ page }) => {
   const portId = 'remote::bench::COM7';
   const generation = 3;

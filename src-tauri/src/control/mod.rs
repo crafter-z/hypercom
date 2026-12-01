@@ -489,12 +489,25 @@ impl ControlHub {
     pub async fn revoke_client(&self, client_id: &str) -> Result<RemoteClientDto, HostError> {
         let authority = self.get_or_open_authority(None).await?;
         let dto = authority.revoke(client_id)?;
-        // Also eagerly release any connection-bound leases belonging to this peer
-        // in case the socket teardown is still draining.
+        self.release_client_leases(client_id).await;
+        Ok(dto)
+    }
+
+    pub async fn forget_client(&self, client_id: String) -> Result<(), HostError> {
+        let authority = self.get_or_open_authority(None).await?;
+        let id = client_id.clone();
+        tokio::task::spawn_blocking(move || authority.forget(&id))
+            .await
+            .map_err(|error| HostError::new("host_unavailable", format!("forget client failed: {error}")))??;
+        self.release_client_leases(&client_id).await;
+        Ok(())
+    }
+
+    async fn release_client_leases(&self, client_id: &str) {
+        // Release even if the socket still has teardown work to drain.
         self.lease_registry
             .release_by_owner_prefix(Some(&self.event_hub), &format!("remote:{client_id}:"))
             .await;
-        Ok(dto)
     }
 
     pub async fn reclaim_loan_local(&self, port_id: &str) -> Result<serial::LeaseRecovery, HostError> {

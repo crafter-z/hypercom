@@ -7,7 +7,7 @@ Tauri 命令按领域分文件；`mod.rs` 汇总导出 `CommandError` 和各领�
 | 文件 | 主要入口 |
 |---|---|
 | `serial.rs` | 端口枚举、打开/关闭、发送、文件发送、串口参数、流控、重连、外部工具和取消文件发送；支持 `PortRef` 本地与 `remote::` 转发 |
-| `control.rs` | 协作状态、活跃租约列表/强制回收、远端 TLS 1.3 宿主启停/邀请/吊销，以及远端客户端配置检验/配对/连接/移除 |
+| `control.rs` | 协作状态、活跃租约列表/强制回收、远端 TLS 1.3 宿主启停/邀请/吊销/删除配对，以及远端客户端配置检验/配对/连接/移除 |
 | `simulation.rs` / `tty_sim.rs` | 开发构建的虚拟端口与 GIT:BASH 模拟终端；入口统一由 `system_cmds::dev_only` 门控 |
 | `config.rs` | `get_config`、`set_config`、会话快照和配置路径；`set_config` 通过 `AppState::apply_runtime_config` 应用运行时设置 |
 | `storage.rs` | 命令集、高亮集、协议模板、预设、工具配置、触发规则、端口分组和端口元数据的 CRUD |

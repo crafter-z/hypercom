@@ -850,6 +850,20 @@ impl Authority {
         Ok(peer.to_dto())
     }
 
+    /// Permanently remove a pairing, invalidating even an already connected peer.
+    /// Persist before changing the live registry so a failed write changes nothing.
+    pub fn forget(&self, id: &str) -> Result<(), HostError> {
+        let mut registry = self.registry.lock().expect("authority registry poisoned");
+        let Some(index) = registry.peers.iter().position(|peer| peer.id() == id) else {
+            return Err(HostError::new("unknown_client", "no such paired client"));
+        };
+        let mut replacement = Self::saved_peers(&registry);
+        replacement.remove(index);
+        self.persist(replacement)?;
+        registry.peers.remove(index).revoke();
+        Ok(())
+    }
+
     pub fn default_state_root() -> io::Result<PathBuf> {
         #[cfg(windows)]
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);

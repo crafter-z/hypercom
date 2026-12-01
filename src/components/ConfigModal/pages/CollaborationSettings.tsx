@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Check, Copy, Globe, KeyRound, Lock, Play, PlugZap, Radio, RefreshCw,
@@ -82,7 +82,8 @@ const CollaborationSettings: React.FC = () => {
   const [inviteTtlSecs, setInviteTtlSecs] = useState(300);
   const [inviteBusy, setInviteBusy] = useState(false);
   const [generatedInvite, setGeneratedInvite] = useState<RemoteInviteDto | null>(null);
-  const [confirmRevokeClient, setConfirmRevokeClient] = useState<RemoteClientDto | null>(null);
+  const [clientDecision, setClientDecision] = useState<{ target: RemoteClientDto; kind: 'revoke' | 'forget' } | null>(null);
+  const [clientActionBusy, setClientActionBusy] = useState(false);
 
   // Card 3: pair remote host + saved profiles
   const [inviteInput, setInviteInput] = useState('');
@@ -94,7 +95,9 @@ const CollaborationSettings: React.FC = () => {
   const [profileBusyId, setProfileBusyId] = useState<string | null>(null);
   const [confirmRemoveProfile, setConfirmRemoveProfile] = useState<RemoteProfileSummaryDto | null>(null);
 
+  const latestLoad = useRef(0);
   const loadAll = useCallback(async () => {
+    const request = ++latestLoad.current;
     setLoading(true);
     try {
       const [collab, remoteClients, remoteProfiles] = await Promise.all([
@@ -102,13 +105,14 @@ const CollaborationSettings: React.FC = () => {
         controlService.remoteHostListClients().catch(() => [] as RemoteClientDto[]),
         controlService.remoteClientListProfiles().catch(() => [] as RemoteProfileSummaryDto[]),
       ]);
+      if (request !== latestLoad.current) return;
       setStatus(collab ?? null);
       setClients(Array.isArray(remoteClients) ? remoteClients : []);
       setProfiles(Array.isArray(remoteProfiles) ? remoteProfiles : []);
     } catch (err) {
-      notifyError(err);
+      if (request === latestLoad.current) notifyError(err);
     } finally {
-      setLoading(false);
+      if (request === latestLoad.current) setLoading(false);
     }
   }, []);
 
@@ -215,16 +219,24 @@ const CollaborationSettings: React.FC = () => {
     }
   };
 
-  const handleRevokeClient = async () => {
-    const target = confirmRevokeClient;
-    setConfirmRevokeClient(null);
-    if (!target) return;
+  const handleClientDecision = async () => {
+    const decision = clientDecision;
+    if (!decision || clientActionBusy) return;
+    setClientDecision(null);
+    setClientActionBusy(true);
     try {
-      await controlService.remoteHostRevokeClient(target.clientId);
-      notifySuccess('collaboration.clients.revokedToast');
+      if (decision.kind === 'forget') {
+        await controlService.remoteHostForgetClient(decision.target.clientId);
+        notifySuccess('collaboration.clients.removedToast');
+      } else {
+        await controlService.remoteHostRevokeClient(decision.target.clientId);
+        notifySuccess('collaboration.clients.revokedToast');
+      }
       await loadAll();
     } catch (err) {
       notifyError(err);
+    } finally {
+      setClientActionBusy(false);
     }
   };
 
@@ -666,15 +678,27 @@ const CollaborationSettings: React.FC = () => {
                       </span>
                     </div>
                   </div>
-                  {!client.revoked && (
+                  <div className="collab-list-actions">
+                    {!client.revoked && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={clientActionBusy}
+                        onClick={() => setClientDecision({ target: client, kind: 'revoke' })}
+                      >
+                        {t('collaboration.clients.revoke')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-danger"
-                      onClick={() => setConfirmRevokeClient(client)}
+                      disabled={clientActionBusy}
+                      onClick={() => setClientDecision({ target: client, kind: 'forget' })}
                     >
-                      {t('collaboration.clients.revoke')}
+                      <Trash2 size={12} />
+                      {t('collaboration.clients.remove')}
                     </button>
-                  )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -853,18 +877,22 @@ const CollaborationSettings: React.FC = () => {
       </section>
 
       <ConfirmDialog
-        open={confirmRevokeClient !== null}
-        title={t('collaboration.clients.revokeTitle')}
-        message={t('collaboration.clients.revokeMessage', { name: confirmRevokeClient?.label ?? '' })}
+        open={clientDecision !== null}
+        portal
+        title={t(clientDecision?.kind === 'forget' ? 'collaboration.clients.removeTitle' : 'collaboration.clients.revokeTitle')}
+        message={t(clientDecision?.kind === 'forget' ? 'collaboration.clients.removeMessage' : 'collaboration.clients.revokeMessage', {
+          name: clientDecision?.target.label ?? '',
+        })}
         confirmLabel={t('confirmDialog.confirm')}
         cancelLabel={t('confirmDialog.cancel')}
         danger
-        onConfirm={() => { void handleRevokeClient(); }}
-        onCancel={() => setConfirmRevokeClient(null)}
+        onConfirm={() => { void handleClientDecision(); }}
+        onCancel={() => setClientDecision(null)}
       />
 
       <ConfirmDialog
         open={confirmRemoveProfile !== null}
+        portal
         title={t('collaboration.profiles.removeTitle')}
         message={t('collaboration.profiles.removeMessage', { name: confirmRemoveProfile?.label ?? '' })}
         confirmLabel={t('confirmDialog.confirm')}

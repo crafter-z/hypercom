@@ -133,6 +133,37 @@ fn durable_profile_uses_same_stable_pin_after_restart_and_revocation_persists() 
 }
 
 #[test]
+fn forgetting_a_pairing_revokes_live_access_and_removes_the_record_after_restart() {
+    let scratch = PrivateScratch::new();
+    let auth = open_authority(&scratch);
+    let pair = |label: &str| {
+        let invite = auth.invite(label.into(), permission(RemoteRole::Observe, false), None).unwrap();
+        auth.pair(&invite.code).unwrap()
+    };
+    let active = pair("connected");
+    let revoked = pair("old record");
+    let retained = pair("other client");
+    let peer = auth.authenticate(&active.client_id, &active.token).unwrap();
+    let mut signal = peer.revoked();
+    signal.borrow_and_update();
+    auth.revoke(&revoked.client_id).unwrap();
+    auth.forget(&revoked.client_id).unwrap();
+    auth.forget(&active.client_id).unwrap();
+    assert!(signal.has_changed().unwrap());
+    assert!(peer.is_revoked());
+    assert_eq!(err_code(auth.forget(&active.client_id)), "unknown_client");
+    assert_eq!(auth.list()[0].client_id, retained.client_id);
+    drop(auth);
+
+    let auth = open_authority(&scratch);
+    assert_eq!(auth.list().len(), 1);
+    assert!(auth.authenticate(&retained.client_id, &retained.token).is_ok());
+    for deleted in [active, revoked] {
+        assert_eq!(err_code(auth.authenticate(&deleted.client_id, &deleted.token)), "unauthorized");
+    }
+}
+
+#[test]
 fn acl_and_allow_loan_enforced_per_port_and_role() {
     let scratch = PrivateScratch::new();
     let auth = open_authority(&scratch);

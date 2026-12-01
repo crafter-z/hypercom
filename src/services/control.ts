@@ -234,6 +234,9 @@ export const controlService = {
   remoteHostRevokeClient: (clientId: string): Promise<RemoteClientDto> =>
     invoke<RemoteClientDto>('remote_host_revoke_client', { clientId }),
 
+  remoteHostForgetClient: (clientId: string): Promise<void> =>
+    invoke<void>('remote_host_forget_client', { clientId }),
+
   remoteClientInspectInvite: (inviteJson: string): Promise<InvitePreviewDto> =>
     invoke<InvitePreviewDto>('remote_client_inspect_invite', { inviteJson }),
 

@@ -1,4 +1,8 @@
 /* Confirmation dialog for mass / destructive workspace actions. */
+.modal-overlay.confirm-dialog-portal {
+  z-index: 4900;
+}
+
 .confirm-dialog {
   min-width: 340px;
   max-width: min(460px, 92vw);

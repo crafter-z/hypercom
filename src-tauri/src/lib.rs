@@ -784,6 +784,7 @@ pub fn run() {
             commands::remote_host_create_invite,
             commands::remote_host_list_clients,
             commands::remote_host_revoke_client,
+            commands::remote_host_forget_client,
             commands::remote_client_inspect_invite,
             commands::remote_client_pair,
             commands::remote_client_list_profiles,
