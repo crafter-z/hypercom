@@ -15,6 +15,8 @@ pub const MAX_EXPECT_BYTES: usize = 4096;
 pub const MAX_EXPECT_MS: u64 = 60_000;
 pub const MAX_POLL_MS: u64 = 1000;
 pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 512 * 1024;
+pub const MAX_LOG_READ_BYTES: usize = 512 * 1024;
+pub const MAX_SERIAL_FILE_CHUNK_BYTES: usize = 1024 * 1024;
 
 const REMOTE_PREFIX: &str = "remote::";
 
@@ -393,6 +395,77 @@ pub struct RemoteViewEventPageDto {
     pub events: Vec<RemoteViewEventDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSnapshotDto {
+    pub config_path: String,
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigEntityMutationDto {
+    pub kind: String,
+    pub id: String,
+    pub revision: u64,
+    pub item: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigEntityDeleteDto {
+    pub kind: String,
+    pub id: String,
+    pub revision: u64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFileInfoDto {
+    pub path: String,
+    pub rel_path: String,
+    pub port_id: String,
+    pub created_at: i64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogReadResultDto {
+    pub path: String,
+    pub rel_path: String,
+    pub port_id: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub eof: bool,
+    pub data_base64: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagLogResultDto {
+    pub path: String,
+    pub enabled: bool,
+    pub lines_requested: usize,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialFileTransferDto {
+    pub transfer_id: String,
+    pub port_id: String,
+    pub state: String,
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplyEnvelope {
@@ -657,6 +730,93 @@ pub enum ControlCommand {
     },
     CloseRemotePluginView {
         remote_instance_id: String,
+    },
+    GetConfig,
+    PatchConfig {
+        patch: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_all: Option<bool>,
+    },
+    UpsertConfigEntity {
+        kind: String,
+        item: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    DeleteConfigEntity {
+        kind: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    ListLogFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_id: Option<String>,
+    },
+    ReadLogFile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    StartLogging {
+        port_id: String,
+    },
+    StopLogging {
+        port_id: String,
+    },
+    ReadDiagLog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    ClearDiagLog,
+    StartSerialFileSend {
+        port_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_size: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_generation: Option<u64>,
+    },
+    PollSerialFileSend {
+        port_id: String,
+        transfer_id: String,
+        #[serde(default)]
+        wait_ms: u64,
+    },
+    CancelSerialFileSend {
+        port_id: String,
+        transfer_id: String,
+    },
+    SetSimulation {
+        enabled: bool,
+    },
+    GetWorkspaceState,
+    FocusPortTab {
+        port_id: String,
+        #[serde(default)]
+        open_if_missing: bool,
+    },
+    StartCommandSet {
+        set_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_id: Option<String>,
+    },
+    StopCyclicSend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_id: Option<String>,
     },
 }
 
@@ -1117,5 +1277,81 @@ mod tests {
             .unwrap(),
             event_page
         );
+    }
+
+    #[test]
+    fn host_config_log_filesend_and_ui_commands_roundtrip() {
+        let commands = vec![
+            ControlCommand::GetConfig,
+            ControlCommand::PatchConfig {
+                patch: serde_json::json!({ "language": "en-US", "terminalFontSize": 16 }),
+                expected_revision: Some(4),
+                replace_all: Some(false),
+            },
+            ControlCommand::UpsertConfigEntity {
+                kind: "triggerRules".into(),
+                item: serde_json::json!({ "id": "t1", "name": "ok" }),
+                expected_revision: None,
+            },
+            ControlCommand::DeleteConfigEntity {
+                kind: "triggerRules".into(),
+                id: "t1".into(),
+                expected_revision: Some(5),
+            },
+            ControlCommand::ListLogFiles {
+                port_id: Some("COM3".into()),
+            },
+            ControlCommand::ReadLogFile {
+                target: Some("remote::lab".into()),
+                path: "2026-12-01/COM3.log".into(),
+                offset: Some(1024),
+                tail_bytes: None,
+                max_bytes: Some(8192),
+            },
+            ControlCommand::StartLogging {
+                port_id: "COM3".into(),
+            },
+            ControlCommand::StopLogging {
+                port_id: "COM3".into(),
+            },
+            ControlCommand::ReadDiagLog { limit: Some(500) },
+            ControlCommand::ClearDiagLog,
+            ControlCommand::StartSerialFileSend {
+                port_id: "COM3".into(),
+                file_path: None,
+                artifact_id: Some("art-1".into()),
+                chunk_size: Some(16384),
+                delay_ms: Some(10),
+                expected_generation: Some(2),
+            },
+            ControlCommand::PollSerialFileSend {
+                port_id: "COM3".into(),
+                transfer_id: "tx-1".into(),
+                wait_ms: 500,
+            },
+            ControlCommand::CancelSerialFileSend {
+                port_id: "COM3".into(),
+                transfer_id: "tx-1".into(),
+            },
+            ControlCommand::SetSimulation { enabled: true },
+            ControlCommand::GetWorkspaceState,
+            ControlCommand::FocusPortTab {
+                port_id: "COM3".into(),
+                open_if_missing: true,
+            },
+            ControlCommand::StartCommandSet {
+                set_id: "set-1".into(),
+                port_id: Some("COM3".into()),
+            },
+            ControlCommand::StopCyclicSend {
+                port_id: Some("COM3".into()),
+            },
+        ];
+
+        for cmd in commands {
+            let encoded = FrameEnvelope::encode(&cmd).unwrap();
+            let decoded: ControlCommand = FrameEnvelope::decode(&encoded).unwrap();
+            assert_eq!(decoded, cmd);
+        }
     }
 }
