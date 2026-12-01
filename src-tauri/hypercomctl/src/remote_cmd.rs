@@ -291,7 +291,7 @@ fn read_invite(invite_file: Option<&str>) -> Result<RemoteInvite, Failure> {
     Ok(parsed?)
 }
 
-fn redacted_profile_json(name: &str, profile: &RemoteProfile) -> Value {
+pub(crate) fn redacted_profile_json(name: &str, profile: &RemoteProfile) -> Value {
     json!({
         "profile": name,
         "endpoint": profile.endpoint,

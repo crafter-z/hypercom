@@ -1,6 +1,7 @@
 mod args;
 mod doctor;
 mod env_path;
+mod host_cmd;
 mod loan_cmd;
 mod mcp;
 mod plugin_cmd;
@@ -307,6 +308,23 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
         Action::Artifact(artifact_action) => {
             plugin_cmd::execute_artifact(&target, format, artifact_action, out).await?;
             Ok(0)
+        }
+        Action::Config(config_action) => {
+            host_cmd::execute_config(&target, format, config_action, out).await
+        }
+        Action::Logs(logs_action) => {
+            host_cmd::execute_logs(&target, format, logs_action, out).await
+        }
+        Action::Diag(diag_action) => {
+            host_cmd::execute_diag(&target, format, diag_action, out).await
+        }
+        Action::SendFile(send_file_action) => {
+            host_cmd::execute_send_file(&target, format, send_file_action, out).await
+        }
+        Action::Sim { enabled } => host_cmd::execute_sim(&target, format, enabled, out).await,
+        Action::Ui(ui_action) => host_cmd::execute_ui(&target, format, ui_action, out).await,
+        Action::CmdSet(flow_action) => {
+            host_cmd::execute_flow(&target, format, flow_action, out).await
         }
         Action::Remote(remote_action) => {
             remote_cmd::execute(&target, format, remote_action, out).await?;

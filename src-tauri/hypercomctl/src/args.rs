@@ -1,5 +1,6 @@
 use hypercom_protocol::{
-    RemoteRole, SerialParamsDto, DEFAULT_ENDPOINT, MAX_EXPECT_BYTES, MAX_EXPECT_MS, MAX_WRITE_BYTES,
+    RemoteRole, SerialParamsDto, DEFAULT_ENDPOINT, MAX_EXPECT_BYTES, MAX_EXPECT_MS,
+    MAX_LOG_READ_BYTES, MAX_SERIAL_FILE_CHUNK_BYTES, MAX_WRITE_BYTES,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -55,6 +56,20 @@ Commands:
                            Cancel a running plugin job
   artifact upload <FILE_PATH> [--target local|remote::<PROFILE>] [--name NAME] [--ttl 30m]
                            Stream a local file to the host as an artifact for plugin tools
+  config get | patch | set-entity | delete-entity
+                           Read or patch HyperCom config.json & entities (sendCommandSets, triggerRules, highlightRuleSets, portPresets, portGroups, portMeta, etc.)
+  logs list [<PORT>] | read <PATH> | start <PORT> | stop <PORT>
+                           List/read disk serial logs or start/stop port log recording
+  diag read [--limit N] | clear
+                           Read or clear HyperCom diagnostic log
+  send-file <PORT> (--file PATH | --artifact ID) [--chunk-size N] [--delay DUR] [--generation N] [--wait]
+  send-file status <PORT> <TRANSFER_ID> | cancel <PORT> <TRANSFER_ID>
+                           Streamed serial file transfer (supports files > 64 KiB)
+  sim on|off               Toggle development simulation ports (SIM:Loopback)
+  ui state | focus <PORT> [--open]
+                           Inspect or focus tabs in the live HyperCom workspace
+  cmdset run <SET_ID> [--port PORT] | stop [<PORT>]
+                           Start a saved command set (one-shot or cyclic) or stop cyclic send
   remote status|start|stop|invite|clients|revoke|pair|profiles|check|forget
                            Manage remote TLS 1.3 host listener and paired client profiles
                            (remote invite supports [--device-plugins])
@@ -187,6 +202,87 @@ pub enum ArtifactAction {
         name: Option<String>,
         ttl_ms: Option<u64>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigAction {
+    Get,
+    Patch {
+        json_str: Option<String>,
+        file_path: Option<String>,
+        expected_revision: Option<u64>,
+        replace_all: bool,
+    },
+    SetEntity {
+        kind: String,
+        json_str: Option<String>,
+        file_path: Option<String>,
+        expected_revision: Option<u64>,
+    },
+    DeleteEntity {
+        kind: String,
+        id: String,
+        expected_revision: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogsAction {
+    List {
+        port: Option<String>,
+    },
+    Read {
+        target: Option<String>,
+        path: String,
+        offset: Option<u64>,
+        tail_bytes: Option<u64>,
+        max_bytes: Option<usize>,
+    },
+    Start {
+        port: String,
+    },
+    Stop {
+        port: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagAction {
+    Read { limit: Option<usize> },
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendFileAction {
+    Start {
+        port: String,
+        file_path: Option<String>,
+        artifact_id: Option<String>,
+        chunk_size: Option<usize>,
+        delay_ms: Option<u64>,
+        expected_generation: Option<u64>,
+        wait: bool,
+    },
+    Status {
+        port: String,
+        transfer_id: String,
+    },
+    Cancel {
+        port: String,
+        transfer_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    State,
+    Focus { port: String, open_if_missing: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowAction {
+    Run { set_id: String, port: Option<String> },
+    Stop { port: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +423,13 @@ pub enum Action {
     Loan(LoanAction),
     Plugin(PluginAction),
     Artifact(ArtifactAction),
+    Config(ConfigAction),
+    Logs(LogsAction),
+    Diag(DiagAction),
+    SendFile(SendFileAction),
+    Sim { enabled: bool },
+    Ui(UiAction),
+    CmdSet(FlowAction),
     Remote(RemoteAction),
     Mcp,
     McpConfig {
@@ -396,6 +499,14 @@ const VALUE_OPTIONS: &[&str] = &[
     "name",
     "client",
     "dir",
+    "json",
+    "revision",
+    "offset",
+    "tail",
+    "max-bytes",
+    "limit",
+    "chunk-size",
+    "delay",
 ];
 
 const FLAG_OPTIONS: &[&str] = &[
@@ -408,6 +519,8 @@ const FLAG_OPTIONS: &[&str] = &[
     "stdin",
     "include-bin",
     "abs-path",
+    "replace",
+    "open",
 ];
 
 pub fn detect_format_hint(args: &[String]) -> Format {
@@ -708,6 +821,22 @@ pub fn parse_with_env(
             let artifact_action = parse_artifact(rest, &mut opts)?;
             Action::Artifact(artifact_action)
         }
+        ["config", "help"] => Action::Help,
+        ["config", rest @ ..] => Action::Config(parse_config(rest, &mut opts, &mut flags)?),
+        ["logs", "help"] => Action::Help,
+        ["logs", rest @ ..] => Action::Logs(parse_logs(rest, &mut opts)?),
+        ["diag", "help"] => Action::Help,
+        ["diag", rest @ ..] => Action::Diag(parse_diag(rest, &mut opts)?),
+        ["send-file", "help"] => Action::Help,
+        ["send-file", rest @ ..] => {
+            Action::SendFile(parse_send_file(rest, &mut opts, &mut flags)?)
+        }
+        ["sim", "on"] => Action::Sim { enabled: true },
+        ["sim", "off"] => Action::Sim { enabled: false },
+        ["ui", "help"] => Action::Help,
+        ["ui", rest @ ..] => Action::Ui(parse_ui(rest, &mut flags)?),
+        ["cmdset", "help"] => Action::Help,
+        ["cmdset", rest @ ..] => Action::CmdSet(parse_cmdset(rest, &mut opts)?),
         ["remote", "help"] => Action::Help,
         ["remote", rest @ ..] => {
             if global_profile_opt.is_some()
@@ -1273,6 +1402,189 @@ fn parse_remote(
             "usage: hypercomctl remote (status|start|stop|invite|clients|revoke|pair|profiles|check|forget)"
                 .into(),
         ),
+    }
+}
+
+fn parse_config(
+    rest: &[&str],
+    opts: &mut BTreeMap<String, Vec<String>>,
+    flags: &mut BTreeMap<String, usize>,
+) -> Result<ConfigAction, String> {
+    match rest {
+        ["get"] => Ok(ConfigAction::Get),
+        ["patch"] => {
+            let json_str = take_single_opt(opts, "json")?;
+            let file_path = take_single_opt(opts, "file")?;
+            if json_str.is_some() == file_path.is_some() {
+                return Err("config patch requires exactly one of --json or --file".into());
+            }
+            let expected_revision = take_u64_opt(opts, "revision", 0, u64::MAX)?;
+            let replace_all = take_flag(flags, "replace")?;
+            Ok(ConfigAction::Patch {
+                json_str,
+                file_path,
+                expected_revision,
+                replace_all,
+            })
+        }
+        ["set-entity", kind] => {
+            let kind = non_empty_value(kind, "<KIND>")?;
+            let json_str = take_single_opt(opts, "json")?;
+            let file_path = take_single_opt(opts, "file")?;
+            if json_str.is_some() == file_path.is_some() {
+                return Err("config set-entity requires exactly one of --json or --file".into());
+            }
+            let expected_revision = take_u64_opt(opts, "revision", 0, u64::MAX)?;
+            Ok(ConfigAction::SetEntity {
+                kind,
+                json_str,
+                file_path,
+                expected_revision,
+            })
+        }
+        ["delete-entity", kind, id] => {
+            let kind = non_empty_value(kind, "<KIND>")?;
+            let id = non_empty_value(id, "<ID>")?;
+            let expected_revision = take_u64_opt(opts, "revision", 0, u64::MAX)?;
+            Ok(ConfigAction::DeleteEntity {
+                kind,
+                id,
+                expected_revision,
+            })
+        }
+        _ => Err(
+            "usage: hypercomctl config (get | patch (--json JSON | --file PATH) [--revision N] [--replace] | set-entity <KIND> (--json JSON | --file PATH) [--revision N] | delete-entity <KIND> <ID> [--revision N])"
+                .into(),
+        ),
+    }
+}
+
+fn parse_logs(
+    rest: &[&str],
+    opts: &mut BTreeMap<String, Vec<String>>,
+) -> Result<LogsAction, String> {
+    match rest {
+        ["list"] => Ok(LogsAction::List { port: None }),
+        ["list", port] => Ok(LogsAction::List {
+            port: Some(non_empty_port(port)?),
+        }),
+        ["read", path] => {
+            let path = non_empty_value(path, "<PATH>")?;
+            let target = take_non_empty_opt(opts, "target")?;
+            let offset = take_u64_opt(opts, "offset", 0, u64::MAX)?;
+            let tail_bytes = take_u64_opt(opts, "tail", 1, u64::MAX)?;
+            if offset.is_some() && tail_bytes.is_some() {
+                return Err("--offset and --tail are mutually exclusive".into());
+            }
+            let max_bytes = take_u64_opt(opts, "max-bytes", 1, MAX_LOG_READ_BYTES as u64)?
+                .map(|v| v as usize);
+            Ok(LogsAction::Read {
+                target,
+                path,
+                offset,
+                tail_bytes,
+                max_bytes,
+            })
+        }
+        ["start", port] => Ok(LogsAction::Start {
+            port: non_empty_port(port)?,
+        }),
+        ["stop", port] => Ok(LogsAction::Stop {
+            port: non_empty_port(port)?,
+        }),
+        _ => Err(
+            "usage: hypercomctl logs (list [<PORT>] | read <PATH> [--target local|remote::<PROFILE>] [--offset N | --tail N] [--max-bytes N] | start <PORT> | stop <PORT>)"
+                .into(),
+        ),
+    }
+}
+
+fn parse_diag(
+    rest: &[&str],
+    opts: &mut BTreeMap<String, Vec<String>>,
+) -> Result<DiagAction, String> {
+    match rest {
+        ["read"] => {
+            let limit = take_u64_opt(opts, "limit", 1, 20_000)?.map(|v| v as usize);
+            Ok(DiagAction::Read { limit })
+        }
+        ["clear"] => Ok(DiagAction::Clear),
+        _ => Err("usage: hypercomctl diag (read [--limit N] | clear)".into()),
+    }
+}
+
+fn parse_send_file(
+    rest: &[&str],
+    opts: &mut BTreeMap<String, Vec<String>>,
+    flags: &mut BTreeMap<String, usize>,
+) -> Result<SendFileAction, String> {
+    match rest {
+        ["status", port, transfer_id] => Ok(SendFileAction::Status {
+            port: non_empty_port(port)?,
+            transfer_id: non_empty_value(transfer_id, "<TRANSFER_ID>")?,
+        }),
+        ["cancel", port, transfer_id] => Ok(SendFileAction::Cancel {
+            port: non_empty_port(port)?,
+            transfer_id: non_empty_value(transfer_id, "<TRANSFER_ID>")?,
+        }),
+        [port] => {
+            let file_path = take_non_empty_opt(opts, "file")?;
+            let artifact_id = take_non_empty_opt(opts, "artifact")?;
+            if file_path.is_some() == artifact_id.is_some() {
+                return Err("send-file requires exactly one of --file or --artifact".into());
+            }
+            let chunk_size =
+                take_u64_opt(opts, "chunk-size", 1, MAX_SERIAL_FILE_CHUNK_BYTES as u64)?
+                    .map(|v| v as usize);
+            let delay_ms = take_single_opt(opts, "delay")?
+                .map(|raw| parse_duration_ms(&raw, "--delay"))
+                .transpose()?;
+            let expected_generation = take_u64_opt(opts, "generation", 0, u64::MAX)?;
+            let wait = take_flag(flags, "wait")?;
+            Ok(SendFileAction::Start {
+                port: non_empty_port(port)?,
+                file_path,
+                artifact_id,
+                chunk_size,
+                delay_ms,
+                expected_generation,
+                wait,
+            })
+        }
+        _ => Err(
+            "usage: hypercomctl send-file (<PORT> (--file PATH | --artifact ID) [--chunk-size N] [--delay DUR] [--generation N] [--wait] | status <PORT> <TRANSFER_ID> | cancel <PORT> <TRANSFER_ID>)"
+                .into(),
+        ),
+    }
+}
+
+fn parse_ui(rest: &[&str], flags: &mut BTreeMap<String, usize>) -> Result<UiAction, String> {
+    match rest {
+        ["state"] => Ok(UiAction::State),
+        ["focus", port] => Ok(UiAction::Focus {
+            port: non_empty_port(port)?,
+            open_if_missing: take_flag(flags, "open")?,
+        }),
+        _ => Err("usage: hypercomctl ui (state | focus <PORT> [--open])".into()),
+    }
+}
+
+fn parse_cmdset(
+    rest: &[&str],
+    opts: &mut BTreeMap<String, Vec<String>>,
+) -> Result<FlowAction, String> {
+    match rest {
+        ["run", set_id] => Ok(FlowAction::Run {
+            set_id: non_empty_value(set_id, "<SET_ID>")?,
+            port: take_non_empty_opt(opts, "port")?,
+        }),
+        ["stop"] => Ok(FlowAction::Stop {
+            port: take_non_empty_opt(opts, "port")?,
+        }),
+        ["stop", port] => Ok(FlowAction::Stop {
+            port: Some(non_empty_port(port)?),
+        }),
+        _ => Err("usage: hypercomctl cmdset (run <SET_ID> [--port PORT] | stop [<PORT>])".into()),
     }
 }
 
@@ -2041,6 +2353,138 @@ mod tests {
                 add: false,
                 dir: "C:\\HyperCom\\bin".into(),
             }
+        );
+    }
+
+    #[test]
+    fn parses_config_logs_diag_send_file_sim_ui_and_cmdset_commands() {
+        assert_eq!(test_parse(&["config", "get"]).unwrap().action, Action::Config(ConfigAction::Get));
+        assert_eq!(
+            test_parse(&[
+                "config",
+                "patch",
+                "--json",
+                "{\"language\":\"en-US\"}",
+                "--revision",
+                "7",
+                "--replace"
+            ])
+            .unwrap()
+            .action,
+            Action::Config(ConfigAction::Patch {
+                json_str: Some("{\"language\":\"en-US\"}".into()),
+                file_path: None,
+                expected_revision: Some(7),
+                replace_all: true,
+            })
+        );
+        assert!(test_parse(&["config", "patch"]).is_err());
+        assert_eq!(
+            test_parse(&["config", "set-entity", "triggerRules", "--file", "r.json"])
+                .unwrap()
+                .action,
+            Action::Config(ConfigAction::SetEntity {
+                kind: "triggerRules".into(),
+                json_str: None,
+                file_path: Some("r.json".into()),
+                expected_revision: None,
+            })
+        );
+        assert_eq!(
+            test_parse(&["config", "delete-entity", "triggerRules", "r1", "--revision", "8"])
+                .unwrap()
+                .action,
+            Action::Config(ConfigAction::DeleteEntity {
+                kind: "triggerRules".into(),
+                id: "r1".into(),
+                expected_revision: Some(8),
+            })
+        );
+
+        assert_eq!(
+            test_parse(&["logs", "list", "COM3"]).unwrap().action,
+            Action::Logs(LogsAction::List {
+                port: Some("COM3".into())
+            })
+        );
+        assert_eq!(
+            test_parse(&["logs", "read", "2026/COM3.log", "--tail", "4096", "--max-bytes", "8192"])
+                .unwrap()
+                .action,
+            Action::Logs(LogsAction::Read {
+                target: None,
+                path: "2026/COM3.log".into(),
+                offset: None,
+                tail_bytes: Some(4096),
+                max_bytes: Some(8192),
+            })
+        );
+        assert!(test_parse(&["logs", "read", "a.log", "--offset", "0", "--tail", "10"]).is_err());
+        assert_eq!(
+            test_parse(&["logs", "start", "COM3"]).unwrap().action,
+            Action::Logs(LogsAction::Start { port: "COM3".into() })
+        );
+        assert_eq!(
+            test_parse(&["logs", "stop", "COM3"]).unwrap().action,
+            Action::Logs(LogsAction::Stop { port: "COM3".into() })
+        );
+        assert_eq!(
+            test_parse(&["diag", "read", "--limit", "500"]).unwrap().action,
+            Action::Diag(DiagAction::Read { limit: Some(500) })
+        );
+        assert_eq!(test_parse(&["diag", "clear"]).unwrap().action, Action::Diag(DiagAction::Clear));
+
+        assert_eq!(
+            test_parse(&[
+                "send-file",
+                "COM3",
+                "--file",
+                "fw.bin",
+                "--chunk-size",
+                "4096",
+                "--delay",
+                "10ms",
+                "--wait"
+            ])
+            .unwrap()
+            .action,
+            Action::SendFile(SendFileAction::Start {
+                port: "COM3".into(),
+                file_path: Some("fw.bin".into()),
+                artifact_id: None,
+                chunk_size: Some(4096),
+                delay_ms: Some(10),
+                expected_generation: None,
+                wait: true,
+            })
+        );
+        assert_eq!(
+            test_parse(&["send-file", "cancel", "COM3", "tx-1"]).unwrap().action,
+            Action::SendFile(SendFileAction::Cancel {
+                port: "COM3".into(),
+                transfer_id: "tx-1".into(),
+            })
+        );
+        assert_eq!(test_parse(&["sim", "on"]).unwrap().action, Action::Sim { enabled: true });
+        assert_eq!(
+            test_parse(&["ui", "focus", "COM3", "--open"]).unwrap().action,
+            Action::Ui(UiAction::Focus {
+                port: "COM3".into(),
+                open_if_missing: true,
+            })
+        );
+        assert_eq!(
+            test_parse(&["cmdset", "run", "set-1", "--port", "COM3"]).unwrap().action,
+            Action::CmdSet(FlowAction::Run {
+                set_id: "set-1".into(),
+                port: Some("COM3".into()),
+            })
+        );
+        assert_eq!(
+            test_parse(&["cmdset", "stop", "COM3"]).unwrap().action,
+            Action::CmdSet(FlowAction::Stop {
+                port: Some("COM3".into()),
+            })
         );
     }
 }

@@ -1,3 +1,6 @@
+#[path = "mcp_ext.rs"]
+mod mcp_ext;
+
 use crate::{
     args::{
         apply_eol_bytes, normalize_handshake, normalize_parity, normalize_stop_bits,
@@ -39,8 +42,9 @@ HyperCom serial & hardware automation server. Rules: \
 (1) Inspect ports first via `list_ports` or `hypercom://ports` (remote ports use `remote::<profile>::<port>`). \
 (2) Prefer `request_serial` for command+reply to avoid RX race conditions. \
 (3) Never open an OS serial port directly in an external flasher while HyperCom holds it—use `run_with_serial_loan` (supports `{port}` in `args` and sets `HYPERCOM_PORT`/`HYPERCOM_LEASE_ID`). \
-(4) Upload firmware/files via `upload_artifact` before calling plugin tools that accept `artifacts`. \
-(5) Use `set_flow_control` (with optional `pulseDtrMs`/`pulseRtsMs`) for DTR/RTS reset pulses.";
+(4) Upload firmware/files via `upload_artifact` before calling plugin tools that accept `artifacts`, or use `send_serial_file` for streamed transfers (>64 KiB) over an open serial port. \
+(5) Use `set_flow_control` (with optional `pulseDtrMs`/`pulseRtsMs`) for DTR/RTS reset pulses. \
+(6) Use `get_config` / `patch_config` / `upsert_config_entity` / `delete_config_entity` to read or modify HyperCom settings, triggers, highlights, command sets, presets, and port metadata; use `list_log_files` / `read_log_file` / `read_diag_log` for persisted history beyond the live ring buffer.";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -400,10 +404,13 @@ fn tool_exists(name: &str) -> bool {
             | "poll_plugin_job"
             | "cancel_plugin_job"
             | "upload_artifact"
-    )
+    ) || mcp_ext::is_extended_tool(name)
 }
 
 async fn execute_tool(state: &mut McpState, name: &str, args: Value) -> Value {
+    if mcp_ext::is_extended_tool(name) {
+        return mcp_ext::execute_extended_tool(state, name, args).await;
+    }
     match name {
         "get_host_info" => match state.call_host(ControlCommand::HostInfo).await {
             Ok(info) => {
@@ -1781,6 +1788,12 @@ fn resource_definitions() -> Vec<Value> {
             "description": "Available local and remote HyperCom plugin tool descriptors",
             "mimeType": "application/json"
         }),
+        json!({
+            "uri": "hypercom://config",
+            "name": "HyperCom Configuration",
+            "description": "Live config.json snapshot including settings, command sets, trigger rules, highlight rules, port presets, groups, and port metadata",
+            "mimeType": "application/json"
+        }),
     ]
 }
 
@@ -1813,6 +1826,10 @@ async fn read_resource(state: &mut McpState, uri: &str) -> Result<Value, (i64, S
             let tools = parse_plugin_tools_value(val).map_err(|e| (-32603, e.to_string()))?;
             json!({ "tools": tools })
         }
+        "hypercom://config" => state
+            .call_host(ControlCommand::GetConfig)
+            .await
+            .map_err(|e| (-32603, e.to_string()))?,
         _ => return Err((-32602, format!("Unknown resource URI: {uri}"))),
     };
 
@@ -1982,7 +1999,7 @@ fn render_prompt(name: &str, args: Option<&Value>) -> Result<Value, String> {
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "get_host_info",
             "description": "Get HyperCom host metadata including hostId, local endpoint, remote listener status, and active serial port loans count.",
@@ -2302,7 +2319,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    tools.extend(mcp_ext::extended_tool_definitions());
+    tools
 }
 
 #[cfg(test)]
@@ -2352,7 +2371,7 @@ mod tests {
                 .await
                 .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 50);
         for tool in tools {
             assert!(tool["name"].as_str().is_some());
             assert!(tool["description"].as_str().is_some());
@@ -2597,7 +2616,7 @@ mod tests {
                 .await
                 .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24); // 21 static + 3 dynamic
+        assert_eq!(tools.len(), 53); // 50 static + 3 dynamic
 
         let names: Vec<&str> = tools
             .iter()
@@ -2642,7 +2661,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fallback_list["result"]["tools"].as_array().unwrap().len(),
-            21
+            50
         );
     }
 
@@ -2992,6 +3011,10 @@ mod tests {
                     "connectionBound": true
                 })),
                 ControlCommand::ReleaseLoan { .. } => Ok(json!({ "state": "reopened" })),
+                ControlCommand::GetConfig => Ok(json!({
+                    "configPath": "C:/cfg/config.json",
+                    "config": { "revision": 5, "language": "zh-CN" }
+                })),
                 other => Err(HostError::new("invalid_request", format!("unexpected {other:?}"))),
             }
         });
@@ -3093,13 +3116,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
 
         for uri in [
             "hypercom://host",
             "hypercom://ports",
             "hypercom://leases",
             "hypercom://plugin-tools",
+            "hypercom://config",
         ] {
             let req = json!({"jsonrpc":"2.0","id":21,"method":"resources/read","params":{"uri":uri}});
             let resp = handle_raw_line(&mut state, &req.to_string()).await.unwrap();
@@ -3141,5 +3165,129 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(missing_prompt_arg["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn mcp_extended_config_logs_filesend_reclaim_remote_and_ui_roundtrip() {
+        let mut state = McpState::mock(|cmd| match cmd {
+            ControlCommand::ReclaimLoan { port_id } => {
+                Ok(json!({ "state": "reopened", "portId": port_id }))
+            }
+            ControlCommand::RemoteStatus => Ok(json!({
+                "enabled": true,
+                "endpoint": "127.0.0.1:9443",
+                "serverId": "srv-1",
+                "certificateSha256": "abc"
+            })),
+            ControlCommand::GetConfig => Ok(json!({
+                "configPath": "/tmp/config.json",
+                "config": { "revision": 3, "language": "zh-CN" }
+            })),
+            ControlCommand::PatchConfig { patch, .. } => Ok(json!({
+                "configPath": "/tmp/config.json",
+                "config": { "revision": 4, "language": patch["language"] }
+            })),
+            ControlCommand::UpsertConfigEntity { kind, .. } => Ok(json!({
+                "kind": kind, "id": "ent-1", "revision": 5, "item": {}
+            })),
+            ControlCommand::DeleteConfigEntity { kind, id, .. } => Ok(json!({
+                "kind": kind, "id": id, "revision": 6, "deleted": true
+            })),
+            ControlCommand::ListLogFiles { .. } => Ok(json!([{
+                "path": "/logs/COM3.log",
+                "relPath": "COM3.log",
+                "portId": "COM3",
+                "createdAt": 100,
+                "size": 12
+            }])),
+            ControlCommand::ReadLogFile { path, .. } => Ok(json!({
+                "path": "/logs/COM3.log",
+                "relPath": path,
+                "portId": "COM3",
+                "totalBytes": 12,
+                "offset": 0,
+                "nextOffset": 12,
+                "eof": true,
+                "dataBase64": STANDARD.encode(b"hello log"),
+                "text": "hello log"
+            })),
+            ControlCommand::ReadDiagLog { limit } => Ok(json!({
+                "path": "/diag/hypercom-debug.log",
+                "enabled": true,
+                "linesRequested": limit.unwrap_or(2000),
+                "content": "ok\n"
+            })),
+            ControlCommand::StartSerialFileSend { port_id, .. } => Ok(json!({
+                "transferId": "tx-9",
+                "portId": port_id,
+                "state": "running",
+                "sentBytes": 0,
+                "totalBytes": 100,
+                "generation": 2
+            })),
+            ControlCommand::PollSerialFileSend {
+                port_id,
+                transfer_id,
+                ..
+            } => Ok(json!({
+                "transferId": transfer_id,
+                "portId": port_id,
+                "state": "completed",
+                "sentBytes": 100,
+                "totalBytes": 100,
+                "generation": 2
+            })),
+            ControlCommand::GetWorkspaceState => Ok(json!({
+                "activeTabId": "tab-1",
+                "activePortId": "COM3",
+                "cyclicLoops": []
+            })),
+            ControlCommand::FocusPortTab { port_id, .. } => Ok(json!({
+                "tabId": "tab-1",
+                "portId": port_id,
+                "opened": false,
+                "activePortId": port_id
+            })),
+            ControlCommand::StartCommandSet { set_id, port_id } => Ok(json!({
+                "started": true,
+                "setId": set_id,
+                "portId": port_id.unwrap_or_else(|| "COM3".into())
+            })),
+            ControlCommand::StopCyclicSend { port_id } => Ok(json!({
+                "portId": port_id.unwrap_or_else(|| "COM3".into()),
+                "stopped": true
+            })),
+            ControlCommand::SetSimulation { enabled } => Ok(json!({ "enabled": enabled })),
+            other => Err(HostError::new("invalid_request", format!("unexpected {other:?}"))),
+        });
+
+        let calls = [
+            ("reclaim_serial_loan", json!({ "portId": "COM3" })),
+            ("remote_host_status", json!({})),
+            ("get_config", json!({})),
+            ("patch_config", json!({ "patch": { "language": "en-US" } })),
+            ("upsert_config_entity", json!({ "kind": "triggerRules", "item": { "name": "ok" } })),
+            ("delete_config_entity", json!({ "kind": "triggerRules", "id": "ent-1" })),
+            ("list_log_files", json!({ "portId": "COM3" })),
+            ("read_log_file", json!({ "path": "COM3.log", "tailBytes": 64 })),
+            ("read_diag_log", json!({ "limit": 100 })),
+            ("send_serial_file", json!({ "portId": "COM3", "filePath": "/tmp/fw.bin", "wait": true })),
+            ("get_workspace_state", json!({})),
+            ("focus_port_tab", json!({ "portId": "COM3", "openIfMissing": true })),
+            ("start_command_set", json!({ "setId": "set-1", "portId": "COM3" })),
+            ("stop_cyclic_send", json!({ "portId": "COM3" })),
+            ("set_simulation", json!({ "enabled": true })),
+        ];
+
+        for (idx, (tool, arguments)) in calls.into_iter().enumerate() {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": idx + 100,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            });
+            let resp = handle_raw_line(&mut state, &req.to_string()).await.unwrap();
+            assert_eq!(resp["result"]["isError"], false, "tool {tool} failed: {resp:?}");
+        }
     }
 }
