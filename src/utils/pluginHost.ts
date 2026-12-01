@@ -76,6 +76,13 @@ function notifySessionListeners(): void {
   for (const listener of sessionListeners) listener();
 }
 
+type ViewLifecycleListener = (pluginId: string, instanceId: string, error?: string) => void;
+const viewLifecycleListeners = new Set<ViewLifecycleListener>();
+export function subscribePluginWorkerViewLifecycle(listener: ViewLifecycleListener): () => void {
+  viewLifecycleListeners.add(listener);
+  return () => viewLifecycleListeners.delete(listener);
+}
+
 export type ControlWorkerMessageHandler = (
   pluginId: string,
   type: '__control_tool_reply' | '__control_job_event',
@@ -503,16 +510,11 @@ export class PluginSession {
               ? String(reason.message ?? 'unhandled rejection')
               : String(reason ?? 'unhandled rejection'),
           );
-        } else if (msg.type === '__plugin_view_error') {
+        } else if (msg.type === '__plugin_view_error' || msg.type === '__plugin_view_ready') {
           const payload = msg.payload as { instanceId?: unknown; error?: unknown } | null;
           if (payload && typeof payload.instanceId === 'string') {
-            void import('./pluginViewRuntime').then(runtime => runtime.failPluginViewInstance(
-              this.pluginId, payload.instanceId as string, String(payload.error ?? 'plugin view failed')));
-          }
-        } else if (msg.type === '__plugin_view_ready') {
-          const payload = msg.payload as { instanceId?: unknown } | null;
-          if (payload && typeof payload.instanceId === 'string') {
-            void import('./pluginViewRuntime').then(runtime => runtime.markPluginViewWorkerReady(this.pluginId, payload.instanceId as string));
+            const failure = msg.type === '__plugin_view_error' ? String(payload.error ?? 'plugin view failed') : undefined;
+            for (const listener of viewLifecycleListeners) listener(this.pluginId, payload.instanceId, failure);
           }
         }
       };

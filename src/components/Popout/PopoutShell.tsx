@@ -11,7 +11,8 @@ import { useTextEditContextMenu } from '../shared/TextEditContextMenu';
 import { EditorLeaveDialog, useEditorWindowClose } from '../shared/EditorLeaveDialog';
 import QuickSendPanel from './QuickSendPanel';
 import TerminalPopout from './TerminalPopout';
-import HelpCenter from '../Help/HelpCenter';
+
+const HelpCenter = React.lazy(() => import('../Help/HelpCenter'));
 
 interface PopoutShellProps {
   kind: string;
@@ -30,7 +31,7 @@ const PopoutContent: React.FC<{ kind: string; targetId: string | null; articleId
       if (!targetId) return <div className="popout-placeholder">{t('terminalPopout.noTarget')}</div>;
       return <TerminalPopout portId={targetId} />;
     case 'help':
-      return <HelpCenter initialArticleId={articleId ?? 'home'} initialAnchor={anchor} />;
+      return <React.Suspense fallback={null}><HelpCenter initialArticleId={articleId ?? 'home'} initialAnchor={anchor} /></React.Suspense>;
     default:
       return <div className="popout-placeholder">{kind}</div>;
   }

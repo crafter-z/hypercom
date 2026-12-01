@@ -4,7 +4,7 @@ import type { PluginConfigEntry, PluginManifestView, PluginTabItem, PluginView, 
 import { RETRIABLE_PLUGIN_VIEW_FAILURES } from '../types/pluginViews';
 import type { PluginViewBinding, PluginViewDeclaration, PluginViewEnvironment, PluginViewFailureCode, PluginViewPreference, PluginViewRect, PluginViewportRect, PluginViewState, PluginTabOpenOptions, PluginNativeMessage, PluginViewHostMessage, PluginViewInteractionStatus, RemotePluginViewOpenOptions } from '../types/pluginViews';
 import { getPluginViews, subscribePluginViews } from './pluginConfigSnapshot';
-import { pluginHost, subscribePluginSessions, type PluginSession } from './pluginHost';
+import { pluginHost, subscribePluginSessions, subscribePluginWorkerViewLifecycle, type PluginSession } from './pluginHost';
 import { PluginTimeline } from './pluginTimeline';
 import { ViewBinaryReceiver, ViewBinarySender, viewBinaryBudget, type ViewBinaryAbort } from './pluginViewBinary';
 import { pluginViewService } from '../services/pluginView';
@@ -1347,7 +1347,10 @@ export function startPluginViewRuntime(): () => void {
   if (started) throw new Error('plugin view runtime already started');
   started = true;
   const generation = ++runtimeGeneration;
-  const unsubscribers = [subscribePluginViews(queueReconcile), subscribePluginSessions(queueReconcile), useAppStore.subscribe((state, previous) => {
+  const unsubscribers = [subscribePluginWorkerViewLifecycle((pluginId, instanceId, error) => {
+    if (error !== undefined) failPluginViewInstance(pluginId, instanceId, error);
+    else markPluginViewWorkerReady(pluginId, instanceId);
+  }), subscribePluginViews(queueReconcile), subscribePluginSessions(queueReconcile), useAppStore.subscribe((state, previous) => {
     if (state.tabs !== previous.tabs || state.ports !== previous.ports || state.config !== previous.config || state.activeTabId !== previous.activeTabId) queueReconcile();
   }), useSystemStore.subscribe((state, previous) => { if (state.ui.configReady !== previous.ui.configReady) queueReconcile(); })];
   void pluginViewService.onMessage(message => {

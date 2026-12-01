@@ -2,8 +2,9 @@ import React, { useSyncExternalStore } from 'react';
 import { useAppStore } from '../../stores/useAppStore';
 import { getTabContentPlacements, subscribeTabContentPlacement } from '../../utils/tabContentPlacement';
 import TerminalView from './TerminalView';
-import TtyView from './TtyView';
 import ReplayView from './ReplayView';
+
+const TtyView = React.lazy(() => import('./TtyView'));
 
 /** Own stock source instances outside the changing pane tree. */
 const SerialContentHost: React.FC = () => {
@@ -23,7 +24,7 @@ const SerialContentHost: React.FC = () => {
         display: visible ? 'flex' : 'none',
       }} onPointerDown={() => useAppStore.getState().setActiveTab(tab.id)}>
         {tab.kind === 'replay' ? <ReplayView tab={tab} hidden={!visible} />
-          : tty ? <TtyView portId={tab.portId} hidden={!visible} />
+          : tty ? <React.Suspense fallback={null}><TtyView portId={tab.portId} hidden={!visible} /></React.Suspense>
           : <TerminalView tabId={tab.id} portId={tab.portId} timelineEnabled={placement?.stockVisible !== false} hidden={!visible} />}
       </div>;
     })}
