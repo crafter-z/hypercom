@@ -115,4 +115,43 @@ describe('RuleSetAccordion actions', () => {
 
     expect(container.querySelector('[role="alert"]')?.textContent).toBe('editor.saveFailed');
   });
+
+  it('renders import and export controls when provided and clears search after successful import', async () => {
+    const onExport = vi.fn();
+    let resolveImport = true;
+    const onImport = vi.fn(async () => resolveImport);
+    render({ onExport, onImport });
+
+    const search = container.querySelector<HTMLInputElement>('.editor-search-input')!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(search, 'One');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.querySelectorAll('.editor-accordion')).toHaveLength(1);
+
+    const exportBtn = container.querySelector<HTMLButtonElement>('[aria-label="ruleSetAccordion.export"]')!;
+    act(() => exportBtn.click());
+    expect(onExport).toHaveBeenCalledWith(items[0]);
+
+    const importBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('ruleSetAccordion.import'))!;
+    resolveImport = false;
+    await act(async () => { importBtn.click(); });
+    expect(search.value).toBe('One');
+
+    resolveImport = true;
+    await act(async () => { importBtn.click(); });
+    expect(onImport).toHaveBeenCalledTimes(2);
+    expect(search.value).toBe('');
+  });
+
+  it('disables import and export buttons while transferBusy without showing saving banner', () => {
+    render({ onExport: vi.fn(), onImport: vi.fn(), transferBusy: true });
+
+    expect(container.querySelector('.editor-status')).toBeNull();
+    const importBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('ruleSetAccordion.import'))!;
+    const exportBtns = container.querySelectorAll<HTMLButtonElement>('[aria-label="ruleSetAccordion.export"]');
+    expect(importBtn.disabled).toBe(true);
+    expect(exportBtns[0].disabled).toBe(true);
+  });
 });

@@ -1,16 +1,31 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import SortableEditorList from '../../shared/SortableEditorList';
 import type { HighlightRuleSet } from '../../../types';
 import RuleSetAccordion from '../RuleSetAccordion';
 import HighlightRuleEditor from '../editors/HighlightRuleEditor';
 import { useEntityPage } from '../hooks/useEntityPage';
+import { useRuleSetTransfer } from '../hooks/useRuleSetTransfer';
+import { parseHighlightSetBundle, serializeHighlightSetBundle } from '../../../utils/ruleSetTransfer';
 
 const HighlightSettings: React.FC = () => {
   const { t } = useTranslation();
   const page = useEntityPage<HighlightRuleSet>({ kind: 'highlightRuleSets' });
   const updateHighlightRuleSet = page.update;
   const [lastAddedRuleId, setLastAddedRuleId] = useState<string | null>(null);
+  const parseBundle = useCallback(
+    (content: string, existingNames: Iterable<string>) => parseHighlightSetBundle(content, existingNames, t),
+    [t],
+  );
+  const transfer = useRuleSetTransfer<HighlightRuleSet>({
+    filePrefix: 'hypercom-highlight-set',
+    filterName: 'HyperCom Highlight Set',
+    items: page.items,
+    disabled: page.saving,
+    serialize: serializeHighlightSetBundle,
+    parse: parseBundle,
+    onImported: page.create,
+  });
 
   const handleAddSet = (beforeId?: string) => {
     page.create({ id: crypto.randomUUID(), name: t('highlightSettings.addSet'), rules: [], isEnabled: true }, beforeId);
@@ -53,6 +68,9 @@ const HighlightSettings: React.FC = () => {
       onAdd={() => handleAddSet()}
       onInsert={handleAddSet}
       onDuplicate={handleDuplicateSet}
+      onImport={transfer.importSet}
+      onExport={transfer.exportSet}
+      transferBusy={transfer.busy}
       matchesFilter={(set, q) =>
         set.name.toLocaleLowerCase().includes(q)
         || set.rules.some(rule =>

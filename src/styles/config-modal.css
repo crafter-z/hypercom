@@ -1035,7 +1035,9 @@
 }
 .config-page:has(> .editor-page-heading) { gap: var(--space-2); }
 .editor-page-heading { justify-content: space-between; align-items: flex-start; margin-bottom: 0; }
-.editor-page-heading > .btn { margin-left: auto; flex-shrink: 0; }
+.editor-page-heading > .btn,
+.editor-page-heading > .editor-page-actions { margin-left: auto; flex-shrink: 0; }
+.editor-page-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .editor-page-heading .config-page-help { flex: 1; min-width: 0; margin: 0; }
 .editor-page-heading .config-page-title { margin-bottom: 0; }
 .config-page:has(> .editor-page-heading) > .editor-status { margin-bottom: 0; }

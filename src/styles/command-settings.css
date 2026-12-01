@@ -4,7 +4,8 @@
 .command-settings .config-page { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
 .command-settings .editor-page-heading { display: contents; }
 .command-settings .editor-page-heading .config-page-title { display: none; }
-.command-settings .editor-page-heading > .btn { grid-column: 2; grid-row: 1; }
+.command-settings .editor-page-heading > .btn,
+.command-settings .editor-page-heading > .editor-page-actions { grid-column: 2; grid-row: 1; justify-self: end; }
 .command-settings .editor-status { grid-column: 1; grid-row: 1; gap: 6px; margin: 0; font-size: 11px; }
 .command-settings .editor-status > span { margin-right: 4px; }
 .command-settings .config-page > .editor-search-row,
@@ -18,13 +19,13 @@
 .command-settings :is(.input, .select, .btn-sm) { height: 22px; min-height: 22px; font-size: 12px; padding: 1px 5px; }
 .command-settings .btn-icon.btn-sm { width: 24px; height: 24px; min-height: 24px; padding: 0; flex-shrink: 0; }
 .command-set-editor { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.command-run-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 4px 0; border-bottom: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 11px; }
+.command-run-bar { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 4px 0; border-bottom: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 11px; }
 .command-run-bar label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .command-run-bar .command-repeat-input { width: 48px; }
 .command-run-bar .command-round-gap-input { width: 66px; }
-.command-timing-summary { margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; }
-.command-list-toolbar { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.command-list-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.command-run-bar-trailing { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.command-timing-summary { font-size: 11px; font-variant-numeric: tabular-nums; }
+.command-list-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .command-behavior-details, .command-step-help { color: var(--text-secondary); font-size: 11px; }
 .command-behavior-details > summary, .command-step-help > summary { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; cursor: pointer; list-style: none; border-radius: 3px; }
 .command-behavior-details > summary::-webkit-details-marker, .command-step-help > summary::-webkit-details-marker { display: none; }
@@ -35,7 +36,6 @@
 .command-column-headings, .command-step-meta { display: grid; grid-template-columns: 24px 18px minmax(60px, 1fr) 102px 66px 58px 100px; align-items: center; gap: 3px; }
 .command-column-headings { padding: 1px 4px; color: var(--text-secondary); font-size: 11px; }
 .command-step-row { position: relative; min-width: 0; padding: 2px 4px; border-bottom: 1px solid var(--border-subtle); }
-.command-set-editor > .editor-sortable-row:last-of-type .command-step-row { border-bottom: none; }
 .command-step-row:hover { background: var(--bg-secondary); }
 .command-step-row:focus-within { background: var(--bg-secondary); box-shadow: inset 2px 0 var(--accent-color); }
 .command-step-meta > *, .command-row-field { min-width: 0; }
@@ -72,9 +72,10 @@
   .command-row-field:nth-of-type(2) { grid-column: 5; grid-row: 2; }
   .command-step-actions { grid-column: 5; grid-row: 1; gap: 0; }
   .command-step-format-placeholder { grid-column: 4 / 6; grid-row: 2; }
-  .command-timing-summary { flex-basis: 100%; margin-left: 0; }
+  .command-run-bar-trailing { flex-basis: 100%; margin-left: 0; justify-content: space-between; }
 }
 @container (max-width: 360px) {
+  .command-settings .editor-page-actions { flex-wrap: wrap; justify-content: flex-end; }
   .command-step-payload { padding-left: 0; }
   .command-step-params > label { flex-wrap: wrap; gap: 2px; }
   .command-settings .editor-accordion-header .editor-entity-name { flex-basis: calc(100% - 60px); }

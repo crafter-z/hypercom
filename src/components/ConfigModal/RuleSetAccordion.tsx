@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowDownToLine, ArrowUpToLine, Check, ChevronRight, Copy, Plus, Search, Trash2, Undo2, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpToLine, Check, ChevronRight, Copy, Download, Plus, Search, Trash2, Undo2, Upload, X } from 'lucide-react';
 import SortableEditorList from '../shared/SortableEditorList';
 import ConfirmDialog from '../shared/ConfirmDialog';
 
@@ -15,6 +15,10 @@ export interface RuleSetAccordionProps<TSet extends { id: string; name: string }
   onAdd: () => void;
   onInsert: (beforeId: string) => void;
   onDuplicate?: (set: TSet) => void;
+  importLabel?: string;
+  onImport?: () => Promise<boolean> | boolean | void;
+  onExport?: (set: TSet) => void;
+  transferBusy?: boolean;
   onReorder: (ids: string[]) => void;
   onDelete: (id: string) => void;
   onSave: (id?: string) => Promise<boolean>;
@@ -37,7 +41,8 @@ export interface RuleSetAccordionProps<TSet extends { id: string; name: string }
 
 function RuleSetAccordion<TSet extends { id: string; name: string }>({
   title, description, addLabel, emptyText, items, selectedId, onSelect,
-  onAdd, onInsert, onDuplicate, onReorder, onDelete, onSave, onDiscard, onRename, renderHeaderExtra, renderEditor,
+  onAdd, onInsert, onDuplicate, importLabel, onImport, onExport, transferBusy = false,
+  onReorder, onDelete, onSave, onDiscard, onRename, renderHeaderExtra, renderEditor,
   dirty, isDirty, saving, error, countLabel, addItemLabel, onAddItem, itemCount, isNonEmpty, matchesFilter, emptyItemText,
 }: RuleSetAccordionProps<TSet>) {
   const { t } = useTranslation();
@@ -82,6 +87,11 @@ function RuleSetAccordion<TSet extends { id: string; name: string }>({
     pendingFocus.current = true;
     onDuplicate(set);
   };
+  const handleImport = async () => {
+    if (!onImport) return;
+    const imported = await onImport();
+    if (imported) setFilterQuery('');
+  };
   const requestDelete = (set: TSet) => {
     const nonEmpty = itemCount ? itemCount(set) > 0 : (isNonEmpty ? isNonEmpty(set) : false);
     if (nonEmpty) {
@@ -104,7 +114,14 @@ function RuleSetAccordion<TSet extends { id: string; name: string }>({
           <p className="config-page-desc">{description}</p>
         </details>
       )}
-      <button type="button" className="btn btn-sm" disabled={saving} onClick={() => add()}><Plus size={14} /> {addLabel}</button>
+      <div className="editor-page-actions">
+        {onImport && (
+          <button type="button" className="btn btn-sm" disabled={saving || transferBusy} onClick={() => { void handleImport(); }}>
+            <Upload size={14} /> {importLabel ?? t('ruleSetAccordion.import')}
+          </button>
+        )}
+        <button type="button" className="btn btn-sm" disabled={saving} onClick={() => add()}><Plus size={14} /> {addLabel}</button>
+      </div>
     </div>
     {items.length > 1 && (
       <div className="editor-search-row">
@@ -162,6 +179,7 @@ function RuleSetAccordion<TSet extends { id: string; name: string }>({
             {renderHeaderExtra?.(set)}
             {countLabel && <span className="editor-count">{countLabel(set)}</span>}
             {isDirty(set.id) && <span className="editor-dirty-dot" title={t('editor.unsaved')} aria-label={t('editor.unsaved')} />}
+            {onExport && <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.export')} aria-label={t('ruleSetAccordion.export')} disabled={saving || transferBusy} onClick={() => onExport(set)}><Download size={14} /></button>}
             {onDuplicate && <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.duplicate')} aria-label={t('ruleSetAccordion.duplicate')} disabled={saving} onClick={() => duplicate(set)}><Copy size={14} /></button>}
             <button type="button" className="btn btn-icon btn-sm" title={t('editor.insertAbove')} aria-label={t('editor.insertAbove')} disabled={saving} onClick={() => add(set.id)}><ArrowUpToLine size={14} /></button>
             <button type="button" className="btn btn-icon btn-sm" title={t('editor.insertBelow')} aria-label={t('editor.insertBelow')} disabled={saving} onClick={() => add(items[fullIndex + 1]?.id)}><ArrowDownToLine size={14} /></button>

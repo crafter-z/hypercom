@@ -9,6 +9,8 @@ import { formatDurationMs, roundDurationMs, totalDurationMs } from '../../../uti
 import RuleSetAccordion from '../RuleSetAccordion';
 import SendCmdEditor from '../editors/SendCmdEditor';
 import { useEntityPage } from '../hooks/useEntityPage';
+import { useRuleSetTransfer } from '../hooks/useRuleSetTransfer';
+import { parseCommandSetBundle, serializeCommandSetBundle } from '../../../utils/ruleSetTransfer';
 import { NumericInput } from '../../shared/NumericInput';
 import { useOutsideDismiss } from '../../shared/useOutsideDismiss';
 import '../../../styles/command-settings.css';
@@ -54,6 +56,19 @@ const CommandSettings: React.FC = () => {
   const [lastAddedCmdId, setLastAddedCmdId] = useState<string | null>(null);
   const page = useEntityPage<SendCommandSet>({ kind: 'sendCommandSets' });
   const updateSendCommandSet = page.update;
+  const parseBundle = useCallback(
+    (content: string, existingNames: Iterable<string>) => parseCommandSetBundle(content, existingNames, t),
+    [t],
+  );
+  const transfer = useRuleSetTransfer<SendCommandSet>({
+    filePrefix: 'hypercom-command-set',
+    filterName: 'HyperCom Command Set',
+    items: page.items,
+    disabled: page.saving,
+    serialize: serializeCommandSetBundle,
+    parse: parseBundle,
+    onImported: page.create,
+  });
 
   const handleAddSet = (beforeId?: string) => {
     page.create({
@@ -121,6 +136,9 @@ const CommandSettings: React.FC = () => {
         onAdd={() => handleAddSet()}
         onInsert={handleAddSet}
         onDuplicate={handleDuplicateSet}
+        onImport={transfer.importSet}
+        onExport={transfer.exportSet}
+        transferBusy={transfer.busy}
         itemCount={(set) => set.commands.length}
         matchesFilter={(set, q) =>
           set.name.toLocaleLowerCase().includes(q)
@@ -164,21 +182,17 @@ const CommandSettings: React.FC = () => {
                 ms
               </label>
               <span className="command-sr-only" id={repeatHelpId}>{t('commandSettings.repeatTooltip')}</span>
-              {round > 0 && <span className="command-timing-summary" aria-live="polite" title={t('commandSettings.timingExcludesDevice')}>
-                {loops
-                  ? (repeat > 0
-                    ? t('commandSettings.timingSummary', { round: formatDurationMs(round), rounds: repeat, total: formatDurationMs(total) })
-                    : t('commandSettings.timingSummaryOpen', { round: formatDurationMs(round) }))
-                  : t('commandSettings.timingSummaryOnce', { round: formatDurationMs(total) })}
-              </span>}
-            </section>
-            <div className="command-list-toolbar">
-              <div className="command-list-actions">
-                <button type="button" className="btn btn-sm" disabled={page.saving} onClick={() => handleAddCmd(set.id)}><Plus size={12} />{t('commandSettings.addCommandButton')}</button>
-                <button type="button" className="btn btn-sm" disabled={page.saving} onClick={() => handleAddCmd(set.id, undefined, 'setParams')}><Plus size={12} />{t('commandSettings.addParams')}</button>
+              <div className="command-run-bar-trailing">
+                {round > 0 && <span className="command-timing-summary" aria-live="polite" title={t('commandSettings.timingExcludesDevice')}>
+                  {loops
+                    ? (repeat > 0
+                      ? t('commandSettings.timingSummary', { round: formatDurationMs(round), rounds: repeat, total: formatDurationMs(total) })
+                      : t('commandSettings.timingSummaryOpen', { round: formatDurationMs(round) }))
+                    : t('commandSettings.timingSummaryOnce', { round: formatDurationMs(total) })}
+                </span>}
+                <CommandBehaviorHelp set={set} />
               </div>
-              <CommandBehaviorHelp set={set} />
-            </div>
+            </section>
             {ordered.length > 0 && <div className="command-column-headings" aria-hidden="true">
               <span /><span>#</span><span>{t('sendCmdEditor.namePlaceholder')}</span>
               <span>{t('sendCmdEditor.stepKind')}</span><span>{t('quickSend.format')}</span><span>{t('quickSend.lineEnding')}</span><span />
@@ -203,6 +217,10 @@ const CommandSettings: React.FC = () => {
                 })}
                 onDelete={() => page.update(set.id, { commands: renumberCommands(orderedCommands(set.commands).filter(command => command.id !== cmd.id)) })}
               />} />
+            <div className="command-list-actions">
+              <button type="button" className="btn btn-sm" disabled={page.saving} onClick={() => handleAddCmd(set.id)}><Plus size={12} />{t('commandSettings.addCommandButton')}</button>
+              <button type="button" className="btn btn-sm" disabled={page.saving} onClick={() => handleAddCmd(set.id, undefined, 'setParams')}><Plus size={12} />{t('commandSettings.addParams')}</button>
+            </div>
           </div>;
         }}
         countLabel={(set) => t('commandSettings.countLabel', { count: set.commands.length })}
