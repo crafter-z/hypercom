@@ -11,6 +11,7 @@ import { getPortCapabilities } from '../../utils/portCapabilities';
 import { ttyService } from '../../utils/ttyService';
 import { timelineCoordinator } from '../../utils/timeline';
 import { closeReplayTab } from '../../utils/replay/replayRuntime';
+import { resolvePaneDisplayTabId } from '../../utils/paneTabSelection';
 import { useSerialConnection, usePortToolActions } from '../../hooks';
 import { notifyError, notifyInfo } from '../../stores/useToastStore';
 import { popoutService } from '../../services/tauri';
@@ -137,13 +138,14 @@ const Pane: React.FC<PaneProps> = ({ paneId, tabIds, isFocused, isMultiPane, onF
   // TabBar but stay in the data model (tabs + paneTree.tabIds) for reattach-on-close.
   const visibleTabs = paneTabs.filter(tab => tab.kind !== 'serial' || !tab.poppedOut);
   const poppedOutTabs = paneTabs.filter(tab => tab.kind === 'serial' && tab.poppedOut);
-  const [localActiveTabId, setLocalActiveTabId] = useState<string | null>(null);
   // displayTabId is always a visible (non-popped) tab or null — popped tabs never
   // render their terminal content in the main pane.
   const visibleTabIds = visibleTabs.map(t => t.id);
-  const displayTabId = (activeTabId && visibleTabIds.includes(activeTabId))
-    ? activeTabId
-    : (localActiveTabId && visibleTabIds.includes(localActiveTabId) ? localActiveTabId : visibleTabs[0]?.id || null);
+  const visibleTabKey = visibleTabIds.join('\u0000');
+  const [localActiveTabId, setLocalActiveTabId] = useState<string | null>(() =>
+    resolvePaneDisplayTabId(activeTabId, null, visibleTabIds),
+  );
+  const displayTabId = resolvePaneDisplayTabId(activeTabId, localActiveTabId, visibleTabIds);
   const displayTab = visibleTabs.find(t => t.id === displayTabId);
 
   const otherPanes = useMemo(
@@ -202,10 +204,11 @@ const Pane: React.FC<PaneProps> = ({ paneId, tabIds, isFocused, isMultiPane, onF
   }, [moveTabToPane, localActiveTabId, paneTabs.length]);
 
   useEffect(() => {
-    if (localActiveTabId && !tabIds.includes(localActiveTabId)) {
-      setLocalActiveTabId(tabIds[0] || null);
-    }
-  }, [tabIds, localActiveTabId]);
+    // Keep the pane-local selection in sync whenever this pane is the source
+    // of a global activation (open, keyboard shortcut, output click, etc.).
+    // When focus moves to another pane, preserve the last valid local tab.
+    setLocalActiveTabId(current => resolvePaneDisplayTabId(activeTabId, current, visibleTabIds));
+  }, [activeTabId, visibleTabKey]);
 
   const handleSplit = useCallback((direction: 'horizontal' | 'vertical') => {
     if (displayTabId) {
