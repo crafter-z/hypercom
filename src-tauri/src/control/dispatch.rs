@@ -1277,9 +1277,9 @@ impl ControlHub {
                 .remote_leases
                 .lock()
                 .ok()
-                .and_then(|mut map| map.remove(lease_id));
+                .and_then(|map| map.get(lease_id).cloned());
             if let Some(track) = track {
-                return self
+                let res = self
                     .forward_to_remote(
                         &track.profile_id,
                         ControlCommand::ReleaseLoan {
@@ -1288,6 +1288,16 @@ impl ControlHub {
                         },
                     )
                     .await;
+                let should_remove = match &res {
+                    Ok(_) => true,
+                    Err(err) => err.code == "not_found",
+                };
+                if should_remove {
+                    if let Ok(mut map) = self.remote_leases.lock() {
+                        map.remove(lease_id);
+                    }
+                }
+                return res;
             }
         }
 
@@ -1425,14 +1435,25 @@ impl ControlHub {
                         ));
                     }
                     if desc.port_scoped {
-                        if let Some(port_id) = args.get("portId").and_then(Value::as_str) {
-                            let required = match desc.access.as_str() {
-                                "control" => Access::Control,
-                                "write" => Access::Write,
-                                _ => Access::Observe,
-                            };
-                            actor.check_access(required, Some(port_id))?;
-                        }
+                        let port_id = args
+                            .get("portId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                HostError::new(
+                                    "invalid_request",
+                                    format!(
+                                        "port-scoped plugin tool '{plugin_id}.{tool}' requires a non-empty string args.portId"
+                                    ),
+                                )
+                            })?;
+                        let required = match desc.access.as_str() {
+                            "control" => Access::Control,
+                            "write" => Access::Write,
+                            _ => Access::Observe,
+                        };
+                        actor.check_access(required, Some(port_id))?;
                     }
                 }
                 let mut resolved_artifacts = Vec::new();

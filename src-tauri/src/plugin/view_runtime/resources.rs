@@ -159,6 +159,20 @@ pub fn generated_resource(path: &str, bytes: Vec<u8>) -> Resource {
     }
 }
 
+// Keep the combined base64-encoded projection response safely below
+// hypercom-protocol's MAX_FRAME_BYTES (2 MiB) including JSON overhead.
+const MAX_PROJECTION_TOTAL_RAW_BYTES: u64 = 1024 * 1024;
+
+fn check_projection_budget(total_raw_bytes: u64, asset_len: u64, path: &str) -> Result<u64, String> {
+    let next_total = total_raw_bytes.saturating_add(asset_len);
+    if next_total > MAX_PROJECTION_TOTAL_RAW_BYTES {
+        return Err(format!(
+            "视图投影资源总大小超过上限 ({next_total} > {MAX_PROJECTION_TOTAL_RAW_BYTES}): {path}"
+        ));
+    }
+    Ok(next_total)
+}
+
 pub fn read_view_assets_for_projection(
     dir: &Path,
     view: &UiView,
@@ -167,9 +181,9 @@ pub fn read_view_assets_for_projection(
     use std::collections::HashSet;
     use std::io::Read as _;
 
-    const MAX_PROJECTION_ASSET_BYTES: u64 = 16 * 1024 * 1024;
     let mut seen = HashSet::new();
     let mut assets = Vec::new();
+    let mut total_raw_bytes: u64 = 0;
     for path in std::iter::once(&view.entry)
         .chain(&view.styles)
         .chain(&view.assets)
@@ -178,18 +192,17 @@ pub fn read_view_assets_for_projection(
             continue;
         }
         let opened = open_declared(dir, path)?;
-        if opened.len > MAX_PROJECTION_ASSET_BYTES {
-            return Err(format!("视图投影资源过大: {path}"));
-        }
+        let next_total = check_projection_budget(total_raw_bytes, opened.len, path)?;
         let mut bytes = Vec::with_capacity(opened.len as usize);
         opened
             .file
-            .take(MAX_PROJECTION_ASSET_BYTES + 1)
+            .take(MAX_PROJECTION_TOTAL_RAW_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("读取视图资源失败 {path}: {e}"))?;
         if bytes.len() as u64 != opened.len {
             return Err(format!("视图资源大小发生变化: {path}"));
         }
+        total_raw_bytes = next_total;
         assets.push(hypercom_protocol::RemoteViewAssetDto {
             rel_path: path.clone(),
             mime: mime_for_path(path).to_string(),
@@ -368,5 +381,37 @@ mod tests {
         fs::write(outside.path().join("page.html"), b"outside").unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("alias")).unwrap();
         assert!(metadata_resource(root.path(), "alias/page.html").is_err());
+    }
+
+    #[test]
+    fn projection_budget_enforces_combined_frame_limit() {
+        let first = check_projection_budget(0, 600 * 1024, "ui/main.js").unwrap();
+        assert_eq!(first, 600 * 1024);
+        let err = check_projection_budget(first, 600 * 1024, "ui/extra.css").unwrap_err();
+        assert!(err.contains("超过上限"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn projection_assets_reject_combined_payload_exceeding_frame_budget() {
+        let root = TestDirectory::new();
+        fs::create_dir(root.path().join("ui")).unwrap();
+        fs::write(root.path().join("ui/main.js"), vec![b'a'; 600 * 1024]).unwrap();
+        fs::write(root.path().join("ui/extra.css"), vec![b'b'; 600 * 1024]).unwrap();
+        let view = UiView {
+            id: "big".into(),
+            label: "Big".into(),
+            mode: crate::plugin::ViewMode::Isolated,
+            worker: true,
+            entry: "ui/main.js".into(),
+            styles: vec!["ui/extra.css".into()],
+            assets: vec![],
+            modes: vec![],
+            input: "none".into(),
+            placements: vec!["workspace-tab".into()],
+            port_binding: "none".into(),
+            restore_on_startup: false,
+        };
+        let err = read_view_assets_for_projection(root.path(), &view).unwrap_err();
+        assert!(err.contains("超过上限"), "unexpected error: {err}");
     }
 }

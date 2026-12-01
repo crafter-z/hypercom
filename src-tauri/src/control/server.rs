@@ -135,6 +135,9 @@ impl ControlHub {
             .release_by_owner(Some(&self.event_hub), &conn_owner)
             .await;
         self.release_remote_leases_by_owner(&conn_owner).await;
+        let app = self.app_handle();
+        self.plugin_bridge
+            .close_remote_views_by_owner(app.as_ref(), &conn_owner);
     }
 
     pub async fn start_remote(

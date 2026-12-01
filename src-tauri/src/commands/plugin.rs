@@ -1637,7 +1637,13 @@ pub async fn set_plugin_permissions(
         state
             .control_hub
             .plugin_bridge()
-            .retire_plugin(Some(window.app_handle()), &id);
+            .retire_plugin_tools(&id);
+    }
+    if !permissions.iter().any(|p| p == "ui:view") {
+        state
+            .control_hub
+            .plugin_bridge()
+            .retire_plugin_remote_views(Some(window.app_handle()), &id);
     }
     let view_result = plugin::view_runtime::retire_denied(window.app_handle(), &id, &permissions).await;
     let snapshot = result.finish(view_result)?;

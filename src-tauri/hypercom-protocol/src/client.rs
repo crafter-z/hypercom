@@ -19,6 +19,22 @@ use zeroize::{Zeroize, Zeroizing};
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_millis(MAX_EXPECT_MS + 10_000);
+const DEFAULT_PLUGIN_INVOKE_MS: u64 = 30_000;
+const MIN_PLUGIN_INVOKE_MS: u64 = 100;
+const MAX_PLUGIN_INVOKE_MS: u64 = 300_000;
+const PLUGIN_INVOKE_TIMEOUT_MARGIN_MS: u64 = 15_000;
+
+fn call_timeout_for_command(cmd: &ControlCommand) -> Duration {
+    match cmd {
+        ControlCommand::InvokePluginTool { timeout_ms, .. } => {
+            let effective = timeout_ms
+                .unwrap_or(DEFAULT_PLUGIN_INVOKE_MS)
+                .clamp(MIN_PLUGIN_INVOKE_MS, MAX_PLUGIN_INVOKE_MS);
+            Duration::from_millis(effective.saturating_add(PLUGIN_INVOKE_TIMEOUT_MARGIN_MS))
+        }
+        _ => CALL_TIMEOUT,
+    }
+}
 
 /// Asynchronous control client usable inside an existing Tokio runtime (e.g.
 /// Tauri commands or async daemon bridges).
@@ -134,10 +150,16 @@ impl AsyncControlClient {
         &self.hello
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.stream.is_some()
+    }
+
     pub async fn call(&mut self, cmd: impl Borrow<ControlCommand>) -> Result<Value, HostError> {
-        let value = serde_json::to_value(cmd.borrow())
+        let cmd_ref = cmd.borrow();
+        let timeout = call_timeout_for_command(cmd_ref);
+        let value = serde_json::to_value(cmd_ref)
             .map_err(|err| HostError::new("invalid_request", err))?;
-        self.call_raw(value).await
+        self.call_raw_with_timeout(value, timeout).await
     }
 
     pub async fn call_typed<T: DeserializeOwned>(
@@ -154,6 +176,14 @@ impl AsyncControlClient {
     }
 
     pub async fn call_raw(&mut self, value: Value) -> Result<Value, HostError> {
+        self.call_raw_with_timeout(value, CALL_TIMEOUT).await
+    }
+
+    pub async fn call_raw_with_timeout(
+        &mut self,
+        value: Value,
+        timeout: Duration,
+    ) -> Result<Value, HostError> {
         let bytes =
             serde_json::to_vec(&value).map_err(|err| HostError::new("invalid_request", err))?;
         if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
@@ -168,7 +198,7 @@ impl AsyncControlClient {
                 "connection retired; reconnect explicitly",
             )
         })?;
-        let outcome = tokio::time::timeout(CALL_TIMEOUT, async {
+        let outcome = tokio::time::timeout(timeout, async {
             write_frame(pipe, &bytes).await?;
             read_reply(pipe).await
         })
@@ -444,5 +474,34 @@ mod tests {
         assert_eq!(loans, json!([]));
 
         tls_server.await.unwrap();
+    }
+
+    #[test]
+    fn invoke_plugin_tool_timeout_extends_beyond_default_call_timeout() {
+        assert_eq!(call_timeout_for_command(&ControlCommand::Ports), CALL_TIMEOUT);
+        let long_invoke = ControlCommand::InvokePluginTool {
+            target: None,
+            plugin_id: "demo".into(),
+            tool: "flash".into(),
+            args: json!({}),
+            artifacts: None,
+            timeout_ms: Some(240_000),
+        };
+        assert_eq!(
+            call_timeout_for_command(&long_invoke),
+            Duration::from_millis(240_000 + PLUGIN_INVOKE_TIMEOUT_MARGIN_MS)
+        );
+        let capped_invoke = ControlCommand::InvokePluginTool {
+            target: None,
+            plugin_id: "demo".into(),
+            tool: "flash".into(),
+            args: json!({}),
+            artifacts: None,
+            timeout_ms: Some(999_999),
+        };
+        assert_eq!(
+            call_timeout_for_command(&capped_invoke),
+            Duration::from_millis(MAX_PLUGIN_INVOKE_MS + PLUGIN_INVOKE_TIMEOUT_MARGIN_MS)
+        );
     }
 }

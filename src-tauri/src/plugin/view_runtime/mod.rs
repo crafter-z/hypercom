@@ -535,7 +535,15 @@ pub async fn send(source: tauri::Webview, id: String, mut message: Value) -> Res
 }
 fn retire_registry(id: Option<&str>, plugin: Option<&str>) -> Vec<String> {
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
-    let ids: Vec<_> = registry.live.iter().filter(|(key, session)| id.is_none_or(|id| id == key.as_str()) && plugin.is_none_or(|plugin| plugin == session.binding.plugin_id)).map(|(id, _)| id.clone()).collect();
+    let ids: Vec<_> = registry
+        .live
+        .iter()
+        .filter(|(key, session)| {
+            id.is_none_or(|id| id == key.as_str())
+                && plugin.is_none_or(|plugin| !session.projected && plugin == session.binding.plugin_id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     for id in &ids { if let Some(session) = registry.live.remove(id) { session.alive.store(false, Ordering::Release); } }
     #[cfg(any(windows, test))]
     prune_binary_rates(&mut registry);
@@ -1038,5 +1046,57 @@ mod tests {
         assert!(!view_retired_by_grants(&session(true, false, None), &with_clipboard), "trusted-web views are not retired by clipboard-only changes");
         assert!(view_retired_by_grants(&session(false, false, Some("rx:bytes")), &storage), "missing input permission retires");
         assert!(view_retired_by_grants(&session(false, false, None), &grants(&["storage"])), "missing ui:view retires");
+    }
+
+    #[test]
+    fn retire_plugin_preserves_projected_remote_views_of_same_plugin_id() {
+        let local_id = format!("test-local-{}", uuid::Uuid::new_v4());
+        let projected_id = format!("test-projected-{}", uuid::Uuid::new_v4());
+        let make_session = |id: &str, projected: bool| Arc::new(Session {
+            binding: Binding {
+                plugin_id: "com.example.shared".into(),
+                install_generation: "gen-1".into(),
+                view_id: "main".into(),
+                tab_id: id.into(),
+                placement: "workspace-tab".into(),
+                bound_port_id: None,
+                tab_session_id: id.into(),
+                view_instance_id: id.into(),
+                port_mode: None,
+                worker_epoch: 1,
+                stream_epoch: 0,
+            },
+            alive: Arc::new(AtomicBool::new(true)),
+            trusted_web: false,
+            clipboard: false,
+            projected,
+            permission: None,
+            #[cfg(windows)]
+            interaction_rate: Mutex::new(InteractionRate::new()),
+            control_rate: Mutex::new(TokenBucket::new(128.0)),
+            timeline_preview_rate: Mutex::new(TokenBucket::new(TIMELINE_PREVIEW_RATE)),
+            timeline_control_rate: Mutex::new(TokenBucket::new(TIMELINE_CONTROL_RATE)),
+            #[cfg(windows)]
+            binary_rate_reported: AtomicBool::new(false),
+            document: Mutex::new(DocumentState::default()),
+        });
+
+        let local_session = make_session(&local_id, false);
+        let projected_session = make_session(&projected_id, true);
+        {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.live.insert(local_id.clone(), Arc::clone(&local_session));
+            reg.live.insert(projected_id.clone(), Arc::clone(&projected_session));
+        }
+
+        let retired = retire_registry(None, Some("com.example.shared"));
+        assert!(retired.contains(&local_id));
+        assert!(!retired.contains(&projected_id));
+        assert!(!local_session.alive.load(Ordering::Acquire));
+        assert!(projected_session.alive.load(Ordering::Acquire));
+
+        // Cleanup the projected test entry by explicit id
+        let cleaned = retire_registry(Some(&projected_id), None);
+        assert_eq!(cleaned, vec![projected_id]);
     }
 }

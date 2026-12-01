@@ -29,6 +29,9 @@ const MAX_REMOTE_VIEW_EVENTS: usize = 4096;
 const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 30_000;
 const MIN_INVOKE_TIMEOUT_MS: u64 = 100;
 const MAX_INVOKE_TIMEOUT_MS: u64 = 300_000;
+const FINISHED_JOB_TTL_MS: i64 = 30 * 60 * 1000;
+/// Cap serialized page event payload well below protocol MAX_FRAME_BYTES (2 MiB).
+const MAX_PAGE_PAYLOAD_BYTES: usize = 1_280 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +56,7 @@ struct PluginJobEntry {
     state: String,
     result: Option<Value>,
     error: Option<HostError>,
+    finished_at_ms: Option<i64>,
     next_seq: u64,
     events: VecDeque<PluginJobEventDto>,
     notify: Arc<Notify>,
@@ -90,13 +94,16 @@ impl PluginJobEntry {
     fn snapshot(&self, after_seq: Option<u64>, limit: usize) -> PluginJobStatusDto {
         let latest_seq = self.latest_seq();
         let after = after_seq.unwrap_or(0);
-        let events: Vec<PluginJobEventDto> = self
-            .events
-            .iter()
-            .filter(|ev| ev.seq > after)
-            .take(limit)
-            .cloned()
-            .collect();
+        let mut events = Vec::new();
+        let mut used_bytes = 0usize;
+        for ev in self.events.iter().filter(|ev| ev.seq > after).take(limit) {
+            let approx = serde_json::to_vec(ev).map(|b| b.len()).unwrap_or(256);
+            if !events.is_empty() && used_bytes.saturating_add(approx) > MAX_PAGE_PAYLOAD_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(approx);
+            events.push(ev.clone());
+        }
         let next_seq = events
             .last()
             .map(|ev| ev.seq)
@@ -150,12 +157,16 @@ impl RemoteViewProxyEntry {
     fn page(&self, after_seq: Option<u64>) -> RemoteViewEventPageDto {
         let latest_seq = self.latest_seq();
         let after = after_seq.unwrap_or(0);
-        let events: Vec<RemoteViewEventDto> = self
-            .events
-            .iter()
-            .filter(|ev| ev.seq > after)
-            .cloned()
-            .collect();
+        let mut events = Vec::new();
+        let mut used_bytes = 0usize;
+        for ev in self.events.iter().filter(|ev| ev.seq > after) {
+            let approx = serde_json::to_vec(ev).map(|b| b.len()).unwrap_or(256);
+            if !events.is_empty() && used_bytes.saturating_add(approx) > MAX_PAGE_PAYLOAD_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(approx);
+            events.push(ev.clone());
+        }
         let next_seq = events
             .last()
             .map(|ev| ev.seq)
@@ -396,6 +407,7 @@ impl PluginControlBridge {
             state: "running".to_string(),
             result: None,
             error: None,
+            finished_at_ms: None,
             next_seq: 1,
             events: VecDeque::new(),
             notify: Arc::new(Notify::new()),
@@ -432,6 +444,7 @@ impl PluginControlBridge {
                 "done" => {
                     entry.state = "completed".to_string();
                     entry.result = result;
+                    entry.finished_at_ms = Some(now_ms());
                 }
                 "error" => {
                     entry.state = "failed".to_string();
@@ -439,12 +452,14 @@ impl PluginControlBridge {
                         "plugin_error",
                         error.unwrap_or_else(|| "plugin job failed".to_string()),
                     ));
+                    entry.finished_at_ms = Some(now_ms());
                 }
                 "cancelled" => {
                     entry.state = "cancelled".to_string();
                     if let Some(msg) = error {
                         entry.error = Some(HostError::new("cancelled", msg));
                     }
+                    entry.finished_at_ms = Some(now_ms());
                 }
                 _ => {}
             }
@@ -535,6 +550,7 @@ impl PluginControlBridge {
             if was_running {
                 entry.state = "cancelled".to_string();
                 entry.error = Some(HostError::new("cancelled", "plugin job cancelled"));
+                entry.finished_at_ms = Some(now_ms());
                 entry.push_event("cancelled", Some("cancelled".to_string()), None, None, None);
             }
             (
@@ -594,6 +610,25 @@ impl PluginControlBridge {
                 "forbidden",
                 "trusted-web views cannot be projected remotely",
             ));
+        }
+        let has_port = bound_port_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        match view.port_binding.as_str() {
+            "required" if !has_port => {
+                return Err(HostError::new(
+                    "invalid_request",
+                    format!("plugin view '{plugin_id}.{view_id}' requires a bound port"),
+                ));
+            }
+            "none" if has_port => {
+                return Err(HostError::new(
+                    "invalid_request",
+                    format!("plugin view '{plugin_id}.{view_id}' does not accept a bound port"),
+                ));
+            }
+            _ => {}
         }
 
         let assets = resources::read_view_assets_for_projection(&plugins_dir.join(plugin_id), view)
@@ -854,7 +889,7 @@ impl PluginControlBridge {
         }
     }
 
-    pub fn retire_plugin(&self, app: Option<&AppHandle>, plugin_id: &str) {
+    pub fn retire_plugin_tools(&self, plugin_id: &str) {
         if let Ok(mut guard) = self.tools.lock() {
             guard.retain(|t| t.plugin_id != plugin_id);
         }
@@ -875,6 +910,7 @@ impl PluginControlBridge {
         }
         let mut notify_jobs = Vec::new();
         if let Ok(mut guard) = self.jobs.lock() {
+            let finished = now_ms();
             for entry in guard.values_mut() {
                 if entry.plugin_id == plugin_id && entry.state == "running" {
                     entry.state = "cancelled".to_string();
@@ -882,6 +918,7 @@ impl PluginControlBridge {
                         "cancelled",
                         format!("plugin '{plugin_id}' was retired"),
                     ));
+                    entry.finished_at_ms = Some(finished);
                     entry.push_event(
                         "cancelled",
                         Some("plugin retired".to_string()),
@@ -896,6 +933,9 @@ impl PluginControlBridge {
         for notify in notify_jobs {
             notify.notify_waiters();
         }
+    }
+
+    pub fn retire_plugin_remote_views(&self, app: Option<&AppHandle>, plugin_id: &str) {
         let closed_views: Vec<String> = {
             if let Ok(mut guard) = self.remote_views.lock() {
                 let ids: Vec<String> = guard
@@ -923,6 +963,29 @@ impl PluginControlBridge {
                 );
             }
         }
+    }
+
+    pub fn retire_plugin(&self, app: Option<&AppHandle>, plugin_id: &str) {
+        self.retire_plugin_tools(plugin_id);
+        self.retire_plugin_remote_views(app, plugin_id);
+    }
+
+    pub fn reap_finished_jobs(&self) -> usize {
+        self.reap_finished_jobs_at(now_ms())
+    }
+
+    pub(crate) fn reap_finished_jobs_at(&self, now: i64) -> usize {
+        let Ok(mut guard) = self.jobs.lock() else {
+            return 0;
+        };
+        let before = guard.len();
+        guard.retain(|_, entry| {
+            entry.state == "running"
+                || entry
+                    .finished_at_ms
+                    .is_none_or(|finished| now.saturating_sub(finished) < FINISHED_JOB_TTL_MS)
+        });
+        before.saturating_sub(guard.len())
     }
 }
 
@@ -1071,5 +1134,96 @@ mod tests {
         assert_eq!(rx.await.unwrap().unwrap_err().code, "host_unavailable");
         let status = bridge.poll_job(&ControlPrincipal::Local, "job-a", None, 0, None).await.unwrap();
         assert_eq!(status.state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn split_permission_retirement_isolates_tools_from_remote_views() {
+        let bridge = PluginControlBridge::new();
+        bridge.sync_plugin_tools(vec![PluginToolDescriptorDto {
+            host: "local".into(),
+            host_label: None,
+            plugin_id: "com.example.p".into(),
+            plugin_name: "P".into(),
+            install_generation: "gen-1".into(),
+            tool: "run".into(),
+            description: "Run".into(),
+            access: "observe".into(),
+            mode: "job".into(),
+            port_scoped: false,
+            accepts_artifacts: false,
+            input_schema: json!({"type": "object"}),
+        }]);
+        bridge.create_job_entry(ControlPrincipal::Local, "job-p", "com.example.p", "run").unwrap();
+        bridge.remote_views.lock().unwrap().insert(
+            "view-p".into(),
+            RemoteViewProxyEntry {
+                remote_instance_id: "view-p".into(),
+                plugin_id: "com.example.p".into(),
+                owner_tag: "owner-1".into(),
+                closed: false,
+                next_seq: 1,
+                events: VecDeque::new(),
+                notify: Arc::new(Notify::new()),
+            },
+        );
+
+        // Revoking control:expose retires tools & jobs without closing remote views
+        bridge.retire_plugin_tools("com.example.p");
+        assert!(bridge.list_local_tools().is_empty());
+        assert_eq!(bridge.poll_job(&ControlPrincipal::Local, "job-p", None, 0, None).await.unwrap().state, "cancelled");
+        assert!(bridge.poll_remote_view_events("owner-1", "view-p", None, 0).await.is_ok());
+
+        // Re-add a running job and revoke ui:view: closes remote view without killing jobs
+        bridge.create_job_entry(ControlPrincipal::Local, "job-p2", "com.example.p", "run").unwrap();
+        bridge.retire_plugin_remote_views(None, "com.example.p");
+        assert_eq!(
+            bridge.poll_remote_view_events("owner-1", "view-p", None, 0).await.unwrap_err().code,
+            "not_found"
+        );
+        assert_eq!(bridge.poll_job(&ControlPrincipal::Local, "job-p2", None, 0, None).await.unwrap().state, "running");
+    }
+
+    #[tokio::test]
+    async fn remote_view_and_job_pages_respect_frame_byte_budget_and_reap_finished_jobs() {
+        let bridge = PluginControlBridge::new();
+        bridge.remote_views.lock().unwrap().insert(
+            "view-big".into(),
+            RemoteViewProxyEntry {
+                remote_instance_id: "view-big".into(),
+                plugin_id: "com.example.big".into(),
+                owner_tag: "owner-big".into(),
+                closed: false,
+                next_seq: 1,
+                events: VecDeque::new(),
+                notify: Arc::new(Notify::new()),
+            },
+        );
+        let chunk = "x".repeat(400 * 1024);
+        for i in 0..6 {
+            bridge.push_remote_view_event("view-big", "state", json!({ "idx": i, "blob": chunk })).unwrap();
+        }
+        let first = bridge.poll_remote_view_events("owner-big", "view-big", Some(0), 0).await.unwrap();
+        assert!(first.events.len() < 6, "first page must paginate within frame byte budget");
+        assert!(!first.events.is_empty());
+        let wire_bytes = serde_json::to_vec(&first).unwrap().len();
+        assert!(wire_bytes < hypercom_protocol::MAX_FRAME_BYTES);
+        let second = bridge
+            .poll_remote_view_events("owner-big", "view-big", Some(first.next_seq), 0)
+            .await
+            .unwrap();
+        assert!(!second.events.is_empty());
+        assert_eq!(second.events[0].seq, first.next_seq + 1);
+
+        // Finished jobs are reaped after TTL while running jobs survive
+        bridge.create_job_entry(ControlPrincipal::Local, "job-run", "com.example.big", "t").unwrap();
+        bridge.create_job_entry(ControlPrincipal::Local, "job-done", "com.example.big", "t").unwrap();
+        bridge
+            .push_job_event("job-done", "done", None, None, Some(1.0), None, Some(json!({})), None)
+            .unwrap();
+        let finished_at = bridge.jobs.lock().unwrap().get("job-done").unwrap().finished_at_ms.unwrap();
+        assert_eq!(bridge.reap_finished_jobs_at(finished_at + FINISHED_JOB_TTL_MS - 1), 0);
+        assert_eq!(bridge.reap_finished_jobs_at(finished_at + FINISHED_JOB_TTL_MS), 1);
+        assert!(bridge.poll_job(&ControlPrincipal::Local, "job-done", None, 0, None).await.is_err());
+        assert!(bridge.poll_job(&ControlPrincipal::Local, "job-run", None, 0, None).await.is_ok());
     }
 }

@@ -59,18 +59,18 @@ impl ArtifactStore {
         total_bytes: Option<u64>,
         ttl_ms: Option<u64>,
     ) -> Result<String, HostError> {
-        fs::create_dir_all(&self.base_dir).map_err(|err| {
-            HostError::new(
-                "host_unavailable",
-                format!("failed to create artifact staging directory: {err}"),
-            )
-        })?;
+        ensure_private_artifact_dir(&self.base_dir)?;
         let safe_name = sanitize_artifact_name(name);
         let upload_id = Uuid::new_v4().to_string();
         let part_path = self.base_dir.join(format!("{upload_id}.part"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
             .open(&part_path)
             .map_err(|err| {
                 HostError::new(
@@ -335,10 +335,108 @@ impl ArtifactStore {
         let _ = fs::remove_dir_all(&self.base_dir);
     }
 
+    pub(crate) fn stage_local_file(
+        &self,
+        owner: ControlPrincipal,
+        source_path: &std::path::Path,
+        ttl_ms: Option<u64>,
+    ) -> Result<(PathBuf, ArtifactInfoDto), HostError> {
+        use std::io::Read as _;
+
+        let mut source = File::open(source_path).map_err(|err| {
+            HostError::new("host_unavailable", format!("failed to open selected file: {err}"))
+        })?;
+        let meta = source.metadata().map_err(|err| {
+            HostError::new("host_unavailable", format!("failed to stat selected file: {err}"))
+        })?;
+        if !meta.is_file() {
+            return Err(HostError::new(
+                "invalid_request",
+                "selected artifact path is not a regular file",
+            ));
+        }
+        let name = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact.bin");
+        let upload_id = self.begin(owner.clone(), name, Some(meta.len()), ttl_ms)?;
+        let mut buf = vec![0u8; MAX_ARTIFACT_CHUNK_BYTES];
+        let mut offset: u64 = 0;
+        loop {
+            let n = match source.read(&mut buf) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.abort(&owner, &upload_id);
+                    return Err(HostError::new(
+                        "host_unavailable",
+                        format!("failed to read selected file: {err}"),
+                    ));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            if let Err(err) = self.write_chunk(&owner, &upload_id, offset, &buf[..n]) {
+                self.abort(&owner, &upload_id);
+                return Err(err);
+            }
+            offset = offset.saturating_add(n as u64);
+        }
+        let info = self.commit(&owner, &upload_id, None)?;
+        let (staged_path, resolved) = self.resolve(&owner, &info.artifact_id).ok_or_else(|| {
+            HostError::new("host_unavailable", "staged artifact missing immediately after commit")
+        })?;
+        Ok((staged_path, resolved))
+    }
+
     #[cfg(test)]
     pub(crate) fn base_dir(&self) -> &std::path::Path {
         &self.base_dir
     }
+}
+
+fn ensure_private_artifact_dir(dir: &std::path::Path) -> Result<(), HostError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|err| {
+                        HostError::new(
+                            "host_unavailable",
+                            format!("failed to create artifact parent directory: {err}"),
+                        )
+                    })?;
+            }
+        }
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|err| {
+                    HostError::new(
+                        "host_unavailable",
+                        format!("failed to create artifact staging directory: {err}"),
+                    )
+                })?;
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).map_err(|err| {
+            HostError::new(
+                "host_unavailable",
+                format!("failed to create artifact staging directory: {err}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub fn sanitize_artifact_name(raw: &str) -> String {
@@ -487,5 +585,33 @@ mod tests {
 
         store.cleanup_all();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_local_file_streams_hashes_and_resolves_without_touching_sibling_authority() {
+        let root = std::env::temp_dir().join(format!("hc-art-local-{}", Uuid::new_v4()));
+        let auth_dir = root.join("control-authority");
+        let artifacts_dir = crate::control::resolve_artifacts_dir(&auth_dir);
+        assert_ne!(artifacts_dir, auth_dir.join("artifacts"));
+        assert!(!artifacts_dir.starts_with(&auth_dir));
+
+        fs::create_dir_all(&root).unwrap();
+        let source_file = root.join("firmware.bin");
+        let payload = vec![0xA5u8; 600_000];
+        fs::write(&source_file, &payload).unwrap();
+        let expected_sha = hex_lower(&Sha256::digest(&payload));
+
+        let store = ArtifactStore::new(artifacts_dir.clone());
+        let (staged_path, info) = store
+            .stage_local_file(ControlPrincipal::Local, &source_file, Some(60_000))
+            .unwrap();
+        assert!(!auth_dir.exists(), "staging artifacts must never pre-create authority dir");
+        assert_eq!(info.name, "firmware.bin");
+        assert_eq!(info.size_bytes, payload.len() as u64);
+        assert_eq!(info.sha256, expected_sha);
+        assert_eq!(fs::read(&staged_path).unwrap(), payload);
+
+        store.cleanup_all();
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -133,6 +133,14 @@ pub struct ControlHub {
     shutdown_tx: watch::Sender<bool>,
 }
 
+pub(crate) fn resolve_artifacts_dir(state_dir: &Path) -> PathBuf {
+    state_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("control-artifacts"))
+        .unwrap_or_else(|| state_dir.join("artifacts"))
+}
+
 impl ControlHub {
     pub fn new(
         serial_manager: Arc<Mutex<serial::SerialManager>>,
@@ -143,7 +151,7 @@ impl ControlHub {
     ) -> Self {
         let endpoint_name = resolve_endpoint_name();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
-        let artifact_store = Arc::new(artifacts::ArtifactStore::new(state_dir.join("artifacts")));
+        let artifact_store = Arc::new(artifacts::ArtifactStore::new(resolve_artifacts_dir(&state_dir)));
         let plugin_bridge = Arc::new(plugin_bridge::PluginControlBridge::new());
         Self {
             host_id: Uuid::new_v4().to_string(),
@@ -240,6 +248,10 @@ impl ControlHub {
                                 if removed > 0 {
                                     log::info!("Reaped {removed} expired staged artifact(s)");
                                 }
+                            }
+                            let reaped_jobs = hub.plugin_bridge.reap_finished_jobs();
+                            if reaped_jobs > 0 {
+                                log::info!("Reaped {reaped_jobs} expired finished plugin job(s)");
                             }
                         }
                     }
