@@ -1,15 +1,15 @@
 ---
 name: hypercom-serial
-description: Control local and remote serial ports, automate AT/UART request-response flows, pulse DTR/RTS reset lines, run exclusive port loans for flashers (esptool/openocd/pyocd), and invoke HyperCom plugin tools and artifacts via MCP or hypercomctl CLI.
+description: Control local and remote serial ports, automate AT/UART request-response flows, manage disk/diagnostic logs and config.json settings/rules, stream large files, run command sets and workspace UI actions, pulse DTR/RTS lines, run exclusive port loans for flashers, and invoke HyperCom plugin tools and artifacts via MCP or hypercomctl CLI.
 ---
 
 # HyperCom Serial Control
 
-Use this skill when interacting with hardware over UART/serial ports managed by HyperCom (local desktop instance or paired remote lab hosts via `--profile` / `remote::<profile>::<port>`).
+Use this skill when interacting with hardware, configuration, logs, or plugins managed by HyperCom (local desktop instance or paired remote lab hosts via `--profile` / `remote::<profile>::<port>`).
 
 ## Choosing MCP vs `hypercomctl` CLI
 
-- **Prefer MCP tools** (`hypercomctl mcp`) when running inside an MCP-capable AI client: structured JSON schemas, persistent host connection, MCP resources (`hypercom://ports`, `hypercom://leases`, `hypercom://plugin-tools`, `hypercom://host`), and dynamic plugin tools (`plugin_<seg>_<tool>` / `remote_<profile>_<seg>_<tool>`).
+- **Prefer MCP tools** (`hypercomctl mcp`) when running inside an MCP-capable AI client: structured JSON schemas, persistent host connection, MCP resources (`hypercom://host`, `hypercom://ports`, `hypercom://leases`, `hypercom://plugin-tools`, `hypercom://config`), and dynamic plugin tools (`plugin_<seg>_<tool>` / `remote_<profile>_<seg>_<tool>`).
 - **Use `hypercomctl` CLI** in shell/CI automation with `--format json` or `--format ndjson`:
   - Exit codes:
     - `0`: success
@@ -29,9 +29,11 @@ Use this skill when interacting with hardware over UART/serial ports managed by 
 4. **Upload firmware before invoking artifact-accepting plugin tools**: call `upload_artifact` (MCP) or `hypercomctl artifact upload <FILE_PATH>` (CLI) first, then pass the returned `artifactId` in `artifacts`.
 5. **Respect generation CAS (`expectedGeneration` / `--generation`)**: if a port closes/reopens or is loaned, its `generation` increments. Pass the observed `generation` when strict ordering matters.
 6. **Use `set_flow_control` / `hypercomctl flow` for reset pulses**: use `pulseDtrMs` / `pulseRtsMs` or `--pulse-dtr` / `--pulse-rts` (1..=10000 ms) instead of manual sleep loops when resetting boards into bootloader mode.
+7. **Always mutate `config.json` through the host API**: use `get_config` / `patch_config` / `upsert_config_entity` / `delete_config_entity` (or `hypercomctl config ...`) instead of editing `config.json` directly on disk—host mutations clamp bounds, advance `revision`, sync runtime loggers, preserve the `pluginConfigs` security boundary, and push live updates to the GUI without clobbering unsaved editor drafts.
+8. **Use `send_serial_file` / `hypercomctl send-file` for >64 KiB streams and `logs` tools for disk logs**: `read_recent_rx` / `tail` observe the live in-memory ring buffer; use `list_log_files` + `read_log_file` (`hypercomctl logs`) for full persisted serial logs and `read_diag_log` (`hypercomctl diag`) for HyperCom diagnostics.
 
 ## Reference Guides
 
-- [CLI Reference](references/cli-reference.md) — all `hypercomctl` subcommands, flags, remote profiles, `doctor`, `env-path`, and exit codes.
-- [MCP Tools, Resources & Prompts](references/mcp-tools.md) — all 21 static MCP tools, dynamic plugin tools, resources, and prompt templates.
-- [End-to-End Workflows](references/workflows.md) — AT probing, firmware flashing with `loan`, DTR/RTS reset, live RX tailing, plugin jobs, and remote hosts.
+- [CLI Reference](references/cli-reference.md) — all `hypercomctl` subcommands (`config`, `logs`, `diag`, `send-file`, `sim`, `ui`, `cmdset`, `remote`, etc.), flags, `doctor`, `env-path`, and exit codes.
+- [MCP Tools, Resources & Prompts](references/mcp-tools.md) — all 50 static MCP tools, dynamic plugin tools, 5 MCP resources, and prompt templates.
+- [End-to-End Workflows](references/workflows.md) — AT probing, firmware flashing with `loan`, streamed file transfers, disk logs, `config.json` rules/presets, command sets, and remote hosts.

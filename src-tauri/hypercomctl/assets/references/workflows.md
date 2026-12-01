@@ -98,3 +98,34 @@ hypercomctl remote check --profile lab-bench
 - Direct remote CLI target: `hypercomctl --profile lab-bench --format json ports`
 - Or via local HyperCom host bridging connected remote ports: `remote::lab-bench::COM3`
 - Dedicated MCP server for a remote host: `hypercomctl --profile lab-bench mcp`
+
+## 7. Mutate `config.json` & Trigger/Preset Entities Safely
+
+Never write `config.json` directly while HyperCom is running; use the host config commands so bounds are clamped, revision CAS is enforced, and GUI state updates live:
+
+**CLI:**
+```bash
+# Inspect current config & revision
+hypercomctl --format json config get
+# Upsert a trigger rule (with empty id to auto-generate UUID)
+hypercomctl --format json config set-entity triggerRules --json '{"id":"","name":"Wake AT","pattern":"READY","isRegex":false,"matchType":"contains","actionType":"respond","actionContent":"AT\\r\\n","actionIsHex":false,"isEnabled":true}'
+# Focus port tab & run a saved command set
+hypercomctl --format json ui focus COM3 --open
+hypercomctl --format json cmdset run <SET_ID> --port COM3
+```
+
+**MCP:** `get_config` -> `upsert_config_entity` / `patch_config` -> `focus_port_tab` -> `start_command_set` / `stop_cyclic_send`.
+
+## 8. Stream Large Files (>64 KiB) & Inspect Disk Logs
+
+**CLI:**
+```bash
+# Stream a 2 MiB binary directly over COM3 in 16 KiB chunks
+hypercomctl --format json send-file COM3 --file ./image.bin --chunk-size 16384 --delay 5ms --wait
+# List and read persisted disk log files (and HyperCom diagnostics)
+hypercomctl --format json logs list COM3
+hypercomctl --format json logs read "<relPath>" --tail 65536
+hypercomctl --format json diag read --limit 500
+```
+
+**MCP:** `send_serial_file` (with `filePath` locally or `artifactId` for local/remote) and `list_log_files` + `read_log_file` / `start_logging` / `stop_logging` / `read_diag_log`.

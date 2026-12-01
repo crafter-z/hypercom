@@ -39,6 +39,25 @@ hypercomctl [--host NAME | --profile NAME] [--format text|json|ndjson] <COMMAND>
 - **`request <PORT> (--text TEXT | --hex HEX | --stdin | --file PATH) [--eol ...] (--expect-line LINE | --expect-text TEXT | --expect-hex HEX) [--timeout 3s] [--source NAME] [--generation N]`** — Atomically pre-register an expect pattern, transmit bytes, and wait up to `--timeout` (`1ms..=60s`, default `3s`).
 - **`tail <PORT> [--recent N | --after SEQ] [--count N] [--idle-timeout DUR]`** — Stream live `rx`/`tx`/`status`/`loan`/`note` events (`ndjson` recommended for automation). `--recent` and `--after` are mutually exclusive.
 - **`note <PORT> --text TEXT [--source NAME]`** — Insert a visible `[NOTE]` line into the HyperCom terminal view.
+- **`send-file <PORT> (--file PATH | --artifact ID) [--chunk-size N] [--delay DUR] [--generation N] [--wait]`** — Stream files larger than 64 KiB (up to 100 MiB) directly over an open serial port (local `--file` on local ports, or uploaded `--artifact` on local/remote ports; chunk size `1..=1048576` bytes, inter-chunk delay `0..=60s`).
+- **`send-file status <PORT> <TRANSFER_ID>`** — Poll progress/state of a streamed serial file transfer.
+- **`send-file cancel <PORT> <TRANSFER_ID>`** — Cancel an active streamed serial file transfer.
+
+## Configuration, Logs, Diagnostics & Workspace UI Commands
+
+- **`config get`** — Print host `configPath`, current `revision`, and full `config.json` settings/entities.
+- **`config patch (--json JSON | --file PATH) [--revision N] [--replace]`** — Apply RFC 7396 merge patch (or full replacement with `--replace`) through `ConfigManager`, clamping bounds, syncing runtime loggers, pushing live `config:updated` to the GUI, and guarding `pluginConfigs`.
+- **`config set-entity <KIND> (--json JSON | --file PATH) [--revision N]`** — Create/upsert one entity in `sendCommandSets`, `highlightRuleSets`, `protocolTemplates`, `triggerRules`, `portPresets`, `portToolConfigs`, `portGroups`, or `portMeta` (auto-generates UUID when `id` is empty/omitted; `portMeta` keys by `portId`).
+- **`config delete-entity <KIND> <ID> [--revision N]`** — Delete one entity by `id` (or `portId` for `portMeta`).
+- **`logs list [<PORT>]`** — List persisted serial log files in the host log directory (optionally filtered by local or `remote::<profile>::<port>`).
+- **`logs read <PATH> [--target local|remote::<PROFILE>] [--offset N | --tail N] [--max-bytes N]`** — Read a bounded slice (default 64 KiB, max 512 KiB) of a persisted serial log file (`offset` and `tail` are mutually exclusive).
+- **`logs start <PORT>`** / **`logs stop <PORT>`** — Start or stop/flush disk log recording for a port.
+- **`diag read [--limit N]`** / **`diag clear`** — Read trailing lines (`1..=20000`, default 2000) or clear HyperCom's own diagnostic log (`hypercom-debug.log`).
+- **`sim on | off`** — Toggle development virtual simulation serial ports (`SIM:Loopback` / `SIM:Loopback2`; dev builds only).
+- **`ui state`** — Inspect live HyperCom GUI workspace state (active tab/port, open tabs, port aliases/meta, active cyclic send loops).
+- **`ui focus <PORT> [--open]`** — Focus (and optionally open) a serial port tab in the live HyperCom workspace.
+- **`cmdset run <SET_ID> [--port PORT]`** — Start a saved `SendCommandSet` (one-shot or cyclic) on `<PORT>` (or the active tab port).
+- **`cmdset stop [<PORT>]`** — Stop an active cyclic send loop on `<PORT>` (or the active tab port).
 
 ## Exclusive Port Loan Commands
 
