@@ -10,10 +10,7 @@ import type {
   ExportAgentKitResultDto,
   InstallAgentSkillRequest,
   InstallAgentSkillResultDto,
-  InvitePreviewDto,
   PluginToolDescriptorDto,
-  RemoteClientDto,
-  RemoteInviteDto,
   RemoteProfileSummaryDto,
 } from '../../../services/control';
 
@@ -21,23 +18,13 @@ import type {
 
 const mocks = vi.hoisted(() => ({
   getCollaborationStatus: vi.fn<() => Promise<CollaborationStatusDto>>(),
-  remoteHostListClients: vi.fn<() => Promise<RemoteClientDto[]>>(),
   remoteClientListProfiles: vi.fn<() => Promise<RemoteProfileSummaryDto[]>>(),
   getCliMcpEnvironment: vi.fn<() => Promise<CliMcpEnvironmentDto>>(),
   ensureCliInUserPath: vi.fn<() => Promise<EnsureCliPathResultDto>>(),
   listExposedPluginTools: vi.fn<() => Promise<PluginToolDescriptorDto[]>>(),
   exportAgentKit: vi.fn<(req: ExportAgentKitRequest) => Promise<ExportAgentKitResultDto>>(),
   installAgentSkill: vi.fn<(req: InstallAgentSkillRequest) => Promise<InstallAgentSkillResultDto>>(),
-  remoteHostCreateInvite: vi.fn(),
-  remoteClientInspectInvite: vi.fn<(inviteJson: string) => Promise<InvitePreviewDto>>(),
   reclaimPortLoan: vi.fn(),
-  remoteHostStart: vi.fn(),
-  remoteHostStop: vi.fn(),
-  remoteHostRevokeClient: vi.fn(),
-  remoteClientPair: vi.fn(),
-  remoteClientConnect: vi.fn(),
-  remoteClientDisconnect: vi.fn(),
-  remoteClientRemoveProfile: vi.fn(),
   onRemoteHostsChanged: vi.fn(),
   onSerialToolLoan: vi.fn(),
   notifyError: vi.fn(),
@@ -65,23 +52,13 @@ vi.mock('../../../utils/clipboard', () => ({
 vi.mock('../../../services/tauri', () => ({
   controlService: {
     getCollaborationStatus: () => mocks.getCollaborationStatus(),
-    remoteHostListClients: () => mocks.remoteHostListClients(),
     remoteClientListProfiles: () => mocks.remoteClientListProfiles(),
     getCliMcpEnvironment: () => mocks.getCliMcpEnvironment(),
     ensureCliInUserPath: () => mocks.ensureCliInUserPath(),
     listExposedPluginTools: () => mocks.listExposedPluginTools(),
     exportAgentKit: (req: ExportAgentKitRequest) => mocks.exportAgentKit(req),
     installAgentSkill: (req: InstallAgentSkillRequest) => mocks.installAgentSkill(req),
-    remoteHostCreateInvite: (params: unknown) => mocks.remoteHostCreateInvite(params),
-    remoteClientInspectInvite: (inviteJson: string) => mocks.remoteClientInspectInvite(inviteJson),
     reclaimPortLoan: (portId: string) => mocks.reclaimPortLoan(portId),
-    remoteHostStart: (params: unknown) => mocks.remoteHostStart(params),
-    remoteHostStop: () => mocks.remoteHostStop(),
-    remoteHostRevokeClient: (clientId: string) => mocks.remoteHostRevokeClient(clientId),
-    remoteClientPair: (params: unknown) => mocks.remoteClientPair(params),
-    remoteClientConnect: (profileId: string) => mocks.remoteClientConnect(profileId),
-    remoteClientDisconnect: (profileId: string) => mocks.remoteClientDisconnect(profileId),
-    remoteClientRemoveProfile: (profileId: string) => mocks.remoteClientRemoveProfile(profileId),
   },
   eventService: {
     onRemoteHostsChanged: (...args: unknown[]) => mocks.onRemoteHostsChanged(...args),
@@ -186,12 +163,11 @@ async function setCheckbox(input: HTMLInputElement, checked: boolean): Promise<v
   });
 }
 
-describe('CollaborationSettings devicePlugins integration', () => {
+describe('CollaborationSettings (AI Collaboration)', () => {
   beforeEach(() => {
     resetStoresForTests();
     vi.clearAllMocks();
     mocks.getCollaborationStatus.mockResolvedValue(makeStatus(true));
-    mocks.remoteHostListClients.mockResolvedValue([]);
     mocks.remoteClientListProfiles.mockResolvedValue([]);
     mocks.getCliMcpEnvironment.mockResolvedValue(makeCliEnv());
     mocks.ensureCliInUserPath.mockResolvedValue({
@@ -215,20 +191,11 @@ describe('CollaborationSettings devicePlugins integration', () => {
       skillFile: 'C:\\Users\\alice\\.agents\\skills\\hypercom-serial\\SKILL.md',
       fileCount: 5,
     });
+    mocks.reclaimPortLoan.mockResolvedValue({ state: 'reopened' });
     mocks.writeClipboardText.mockResolvedValue(undefined);
     mocks.openHelpCenter.mockResolvedValue(undefined);
     mocks.onRemoteHostsChanged.mockResolvedValue(() => {});
     mocks.onSerialToolLoan.mockResolvedValue(() => {});
-    mocks.remoteHostCreateInvite.mockResolvedValue({
-      endpoint: '127.0.0.1:7372',
-      serverId: 'srv-1',
-      certificateSha256: 'abc123',
-      code: 'invite-1',
-      ports: [],
-      role: 'control',
-      allowLoan: false,
-      devicePlugins: true,
-    } satisfies RemoteInviteDto);
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -240,204 +207,6 @@ describe('CollaborationSettings devicePlugins integration', () => {
       root.unmount();
     });
     container.remove();
-  });
-
-  it('defaults devicePlugins on when switching to control without forcing it off on role changes, and passes it to createInvite', async () => {
-    await render();
-    const pluginCheckbox = checkboxByText('collaboration.invite.devicePlugins');
-    expect(pluginCheckbox.checked).toBe(false);
-
-    // Switching to control checks devicePlugins automatically when untouched
-    const controlBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.trim() === 'collaboration.role.control',
-    )!;
-    expect(controlBtn).toBeDefined();
-    await act(async () => { controlBtn.click(); });
-    expect(pluginCheckbox.checked).toBe(true);
-
-    // Switching back to observe preserves the checked state
-    const observeBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.trim() === 'collaboration.role.observe',
-    )!;
-    await act(async () => { observeBtn.click(); });
-    expect(pluginCheckbox.checked).toBe(true);
-
-    // Generate invite passes devicePlugins: true
-    const generateBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.trim() === 'collaboration.invite.generate',
-    )!;
-    await act(async () => { generateBtn.click(); });
-    expect(mocks.remoteHostCreateInvite).toHaveBeenCalledWith(expect.objectContaining({
-      role: 'observe',
-      devicePlugins: true,
-    }));
-
-    // Unchecking explicitly works and stays unchecked even if switching to control again
-    await setCheckbox(pluginCheckbox, false);
-    expect(pluginCheckbox.checked).toBe(false);
-    await act(async () => { controlBtn.click(); });
-    expect(pluginCheckbox.checked).toBe(false);
-    await act(async () => { generateBtn.click(); });
-    expect(mocks.remoteHostCreateInvite).toHaveBeenLastCalledWith(expect.objectContaining({
-      role: 'control',
-      devicePlugins: false,
-    }));
-  });
-
-  it('renders plugin badges on clients & profiles and shows devicePlugins in invite preview', async () => {
-    mocks.remoteHostListClients.mockResolvedValue([
-      {
-        clientId: 'client-1',
-        label: 'Lab Client',
-        revoked: false,
-        permissions: { role: 'control', ports: [], allowLoan: false, devicePlugins: true },
-      },
-      {
-        clientId: 'client-2',
-        label: 'Observer Client',
-        revoked: false,
-        permissions: { role: 'observe', ports: [], allowLoan: false, devicePlugins: false },
-      },
-    ]);
-    mocks.remoteClientListProfiles.mockResolvedValue([
-      {
-        id: 'prof-1',
-        label: 'Bench A',
-        endpoint: '10.0.0.2:7372',
-        serverId: 'srv-a',
-        certificateSha256: 'fp-a',
-        clientId: 'cli-a',
-        role: 'control',
-        ports: [],
-        allowLoan: false,
-        devicePlugins: true,
-        status: 'connected',
-        portCount: 1,
-      },
-      {
-        id: 'prof-2',
-        label: 'Bench B',
-        endpoint: '10.0.0.3:7372',
-        serverId: 'srv-b',
-        certificateSha256: 'fp-b',
-        clientId: 'cli-b',
-        role: 'observe',
-        ports: [],
-        allowLoan: false,
-        devicePlugins: false,
-        status: 'disconnected',
-        portCount: 0,
-      },
-    ]);
-    mocks.remoteClientInspectInvite.mockResolvedValue({
-      endpoint: '10.0.0.5:7372',
-      serverId: 'srv-5',
-      certificateSha256: 'fp-5',
-      expired: false,
-      label: 'Preview Bench',
-      ports: [],
-      role: 'write',
-      allowLoan: false,
-      devicePlugins: true,
-    });
-
-    await render();
-
-    // Two rows have devicePlugins=true (client-1 and prof-1) -> two plugin badges
-    const pluginBadges = [...container.querySelectorAll('.port-item-badge')].filter(
-      el => el.textContent?.trim() === 'collaboration.badge.plugins',
-    );
-    expect(pluginBadges).toHaveLength(2);
-
-    // Inspect invite shows preview.devicePlugins
-    const textarea = container.querySelector('.collab-invite-textarea') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-      setter.call(textarea, '{"code":"abc"}');
-      textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    const inspectBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.trim() === 'collaboration.pair.inspect',
-    )!;
-    await act(async () => { inspectBtn.click(); });
-    expect(container.textContent).toContain('collaboration.pair.previewPlugins');
-    expect(container.textContent).toContain('collaboration.pair.previewPluginsAllowed');
-  });
-
-  it('surfaces list errors, clears consumed invite when initial connect fails, and allows cancelling connecting profiles', async () => {
-    mocks.remoteHostListClients.mockRejectedValueOnce(new Error('authority read failed'));
-    mocks.remoteClientListProfiles.mockResolvedValue([
-      {
-        id: 'prof-connecting',
-        label: 'Stuck Bench',
-        endpoint: '10.0.0.9:7372',
-        serverId: 'srv-9',
-        certificateSha256: 'fp-9',
-        clientId: 'cli-9',
-        role: 'observe',
-        ports: ['COM1'],
-        allowLoan: false,
-        devicePlugins: false,
-        status: 'connecting',
-        portCount: 0,
-      },
-    ]);
-    mocks.remoteClientInspectInvite.mockResolvedValue({
-      endpoint: '10.0.0.5:7372',
-      serverId: 'srv-5',
-      certificateSha256: 'fp-5',
-      expired: false,
-      label: 'New Bench',
-      ports: ['COM1'],
-      role: 'observe',
-      allowLoan: false,
-      devicePlugins: false,
-    });
-    mocks.remoteClientPair.mockResolvedValue({
-      id: 'new-bench',
-      label: 'New Bench',
-      endpoint: '10.0.0.5:7372',
-      serverId: 'srv-5',
-      certificateSha256: 'fp-5',
-      clientId: 'cli-new',
-      role: 'observe',
-      ports: ['COM1'],
-      allowLoan: false,
-      devicePlugins: false,
-      status: 'disconnected',
-      portCount: 0,
-    });
-    mocks.remoteClientConnect.mockRejectedValueOnce(new Error('network unreachable'));
-    mocks.remoteClientDisconnect.mockResolvedValue(undefined);
-
-    await render();
-    expect(mocks.notifyError).toHaveBeenCalledWith(expect.any(Error));
-
-    // Connecting profile still allows clicking disconnect
-    const disconnectBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.includes('sidebar.remoteHosts.disconnect'),
-    ) as HTMLButtonElement | undefined;
-    expect(disconnectBtn).toBeDefined();
-    expect(disconnectBtn!.disabled).toBe(false);
-    await act(async () => { disconnectBtn!.click(); });
-    expect(mocks.remoteClientDisconnect).toHaveBeenCalledWith('prof-connecting');
-
-    // Pair succeeds then connect fails -> invite textarea is cleared because invite was consumed
-    const textarea = container.querySelector('.collab-invite-textarea') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-      setter.call(textarea, '{"code":"one-shot"}');
-      textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    const inspectBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.trim() === 'collaboration.pair.inspect',
-    )!;
-    await act(async () => { inspectBtn.click(); });
-    const pairBtn = [...container.querySelectorAll('button')].find(
-      btn => btn.textContent?.trim() === 'collaboration.pair.confirmAndConnect',
-    )!;
-    await act(async () => { pairBtn.click(); });
-    expect(textarea.value).toBe('');
   });
 
   it('renders CLI/PATH status and registers user PATH via ensureCliInUserPath', async () => {
@@ -461,7 +230,7 @@ describe('CollaborationSettings devicePlugins integration', () => {
     expect(container.textContent).toContain('Added to HKCU\\Environment\\Path');
   });
 
-  it('exports .zip and directory agent kits via dialogs with options and target profile', async () => {
+  it('exports .zip and directory agent kits via dialogs with options and shared target profile', async () => {
     mocks.remoteClientListProfiles.mockResolvedValue([
       {
         id: 'lab-a',
@@ -561,19 +330,16 @@ describe('CollaborationSettings devicePlugins integration', () => {
   it('switches MCP clients (codex TOML vs cursor JSON), toggles absPath, and copies AI setup prompt', async () => {
     await render();
 
-    // Default client is cursor -> JSON snippet
     const preBefore = container.querySelector('.collab-workbench-panel .collab-pre')!;
     expect(preBefore.textContent).toContain('"mcpServers"');
     expect(preBefore.textContent).toContain('"command": "hypercomctl"');
 
-    // Toggle absolute path
     const absCheck = checkboxByText('collaboration.workbench.useAbsPath');
     await setCheckbox(absCheck, true);
     expect(container.querySelector('.collab-workbench-panel .collab-pre')!.textContent).toContain(
       'C:\\\\Program Files\\\\HyperCom\\\\hypercomctl.exe',
     );
 
-    // Switch to codex -> TOML snippet
     const codexBtn = [...container.querySelectorAll('button')].find(
       btn => btn.textContent?.trim() === 'collaboration.workbench.client.codex',
     )!;
@@ -583,7 +349,6 @@ describe('CollaborationSettings devicePlugins integration', () => {
     expect(tomlPre).toContain('command = "C:\\\\Program Files\\\\HyperCom\\\\hypercomctl.exe"');
     expect(tomlPre).toContain('args = ["mcp"]');
 
-    // Copy AI Auto-Setup Prompt
     const copyPromptBtn = [...container.querySelectorAll('button')].find(
       btn => btn.textContent?.trim() === 'collaboration.kit.copyPrompt',
     )!;
@@ -596,7 +361,20 @@ describe('CollaborationSettings devicePlugins integration', () => {
     );
   });
 
-  it('displays live exposed plugin tools in tools tab and opens collaboration help article', async () => {
+  it('displays live exposed plugin tools, reclaims active port leases, and opens help article', async () => {
+    mocks.getCollaborationStatus.mockResolvedValue({
+      ...makeStatus(true),
+      activeLoans: [{
+        leaseId: 'lease-1',
+        portId: 'COM5',
+        generation: 1,
+        holder: 'mcp:cursor',
+        reason: 'firmware flash',
+        acquiredAtMs: Date.now(),
+        autoReopen: true,
+        connectionBound: false,
+      }],
+    });
     mocks.listExposedPluginTools.mockResolvedValue([
       {
         host: 'local',
@@ -627,6 +405,16 @@ describe('CollaborationSettings devicePlugins integration', () => {
     ]);
 
     await render();
+
+    // Active port lease row & reclaim
+    expect(container.textContent).toContain('COM5');
+    expect(container.textContent).toContain('mcp:cursor');
+    const reclaimBtn = [...container.querySelectorAll('button')].find(
+      btn => btn.textContent?.trim() === 'collaboration.leases.reclaim',
+    )!;
+    await act(async () => { reclaimBtn.click(); });
+    expect(mocks.reclaimPortLoan).toHaveBeenCalledWith('COM5');
+    expect(mocks.notifySuccess).toHaveBeenCalledWith('collaboration.loan.reclaimed');
 
     // Open collaboration help guide
     const guideBtn = [...container.querySelectorAll('button')].find(

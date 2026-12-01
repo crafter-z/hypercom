@@ -148,9 +148,9 @@ const Sidebar: React.FC = () => {
     useAppStore.getState().removeGroup(groupId);
   }, []);
 
-  const handleOpenCollaboration = useCallback(() => {
+  const handleOpenRemote = useCallback(() => {
     const sys = useSystemStore.getState();
-    sys.setConfigActiveTab('collaboration');
+    sys.setConfigActiveTab('remote');
     sys.toggleConfigModal(true);
   }, []);
 
@@ -309,7 +309,7 @@ const Sidebar: React.FC = () => {
           addedOrderActive={portOrder === 'added'}
           pluginButtons={pluginButtons}
           onPluginClick={(reg, buttonId) => dispatchPluginUiClick(reg, buttonId, { portId: getActivePortId(useAppStore.getState()) ?? undefined })}
-          onOpenCollaboration={handleOpenCollaboration}
+          onOpenCollaboration={handleOpenRemote}
         />
         <SearchBox value={search} onChange={setSearch} />
 
@@ -372,7 +372,7 @@ const Sidebar: React.FC = () => {
             searchActive={Boolean(search.trim())}
             searchQuery={search}
             onMatchedViewsChange={setRemoteViewMatchCount}
-            onOpenManage={handleOpenCollaboration}
+            onOpenManage={handleOpenRemote}
             onRefreshPorts={refreshPorts}
           />
 

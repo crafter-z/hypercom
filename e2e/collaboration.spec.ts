@@ -51,7 +51,7 @@ test('settings can delete historical pairings on both sides through a visible co
   await page.evaluate(async () => {
     const path = '/src/stores/useSystemStore.ts';
     const { useSystemStore } = await import(path);
-    useSystemStore.getState().setConfigActiveTab('collaboration');
+    useSystemStore.getState().setConfigActiveTab('remote');
     useSystemStore.getState().toggleConfigModal(true);
   });
 

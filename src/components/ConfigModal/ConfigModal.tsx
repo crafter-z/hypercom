@@ -17,7 +17,7 @@ import { registerEditorParticipant, requestEditorLeave } from '../../utils/edito
 import { flushFocusedEditor } from '../../utils/flushFocusedEditor';
 import type { AppConfig } from '../../types';
 import {
-  Settings, FileText, HardDrive, Monitor, Palette, Send, Code2, Wrench, Zap, Plug, Radio, X, Maximize2, Minimize2, Search, Check,
+  Settings, FileText, HardDrive, Monitor, Palette, Send, Code2, Wrench, Zap, Plug, Bot, Globe, X, Maximize2, Minimize2, Search, Check,
 } from 'lucide-react';
 import GeneralSettings from './pages/GeneralSettings';
 import LogSettings from './pages/LogSettings';
@@ -30,6 +30,7 @@ import ToolSettings from './pages/ToolSettings';
 import TriggerSettings from './pages/TriggerSettings';
 import PluginSettings from './pages/PluginSettings';
 import CollaborationSettings from './pages/CollaborationSettings';
+import RemoteSettings from './pages/RemoteSettings';
 import Modal from '../shared/Modal';
 import HelpContextButton from '../Help/HelpContextButton';
 
@@ -68,7 +69,8 @@ const navItems: NavItem[] = [
   { id: 'triggers', labelKey: 'config.triggerSettings', keywordsKey: 'configModal.navKeywords.triggers', groupId: 'rulesAutomation', icon: <Zap size={15} /> },
   { id: 'tools', labelKey: 'configModal.nav.tools', keywordsKey: 'configModal.navKeywords.tools', groupId: 'rulesAutomation', icon: <Wrench size={15} /> },
   { id: 'plugins', labelKey: 'configModal.nav.plugins', keywordsKey: 'configModal.navKeywords.plugins', groupId: 'plugins', icon: <Plug size={15} /> },
-  { id: 'collaboration', labelKey: 'configModal.nav.collaboration', keywordsKey: 'configModal.navKeywords.collaboration', groupId: 'plugins', icon: <Radio size={15} /> },
+  { id: 'collaboration', labelKey: 'configModal.nav.collaboration', keywordsKey: 'configModal.navKeywords.collaboration', groupId: 'plugins', icon: <Bot size={15} /> },
+  { id: 'remote', labelKey: 'configModal.nav.remote', keywordsKey: 'configModal.navKeywords.remote', groupId: 'plugins', icon: <Globe size={15} /> },
 ];
 
 const ENTITY_TO_TAB: Record<EntityKey, string> = {
@@ -132,7 +134,8 @@ const CONFIG_HELP_ARTICLES: Record<string, string> = {
   tools: 'tools',
   triggers: 'rules',
   plugins: 'plugins',
-  collaboration: 'settings',
+  collaboration: 'collaboration',
+  remote: 'collaboration',
 };
 const CONFIG_TITLE_ID = 'config-modal-title';
 
@@ -393,6 +396,7 @@ const ConfigModal: React.FC = () => {
       case 'triggers': return <TriggerSettings />;
       case 'plugins': return <PluginSettings />;
       case 'collaboration': return <CollaborationSettings />;
+      case 'remote': return <RemoteSettings />;
       default: return <GeneralSettings />;
     }
   };

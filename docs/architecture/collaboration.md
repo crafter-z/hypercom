@@ -14,7 +14,7 @@
 | 串口事件总线与租约 | `src-tauri/src/serial/{event_hub,lease,managed_loan}.rs` | `SerialEventHub` 有界事件环形缓冲与广播、`PortLeaseRegistry` 租约注册表、`ManagedPortLoan` 关闭/重开屏障 |
 | Tauri 命令桥 | `src-tauri/src/commands/control.rs`、`serial.rs`、`plugin_serial.rs` | 前端协作管理命令、`PortRef` 透明转发、插件工具/视图投影回调、`plugin_pick_local_artifact`、`remote_pick_and_upload_artifact`、`create_projected_plugin_view` 与 `plugin_serial_*` 命令 |
 | 前端能力与控制桥 | `src/services/control.ts`、`src/utils/portCapabilities.ts`、`src/utils/pluginControlBridge.ts` | 协作服务封装、端口能力门控、主窗口插件工具目录同步与远端视图代理转发 |
-| 前端界面 | `CollaborationSettings.tsx`、`RemoteHostsSection.tsx`、`SortablePortItem.tsx` | 协作设置页、侧边栏远程主机与可投影插件视图分区、借用状态/归还交互 |
+| 前端界面 | `CollaborationSettings.tsx`、`RemoteSettings.tsx`、`RemoteHostsSection.tsx`、`SortablePortItem.tsx` | AI 协作与远程串口设置页、侧边栏远程主机与可投影插件视图分区、借用状态/归还交互 |
 
 ## 线协议与传输层
 
@@ -76,7 +76,7 @@
 `PortLeaseRegistry`（`src-tauri/src/serial/lease.rs`）基于 `ManagedPortLoan::reserve_lease` 实现跨入口的显式串口借用：
 
 - **借用与归还闭环**：`acquire` 校验目标端口可用（不可为 `GIT:` TTY 端口，插件借用还额外拒绝 `remote::` 端口）、可选 `expected_generation` CAS、记录原连接参数、暂停自动重连、释放系统 COM/tty 句柄并等待读写线程退出；`release` / `reclaim_port` 或 TTL 到期由 `ControlHub::start_lease_reaper`（每秒扫描一次）释放租约，并按 `auto_reopen` / `reopen_override` 与连接状态决定是否按原参数重开，返回 `LeaseRecovery { state, error? }`。
-- **状态同步**：借用与归还发出 `serial:tool-loan` 与 `serial:note` 事件，并通过 `PortInfo.loan` 随 `list_available_ports` 同步给前端。宿主桌面端可在侧边栏、标签页右键菜单、终端条及设置页「协作与远程」强制回收（`reclaim_port_loan`）。
+- **状态同步**：借用与归还发出 `serial:tool-loan` 与 `serial:note` 事件，并通过 `PortInfo.loan` 随 `list_available_ports` 同步给前端。宿主桌面端可在侧边栏、标签页右键菜单、终端条及设置页「AI 协作」强制回收（`reclaim_port_loan`）。
 - **连接绑定清理**：`connection_bound = true` 的租约绑定持有者标识（`remote:<clientId>:` 或 `plugin:<pluginId>:<installGeneration>`），连接断开、客户端吊销或插件禁用/撤权/重载/卸载时自动释放。
 - **与既有借用的共存**：旧外部工具 `run_port_tool`（`ManagedPortLoan::reserve_legacy`）与插件流式任务 `shell.start({ serialLoan })`（`ManagedPortLoan::reserve`）继续共享底层 `SerialManager.tool_loans` 互斥表，同一端口同一时刻只允许一个借用持有者。
 
