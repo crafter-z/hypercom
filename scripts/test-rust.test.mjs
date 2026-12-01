@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { runRustTests } from './test-rust.mjs';
+import { ensureWindowsTestManifest, runRustTests } from './test-rust.mjs';
 
 function captureLaunch(status = 0) {
   let invocation;
@@ -71,4 +71,18 @@ test('gives separate invocations distinct fixture roots', () => {
   runRustTests([], { launch: first.launch });
   runRustTests([], { launch: second.launch });
   assert.notEqual(first.invocation.options.env.TEMP, second.invocation.options.env.TEMP);
+});
+
+test('writes side-by-side Common Controls v6 manifest idempotently', () => {
+  const dir = fs.mkdtempSync(path.join(process.cwd(), '.npm-cache', 'manifest-test-'));
+  try {
+    const exe = path.join(dir, 'hypercom_lib-test.exe');
+    fs.writeFileSync(exe, 'stub');
+    assert.equal(ensureWindowsTestManifest(exe), true);
+    const manifest = fs.readFileSync(`${exe}.manifest`, 'utf8');
+    assert.match(manifest, /Microsoft\.Windows\.Common-Controls/);
+    assert.equal(ensureWindowsTestManifest(exe), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
