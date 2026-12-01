@@ -532,6 +532,29 @@ export function useSerialReceive() {
         cleanups.push(unlistenNote);
       }
 
+      if (typeof eventService.onRemoteSerialGap === 'function') {
+        const unlistenGap = await eventService.onRemoteSerialGap((event) => {
+          if (cancelled || !isRemotePortId(event.portId)) return;
+          const port = useAppStore.getState().ports.find((item) => item.id === event.portId);
+          if (port?.connectionGeneration != null && port.connectionGeneration !== event.generation) return;
+          reassemblers.delete(event.portId);
+          pipeline.flushTail(event.portId);
+          pipeline.flushBeforeSend(event.portId);
+          if (!hasPortLineConsumers(event.portId)) return;
+          appendTerminalLines(event.portId, [{
+            timestamp: event.timestamp,
+            direction: 'NOTE',
+            content: i18n.t('operationPanel.remoteHistoryGap'),
+            isHex: false,
+          }]);
+        });
+        if (cancelled) {
+          unlistenGap();
+          return;
+        }
+        cleanups.push(unlistenGap);
+      }
+
       if (typeof eventService.onSerialExternalTx === 'function') {
         const unlistenExternalTx = await eventService.onSerialExternalTx((event) => {
           if (cancelled) return;

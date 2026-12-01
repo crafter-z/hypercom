@@ -209,6 +209,57 @@ fn declared_resource_native_webview2_smoke() {
     drop(webview);
 }
 
+#[test]
+#[ignore = "requires native Windows WebView2, a hidden HWND and an isolated temporary profile"]
+fn projected_resource_policy_native_webview2_smoke() {
+    use super::super::{resources::generated_resource, PROJECTED_VIEW_CLIPBOARD};
+
+    let profile = TestDirectory::new();
+    let origin = "https://projected-test.plugin.invalid";
+    let document = format!("{origin}/__host/index.html");
+    let page = r#"<!doctype html><meta charset="utf-8"><script defer src="/projected.js"></script>"#;
+    let script = r#"
+(async () => {
+  const clipboardAllowed = document.featurePolicy.allowsFeature('clipboard-read');
+  let fetchAllowed = false;
+  try { await fetch('/projected.js'); fetchAllowed = true; } catch {}
+  window.ipc.postMessage(JSON.stringify({ clipboardAllowed, fetchAllowed }));
+})();
+"#;
+    let resources = [
+        ("__host/index.html".into(), generated_resource("__host/index.html", page.as_bytes().to_vec())),
+        ("projected.js".into(), generated_resource("projected.js", script.as_bytes().to_vec())),
+    ].into_iter().collect();
+    let server = ResourceServer {
+        origin: origin.into(),
+        trusted: false,
+        clipboard: PROJECTED_VIEW_CLIPBOARD,
+        resources: Rc::new(resources),
+        alive: Arc::new(AtomicBool::new(true)),
+    };
+    let mut context = WebContext::new(Some(profile.path().to_path_buf()));
+    let parent = ViewParent(unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap()
+    });
+    let result = Rc::new(RefCell::new(None::<Value>));
+    let incoming = result.clone();
+    let expected_document = document.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut context)
+        .with_visible(false).with_devtools(false).with_incognito(false)
+        .with_additional_browser_args("--disable-background-networking --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback>")
+        .with_ipc_handler(move |request| {
+            if request.uri().to_string() == expected_document {
+                *incoming.borrow_mut() = serde_json::from_str(request.body()).ok();
+            }
+        }).build(&parent).unwrap();
+    let core = webview.webview();
+    server.install(&core, webview.environment()).unwrap();
+    unsafe { core.Navigate(&HSTRING::from(&document)).unwrap(); }
+    pump_until(|| result.borrow().is_some(), "projected isolated page script executes under the production response policy");
+    assert_eq!(*result.borrow(), Some(json!({ "clipboardAllowed": false, "fetchAllowed": false })));
+    drop(webview);
+}
+
 fn select(server: &ResourceServer, path: &str, method: &str) -> SelectedResponse {
     server.select(
         &format!("{}/{path}", server.origin),

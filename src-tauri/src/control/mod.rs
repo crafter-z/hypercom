@@ -54,7 +54,22 @@ pub(crate) enum Actor {
     },
 }
 
+/// Stable owner across connections: local IPC is already same-user, and a
+/// remote caller must authenticate as the same peer after reconnecting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ControlPrincipal {
+    Local,
+    Remote(String),
+}
+
 impl Actor {
+    pub(crate) fn principal(&self) -> ControlPrincipal {
+        match self {
+            Self::Local { .. } => ControlPrincipal::Local,
+            Self::Remote { peer, .. } => ControlPrincipal::Remote(peer.id().to_string()),
+        }
+    }
+
     pub(crate) fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
     }

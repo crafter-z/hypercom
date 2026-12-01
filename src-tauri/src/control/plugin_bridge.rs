@@ -22,6 +22,8 @@ use crate::config::PluginConfigEntry;
 use crate::plugin::view_runtime::resources;
 use crate::plugin::PluginManifest;
 
+use super::ControlPrincipal;
+
 const MAX_JOB_EVENTS: usize = 4096;
 const MAX_REMOTE_VIEW_EVENTS: usize = 4096;
 const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 30_000;
@@ -44,6 +46,7 @@ struct PendingSyncCall {
 }
 
 struct PluginJobEntry {
+    owner: ControlPrincipal,
     job_id: String,
     plugin_id: String,
     tool: String,
@@ -329,8 +332,10 @@ impl PluginControlBridge {
         true
     }
 
-    pub fn start_job(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_job(
         &self,
+        owner: ControlPrincipal,
         app: &AppHandle,
         plugin_id: &str,
         install_generation: &str,
@@ -340,7 +345,7 @@ impl PluginControlBridge {
     ) -> Result<PluginToolInvokeResultDto, HostError> {
         let job_id = Uuid::new_v4().to_string();
         let request_id = Uuid::new_v4().to_string();
-        let status = self.create_job_entry(&job_id, plugin_id, tool)?;
+        let status = self.create_job_entry(owner, &job_id, plugin_id, tool)?;
 
         if let Err(err) = app.emit_to(
             EventTarget::webview_window("main"),
@@ -373,8 +378,9 @@ impl PluginControlBridge {
         })
     }
 
-    pub(crate) fn create_job_entry(
+    fn create_job_entry(
         &self,
+        owner: ControlPrincipal,
         job_id: &str,
         plugin_id: &str,
         tool: &str,
@@ -383,6 +389,7 @@ impl PluginControlBridge {
             HostError::new("host_unavailable", "plugin job registry poisoned")
         })?;
         let entry = PluginJobEntry {
+            owner,
             job_id: job_id.to_string(),
             plugin_id: plugin_id.to_string(),
             tool: tool.to_string(),
@@ -447,8 +454,9 @@ impl PluginControlBridge {
         Ok(())
     }
 
-    pub async fn poll_job(
+    pub(crate) async fn poll_job(
         &self,
+        owner: &ControlPrincipal,
         job_id: &str,
         after_seq: Option<u64>,
         wait_ms: u64,
@@ -463,7 +471,7 @@ impl PluginControlBridge {
                 let guard = self.jobs.lock().map_err(|_| {
                     HostError::new("host_unavailable", "plugin job registry poisoned")
                 })?;
-                let entry = guard.get(job_id).ok_or_else(|| {
+                let entry = guard.get(job_id).filter(|entry| &entry.owner == owner).ok_or_else(|| {
                     HostError::new("not_found", format!("plugin job '{job_id}' not found"))
                 })?;
                 let status = entry.snapshot(after_seq, clamped_limit);
@@ -486,7 +494,7 @@ impl PluginControlBridge {
                 let guard = self.jobs.lock().map_err(|_| {
                     HostError::new("host_unavailable", "plugin job registry poisoned")
                 })?;
-                let entry = guard.get(job_id).ok_or_else(|| {
+                let entry = guard.get(job_id).filter(|entry| &entry.owner == owner).ok_or_else(|| {
                     HostError::new("not_found", format!("plugin job '{job_id}' not found"))
                 })?;
                 let recheck = entry.snapshot(after_seq, clamped_limit);
@@ -501,7 +509,7 @@ impl PluginControlBridge {
                     let guard = self.jobs.lock().map_err(|_| {
                         HostError::new("host_unavailable", "plugin job registry poisoned")
                     })?;
-                    let entry = guard.get(job_id).ok_or_else(|| {
+                    let entry = guard.get(job_id).filter(|entry| &entry.owner == owner).ok_or_else(|| {
                         HostError::new("not_found", format!("plugin job '{job_id}' not found"))
                     })?;
                     return Ok(entry.snapshot(after_seq, clamped_limit));
@@ -510,8 +518,9 @@ impl PluginControlBridge {
         }
     }
 
-    pub fn cancel_job(
+    pub(crate) fn cancel_job(
         &self,
+        owner: &ControlPrincipal,
         app: Option<&AppHandle>,
         job_id: &str,
     ) -> Result<PluginJobStatusDto, HostError> {
@@ -519,7 +528,7 @@ impl PluginControlBridge {
             let mut guard = self.jobs.lock().map_err(|_| {
                 HostError::new("host_unavailable", "plugin job registry poisoned")
             })?;
-            let entry = guard.get_mut(job_id).ok_or_else(|| {
+            let entry = guard.get_mut(job_id).filter(|entry| &entry.owner == owner).ok_or_else(|| {
                 HostError::new("not_found", format!("plugin job '{job_id}' not found"))
             })?;
             let was_running = entry.state == "running";
@@ -545,14 +554,6 @@ impl PluginControlBridge {
             }
         }
         Ok(status)
-    }
-
-    pub fn job_plugin_and_tool(&self, job_id: &str) -> Option<(String, String)> {
-        self.jobs.lock().ok().and_then(|guard| {
-            guard
-                .get(job_id)
-                .map(|entry| (entry.plugin_id.clone(), entry.tool.clone()))
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,6 +659,7 @@ impl PluginControlBridge {
     pub fn send_remote_view_input(
         &self,
         app: &AppHandle,
+        owner_tag: &str,
         remote_instance_id: &str,
         kind: &str,
         payload: Value,
@@ -666,7 +668,7 @@ impl PluginControlBridge {
             let guard = self.remote_views.lock().map_err(|_| {
                 HostError::new("host_unavailable", "remote view registry poisoned")
             })?;
-            let entry = guard.get(remote_instance_id).ok_or_else(|| {
+            let entry = guard.get(remote_instance_id).filter(|entry| entry.owner_tag == owner_tag).ok_or_else(|| {
                 HostError::new(
                     "not_found",
                     format!("remote view session '{remote_instance_id}' not found"),
@@ -725,6 +727,7 @@ impl PluginControlBridge {
 
     pub async fn poll_remote_view_events(
         &self,
+        owner_tag: &str,
         remote_instance_id: &str,
         after_seq: Option<u64>,
         wait_ms: u64,
@@ -737,7 +740,7 @@ impl PluginControlBridge {
                 let guard = self.remote_views.lock().map_err(|_| {
                     HostError::new("host_unavailable", "remote view registry poisoned")
                 })?;
-                let entry = guard.get(remote_instance_id).ok_or_else(|| {
+                let entry = guard.get(remote_instance_id).filter(|entry| entry.owner_tag == owner_tag).ok_or_else(|| {
                     HostError::new(
                         "not_found",
                         format!("remote view session '{remote_instance_id}' not found"),
@@ -762,7 +765,7 @@ impl PluginControlBridge {
                 let guard = self.remote_views.lock().map_err(|_| {
                     HostError::new("host_unavailable", "remote view registry poisoned")
                 })?;
-                let entry = guard.get(remote_instance_id).ok_or_else(|| {
+                let entry = guard.get(remote_instance_id).filter(|entry| entry.owner_tag == owner_tag).ok_or_else(|| {
                     HostError::new(
                         "not_found",
                         format!("remote view session '{remote_instance_id}' not found"),
@@ -780,7 +783,7 @@ impl PluginControlBridge {
                     let guard = self.remote_views.lock().map_err(|_| {
                         HostError::new("host_unavailable", "remote view registry poisoned")
                     })?;
-                    let entry = guard.get(remote_instance_id).ok_or_else(|| {
+                    let entry = guard.get(remote_instance_id).filter(|entry| entry.owner_tag == owner_tag).ok_or_else(|| {
                         HostError::new(
                             "not_found",
                             format!("remote view session '{remote_instance_id}' not found"),
@@ -795,13 +798,18 @@ impl PluginControlBridge {
     pub fn close_remote_view(
         &self,
         app: Option<&AppHandle>,
+        owner_tag: &str,
         remote_instance_id: &str,
     ) -> Result<(), HostError> {
         let removed = {
             let mut guard = self.remote_views.lock().map_err(|_| {
                 HostError::new("host_unavailable", "remote view registry poisoned")
             })?;
-            guard.remove(remote_instance_id)
+            match guard.entry(remote_instance_id.to_string()) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if entry.get().owner_tag == owner_tag => Some(entry.remove()),
+                _ => None,
+            }
         };
         if let Some(mut entry) = removed {
             entry.closed = true;
@@ -927,10 +935,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn job_observation_and_cancellation_require_the_originating_principal() {
+        let bridge = PluginControlBridge::new();
+        let owner = ControlPrincipal::Remote("paired-device-a".into());
+        let other = ControlPrincipal::Remote("paired-device-b".into());
+        bridge.create_job_entry(owner.clone(), "job-owned", "diagnostics", "read").unwrap();
+        assert_eq!(bridge.poll_job(&other, "job-owned", None, 0, None).await.unwrap_err().code, "not_found");
+        assert_eq!(bridge.cancel_job(&other, None, "job-owned").unwrap_err().code, "not_found");
+        assert_eq!(bridge.poll_job(&owner, "job-owned", None, 0, None).await.unwrap().state, "running");
+        assert_eq!(bridge.cancel_job(&owner, None, "job-owned").unwrap().state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn projected_view_reads_and_cleanup_stay_on_the_opening_connection() {
+        let bridge = PluginControlBridge::new();
+        let owner_tag = "profile-a:connection-1";
+        let other = "profile-a:connection-2";
+        let id = "projection";
+        bridge.remote_views.lock().unwrap().insert(id.into(), RemoteViewProxyEntry {
+            remote_instance_id: id.into(),
+            plugin_id: "diagnostics".into(),
+            owner_tag: owner_tag.into(),
+            closed: false,
+            next_seq: 1,
+            events: VecDeque::new(),
+            notify: Arc::new(Notify::new()),
+        });
+        bridge.push_remote_view_event(id, "state", json!({ "ready": true })).unwrap();
+        assert_eq!(bridge.poll_remote_view_events(other, id, None, 0).await.unwrap_err().code, "not_found");
+        bridge.close_remote_view(None, other, id).unwrap();
+        let page = bridge.poll_remote_view_events(owner_tag, id, None, 0).await.unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert!(!page.closed);
+        bridge.close_remote_views_by_owner(None, owner_tag);
+        assert_eq!(bridge.poll_remote_view_events(owner_tag, id, None, 0).await.unwrap_err().code, "not_found");
+    }
+
+    #[tokio::test]
     async fn job_ring_buffer_polls_and_cancels_cleanly() {
         let bridge = Arc::new(PluginControlBridge::new());
         let initial = bridge
-            .create_job_entry("job-1", "com.example.flasher", "flash")
+            .create_job_entry(ControlPrincipal::Local, "job-1", "com.example.flasher", "flash")
             .unwrap();
         assert_eq!(initial.state, "running");
         assert_eq!(initial.latest_seq, 0);
@@ -949,7 +994,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let page = bridge.poll_job("job-1", Some(0), 0, Some(1024)).await.unwrap();
+        let page = bridge.poll_job(&ControlPrincipal::Local, "job-1", Some(0), 0, Some(1024)).await.unwrap();
         assert_eq!(page.events.len(), 1024);
         assert_eq!(page.events.first().unwrap().seq, 11);
         assert_eq!(page.latest_seq, (MAX_JOB_EVENTS + 10) as u64);
@@ -959,7 +1004,7 @@ mod tests {
         let bridge_clone = Arc::clone(&bridge);
         let waiter = tokio::spawn(async move {
             bridge_clone
-                .poll_job("job-1", Some((MAX_JOB_EVENTS + 10) as u64), 500, None)
+                .poll_job(&ControlPrincipal::Local, "job-1", Some((MAX_JOB_EVENTS + 10) as u64), 500, None)
                 .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -982,9 +1027,9 @@ mod tests {
 
         // Cancel a running job
         bridge
-            .create_job_entry("job-2", "com.example.flasher", "verify")
+            .create_job_entry(ControlPrincipal::Local, "job-2", "com.example.flasher", "verify")
             .unwrap();
-        let cancelled = bridge.cancel_job(None, "job-2").unwrap();
+        let cancelled = bridge.cancel_job(&ControlPrincipal::Local, None, "job-2").unwrap();
         assert_eq!(cancelled.state, "cancelled");
         assert_eq!(cancelled.events.last().unwrap().kind, "cancelled");
     }
@@ -1018,13 +1063,13 @@ mod tests {
             },
         );
         bridge
-            .create_job_entry("job-a", "com.example.a", "flash")
+            .create_job_entry(ControlPrincipal::Local, "job-a", "com.example.a", "flash")
             .unwrap();
 
         bridge.retire_plugin(None, "com.example.a");
         assert!(bridge.list_local_tools().is_empty());
         assert_eq!(rx.await.unwrap().unwrap_err().code, "host_unavailable");
-        let status = bridge.poll_job("job-a", None, 0, None).await.unwrap();
+        let status = bridge.poll_job(&ControlPrincipal::Local, "job-a", None, 0, None).await.unwrap();
         assert_eq!(status.state, "cancelled");
     }
 }

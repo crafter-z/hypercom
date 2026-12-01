@@ -273,6 +273,9 @@ pub async fn create(source: tauri::Webview, state: &AppState, binding: Binding) 
     result
 }
 
+// Projections do not inherit permissions on the viewing computer.
+const PROJECTED_VIEW_CLIPBOARD: bool = false;
+
 pub async fn create_projected(
     source: tauri::Webview,
     binding: Binding,
@@ -350,7 +353,7 @@ pub async fn create_projected(
         binding,
         alive: Arc::new(AtomicBool::new(true)),
         trusted_web: false,
-        clipboard: true,
+        clipboard: PROJECTED_VIEW_CLIPBOARD,
         projected: true,
         permission: None,
         #[cfg(windows)]

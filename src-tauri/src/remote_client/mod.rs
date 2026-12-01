@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
 use hypercom_protocol::{
-    decode_sha256_pin, validate_remote_endpoint, ArtifactInfoDto, AsyncControlClient,
+    decode_sha256_pin, validate_remote_endpoint, ArtifactInfoDto, AsyncControlClient, EventPageDto,
     ControlCommand, HostError, LoanInfoDto, PluginToolDescriptorDto, PortRef, PortSnapshotDto,
     ProfileStore, RemoteInvite, RemotePluginViewEntryDto, RemoteProfile, RemoteViewEventPageDto,
     RemoteViewSessionDto, SerialParamsDto, SerialRecoveryDto, StreamEventDto,
@@ -28,6 +28,32 @@ use crate::serial::{
 use crate::serial::events::{SerialDataEvent, SerialStatusEvent};
 
 const PORTS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+type ProfileOperation = tokio::sync::Mutex<()>;
+
+#[derive(Default)]
+struct ResumeCursors {
+    host_id: String,
+    ports: HashMap<String, (u64, u64)>, // port generation, last consumed sequence
+}
+
+impl ResumeCursors {
+    fn resume_for(&mut self, host_id: &str, ports: &[PortSnapshotDto]) -> HashMap<String, u64> {
+        if self.host_id != host_id {
+            self.host_id = host_id.to_owned();
+            self.ports.clear();
+        }
+        self.ports.retain(|id, (generation, _)| {
+            ports.iter().any(|port| &port.id == id && port.generation == *generation)
+        });
+        self.ports.iter().map(|(id, (_, seq))| (id.clone(), *seq)).collect()
+    }
+}
+
+// A snapshot has already been published at reattach. Replaying older status or
+// loan transitions over it would regress the driver's current state.
+fn is_historical_stream_event(event: &StreamEventDto, generation: u64) -> bool {
+    event.generation == generation && matches!(event.kind.as_str(), "rx" | "tx" | "note")
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +115,8 @@ pub struct RemoteClientManager {
     labels: Mutex<HashMap<String, String>>,
     views: Mutex<HashMap<String, RemoteHostView>>,
     live: tokio::sync::Mutex<HashMap<String, LiveHostEntry>>,
+    operations: Mutex<HashMap<String, Weak<ProfileOperation>>>,
+    cursors: Mutex<HashMap<String, ResumeCursors>>,
 }
 
 impl RemoteClientManager {
@@ -100,6 +128,8 @@ impl RemoteClientManager {
             labels: Mutex::new(labels),
             views: Mutex::new(HashMap::new()),
             live: tokio::sync::Mutex::new(HashMap::new()),
+            operations: Mutex::new(HashMap::new()),
+            cursors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -134,6 +164,8 @@ impl RemoteClientManager {
         validate_remote_endpoint(&invite.endpoint).map_err(map_host_error)?;
         decode_sha256_pin(&invite.certificate_sha256).map_err(map_host_error)?;
 
+        let operation = self.profile_operation(&profile_id)?;
+        let _guard = operation.lock().await;
         let store = self.store.clone();
         let pid = profile_id.clone();
         let reservation = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
@@ -211,17 +243,28 @@ impl RemoteClientManager {
             .collect())
     }
 
+    fn profile_operation(&self, profile_id: &str) -> Result<Arc<ProfileOperation>, CommandError> {
+        let mut operations = self.operations.lock().map_err(|err| CommandError::Lock(err.to_string()))?;
+        operations.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = operations.get(profile_id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(ProfileOperation::new(()));
+        operations.insert(profile_id.to_owned(), Arc::downgrade(&lock));
+        Ok(lock)
+    }
+
     pub async fn connect_profile(
         self: &Arc<Self>,
         profile_id: String,
         app: AppHandle,
     ) -> Result<RemoteProfileSummaryDto, CommandError> {
         ProfileStore::validate_profile_id(&profile_id).map_err(map_host_error)?;
-        {
-            let guard = self.live.lock().await;
-            if guard.contains_key(&profile_id) {
-                return self.summary_for_profile(&profile_id).await;
-            }
+        let operation = self.profile_operation(&profile_id)?;
+        let _guard = operation.lock().await;
+        let already_connected = self.live.lock().await.contains_key(&profile_id);
+        if already_connected {
+            return self.summary_for_profile(&profile_id).await;
         }
 
         let store = self.store.clone();
@@ -255,6 +298,9 @@ impl RemoteClientManager {
         let connect_res = async {
             let rpc_client = AsyncControlClient::connect_remote(&profile).await?;
             let mut poll_client = AsyncControlClient::connect_remote(&profile).await?;
+            if rpc_client.host_id() != poll_client.host_id() {
+                return Err(HostError::new("host_unavailable", "remote host restarted during connection; reconnect"));
+            }
             let ports: Vec<PortSnapshotDto> = poll_client.call_typed(ControlCommand::Ports).await?;
             Ok::<_, HostError>((rpc_client, poll_client, ports))
         }
@@ -313,6 +359,7 @@ impl RemoteClientManager {
         let (stop_tx, stop_rx) = watch::channel(false);
         let rpc_client = Arc::new(tokio::sync::Mutex::new(rpc_client));
         let mgr = Arc::clone(self);
+        let mut live = self.live.lock().await;
         let pid_task = profile_id.clone();
         let app_task = app.clone();
         let task = tokio::spawn(async move {
@@ -320,12 +367,6 @@ impl RemoteClientManager {
                 .await;
         });
 
-        let mut live = self.live.lock().await;
-        if live.contains_key(&profile_id) {
-            stop_tx.send_replace(true);
-            task.abort();
-            return self.summary_for_profile(&profile_id).await;
-        }
         live.insert(
             profile_id.clone(),
             LiveHostEntry {
@@ -345,6 +386,12 @@ impl RemoteClientManager {
         app: Option<&AppHandle>,
     ) -> Result<(), CommandError> {
         ProfileStore::validate_profile_id(profile_id).map_err(map_host_error)?;
+        let operation = self.profile_operation(profile_id)?;
+        let _guard = operation.lock().await;
+        self.disconnect_profile_locked(profile_id, app).await
+    }
+
+    async fn disconnect_profile_locked(&self, profile_id: &str, app: Option<&AppHandle>) -> Result<(), CommandError> {
         let entry = {
             let mut live = self.live.lock().await;
             live.remove(profile_id)
@@ -380,7 +427,10 @@ impl RemoteClientManager {
         profile_id: &str,
         app: Option<&AppHandle>,
     ) -> Result<(), CommandError> {
-        self.disconnect_profile(profile_id, app).await?;
+        ProfileStore::validate_profile_id(profile_id).map_err(map_host_error)?;
+        let operation = self.profile_operation(profile_id)?;
+        let _guard = operation.lock().await;
+        self.disconnect_profile_locked(profile_id, app).await?;
         let store = self.store.clone();
         let pid = profile_id.to_string();
         tokio::task::spawn_blocking(move || store.remove(&pid))
@@ -390,6 +440,9 @@ impl RemoteClientManager {
 
         if let Ok(mut views) = self.views.lock() {
             views.remove(profile_id);
+        }
+        if let Ok(mut cursors) = self.cursors.lock() {
+            cursors.remove(profile_id);
         }
         self.remove_label(profile_id);
         if let Some(app) = app {
@@ -1099,7 +1152,13 @@ impl RemoteClientManager {
         app: AppHandle,
         mut stop_rx: watch::Receiver<bool>,
     ) {
-        let mut last_seqs: HashMap<String, u64> = HashMap::new();
+        let host_id = poll_client.host_id().to_owned();
+        let mut last_seqs = self.cursors.lock().ok().map(|mut cursors| {
+            cursors.entry(profile_id.clone()).or_default().resume_for(&host_id, &cached_ports)
+        }).unwrap_or_default();
+        // None means the first replay page has not supplied the high-water mark.
+        let mut replay_through: HashMap<_, Option<u64>> =
+            last_seqs.keys().cloned().map(|port| (port, None)).collect();
         let mut last_ports_refresh = Instant::now();
         let mut exit_error: Option<String> = None;
 
@@ -1116,6 +1175,9 @@ impl RemoteClientManager {
                 match ports_res {
                     Ok(fresh) => {
                         let changed = diff_and_emit_ports(&app, &profile_id, &cached_ports, &fresh);
+                        // Sequences are host-scoped, not device-generation scoped:
+                        // keep consuming live status and data across a device reopen.
+                        // Only an explicit reconnect compares generations before replay.
                         cached_ports = fresh.clone();
                         if let Ok(mut views) = self.views.lock() {
                             if let Some(view) = views.get_mut(&profile_id) {
@@ -1172,18 +1234,45 @@ impl RemoteClientManager {
                     }
                 };
 
-                let page_res: Result<hypercom_protocol::EventPageDto, HostError> = tokio::select! {
+                let page_res: Result<EventPageDto, HostError> = tokio::select! {
                     res = poll_client.call_typed(cmd) => res,
                     _ = stop_rx.changed() => break 'sync,
                 };
 
                 match page_res {
                     Ok(page) => {
-                        let first_attach = !last_seqs.contains_key(&remote_port_id);
-                        last_seqs.insert(remote_port_id.clone(), page.next_seq);
+                        if page.host_id != host_id || page.port_id != remote_port_id {
+                            exit_error = Some("remote event page does not match the connected host and port".into());
+                            break 'sync;
+                        }
+                        let first_attach = last_seqs.insert(remote_port_id.clone(), page.next_seq).is_none();
+                        if let Ok(mut cursors) = self.cursors.lock() {
+                            if let Some(saved) = cursors.get_mut(&profile_id) {
+                                saved.ports.insert(remote_port_id.clone(), (page.generation, page.next_seq));
+                            }
+                        }
                         if !first_attach {
+                            if page.gap {
+                                log::warn!("Remote serial event history gap for {profile_id}/{remote_port_id}");
+                                if let Ok(port_id) = PortRef::format_remote(&profile_id, &remote_port_id) {
+                                    let _ = app.emit("remote:serial-gap", serde_json::json!({
+                                        "portId": port_id,
+                                        "timestamp": chrono::Utc::now().timestamp_millis(),
+                                        "generation": page.generation,
+                                    }));
+                                }
+                            }
+                            let historical = replay_through.get_mut(&remote_port_id)
+                                .map(|limit| *limit.get_or_insert(page.latest_seq));
                             for ev in page.events {
+                                if historical.is_some_and(|limit| ev.seq <= limit)
+                                    && !is_historical_stream_event(&ev, page.generation) {
+                                    continue;
+                                }
                                 translate_and_emit_event(&app, &profile_id, ev);
+                            }
+                            if historical.is_some_and(|limit| page.next_seq >= limit) {
+                                replay_through.remove(&remote_port_id);
                             }
                         }
                     }
@@ -1197,9 +1286,10 @@ impl RemoteClientManager {
 
         if let Some(err_msg) = exit_error {
             log::warn!("Remote host '{}' sync disconnected: {}", profile_id, err_msg);
-            {
-                let mut live = self.live.lock().await;
-                live.remove(&profile_id);
+            let mut live = self.live.lock().await;
+            // An explicit detach removes the entry and publishes its own state.
+            if live.remove(&profile_id).is_none() {
+                return;
             }
             let prev_ports = {
                 let mut views = self.views.lock().ok();
@@ -1441,5 +1531,43 @@ fn save_labels(path: &PathBuf, labels: &HashMap<String, String>) {
         labels: labels.clone(),
     }) {
         let _ = fs::write(path, json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(id: &str, generation: u64) -> PortSnapshotDto {
+        PortSnapshotDto {
+            id: id.into(), name: id.into(), port_type: "usb".into(), status: "connected".into(),
+            generation, baud_rate: None, manufacturer: None, product: None, loan: None,
+        }
+    }
+
+    #[test]
+    fn reconnect_only_resumes_matching_host_and_device_generations() {
+        let mut cursors = ResumeCursors {
+            host_id: "same-host-epoch".into(),
+            ports: [("COM1".into(), (1, 75)), ("COM2".into(), (2, 26)), ("COM3".into(), (3, 45))].into(),
+        };
+        let ports = [snapshot("COM1", 1), snapshot("COM2", 3)];
+        assert_eq!(cursors.resume_for("same-host-epoch", &ports), [("COM1".into(), 75)].into());
+        assert!(cursors.resume_for("host-restarted", &ports).is_empty());
+        assert!(cursors.ports.is_empty());
+    }
+
+    #[test]
+    fn reconnect_replays_data_not_historical_driver_state() {
+        let mut event = StreamEventDto {
+            seq: 1, port_id: "COM1".into(), generation: 3, timestamp_ms: 0,
+            kind: "rx".into(), data_base64: None, text: None, status: None, source: None, loan: None,
+        };
+        assert!(is_historical_stream_event(&event, 3));
+        assert!(!is_historical_stream_event(&event, 4));
+        for kind in ["status", "loan"] {
+            event.kind = kind.into();
+            assert!(!is_historical_stream_event(&event, 3));
+        }
     }
 }

@@ -7,6 +7,7 @@ import type { SendHistoryEntry, LineEnding } from '../types';
 import { notifyError, useToastStore } from '../stores/useToastStore';
 import { getRxPipeline } from '../utils/rxPipeline';
 import { isSendablePort, portClosedReason } from '../utils/sendGuard';
+import { getPortCapabilities } from '../utils/portCapabilities';
 import { hexInputError, parseHexBytes } from '../utils/sendUtils';
 import { trafficStats } from '../utils/trafficStats';
 import { ttyService } from '../utils/ttyService';
@@ -53,9 +54,9 @@ export function releaseSendHistory(portId: string): void {
 /**
  * 发送核心（模块级，无 hook 依赖）——TX 回显 / 流量统计 / 发送历史的唯一实现。
  *
- * 后端 `send_serial_data` 不发 TX 事件：终端 TX 行、TX 流量、发送历史全部由这里
- * 在前端产生。弹出窗经意图事件（`popout:send-command`）回到主窗调用本函数，
- * 从而复用同一条发送管线——弹窗自己直连后端会丢掉 TX 回显与统计。
+ * 本地 TRX 的 TX 行和流量由这里生成；远端 TRX 的 TX 行和流量只消费设备宿主的
+ * `serial:external-tx`，不抢先回显或重复计数。两者都记录已确认的发送历史。
+ * 弹出窗经意图事件（`popout:send-command`）回到主窗，复用这一条管线。
  *
  * `silent`（循环发送 / 触发自动回复用）出错时原样抛出由调用方聚合；否则 toast
  * 提示并返回 0。**静默的是提示，不是错误**：两种拒绝路径都留 warn 日志，后端失败
@@ -131,6 +132,15 @@ export async function sendToPort(
     }
     return 0;
   }
+  const caps = getPortCapabilities(port);
+  if (caps.isRemote && (!caps.canWrite || caps.isLoaned)) {
+    if (!silent) useToastStore.getState().push({
+      severity: 'warning',
+      messageKey: caps.isLoaned ? 'operationPanel.loanedHint' : 'operationPanel.remoteObserveHint',
+      portId,
+    });
+    return 0;
+  }
   const { sendPrefix } = state.config;
   const lease = trafficStats.capture(portId);
   const expectedGeneration = port.connectionGeneration;
@@ -138,7 +148,7 @@ export async function sendToPort(
   // TTY 模式（issue #11）：无本地回显——对端 shell 会把命令 echo 回来，本地再
   // 插一条 TX 行既重复又破坏终端流。因此 TTY 下跳过 TX 回显与 RX 队列排空，
   // 仍走「后端发送 + 流量统计 + 发送历史」（快捷发送/命令面板在 TTY 下可复用）。
-  const isTty = port.mode === 'tty';
+  const isTty = !caps.isRemote && port.mode === 'tty';
 
   // Queued TTY commands have not started I/O until their lane dispatches.
   // Re-check port ownership and caller authority at that exact boundary.
@@ -174,6 +184,12 @@ export async function sendToPort(
       console.warn('[sendToPort] Send blocked: connection changed before TX', portId);
       return 0;
     }
+    if (caps.isRemote) {
+      const currentCaps = getPortCapabilities(currentPort);
+      if (!currentCaps.canWrite || currentCaps.isLoaned) return 0;
+    }
+  }
+  if (!isTty && !caps.isRemote) {
     const prefix = sendPrefix ? `${sendPrefix} ` : '';
     const displayText = `${prefix}${data}`;
     // rawData must reflect the ACTUAL transmitted bytes (drives the
@@ -216,7 +232,7 @@ export async function sendToPort(
     // Track TX bytes（P1-1：经 1s 聚合器统一写 store——高频发送/触发自动回复
     // 不再逐次 setTrafficStats 触发 Zustand 更新 + StatusBar 重渲染）
     if (trafficStats.isCurrent(portId, lease) && bytesWritten > 0) {
-      if (!isTty) trafficStats.addTx(portId, bytesWritten, lease);
+      if (!isTty && !caps.isRemote) trafficStats.addTx(portId, bytesWritten, lease);
       recordSendHistory(portId, data, isHex, lineEnding);
     }
 

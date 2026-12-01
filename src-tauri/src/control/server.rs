@@ -480,6 +480,9 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
             )),
         };
 
+        if peer.is_revoked() || *stop_rx.borrow() || *shutdown_rx.borrow() {
+            break;
+        }
         if send_reply(&mut tls, &reply).await.is_err() {
             break;
         }
@@ -527,7 +530,7 @@ mod tests {
     use super::*;
     use crate::logger::LogManager;
     use crate::serial::{PortLeaseRegistry, SerialEventHub, SerialManager};
-    use hypercom_protocol::{AsyncControlClient, RemoteRole};
+    use hypercom_protocol::{AsyncControlClient, EventPageDto, RemoteRole};
     use std::sync::Mutex;
 
     fn test_hub_with_endpoint(endpoint: String) -> Arc<ControlHub> {
@@ -637,6 +640,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(note["text"], "allowed");
+
+        let poll = |after_seq| ControlCommand::PollEvents {
+            port_id: "COM7".into(),
+            after_seq: Some(after_seq),
+            recent: None,
+            wait_ms: 0,
+            limit: Some(10),
+        };
+        // Separate pinned TLS connections consume the same cursor independently.
+        let mut observer = AsyncControlClient::connect_remote(&profile).await.unwrap();
+        let first: EventPageDto = observer.call_typed(poll(0)).await.unwrap();
+        let second: EventPageDto = remote.call_typed(poll(0)).await.unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].seq, second.events[0].seq);
+        assert_eq!(first.host_id, hub.host_id());
+        drop(observer);
+
+        // Record data while the subscriber is away, then resume using its
+        // exact cursor. Resume must not deliver its already processed event.
+        hub.event_hub.publish_rx("COM7", 1, 1000, b"sample");
+        let mut observer = AsyncControlClient::connect_remote(&profile).await.unwrap();
+        let replay: EventPageDto = observer.call_typed(poll(first.next_seq)).await.unwrap();
+        assert!(!replay.gap);
+        assert_eq!(replay.events.len(), 1);
+        assert_eq!(replay.events[0].kind, "rx");
+        assert_eq!(replay.next_seq, first.next_seq + 1);
 
         // Revoking online peer closes its connection immediately.
         let revoked = hub.revoke_client(&profile.client_id).await.unwrap();

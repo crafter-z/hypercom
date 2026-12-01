@@ -12,12 +12,15 @@ use uuid::Uuid;
 
 use hypercom_protocol::{ArtifactInfoDto, HostError, MAX_ARTIFACT_CHUNK_BYTES};
 
+use super::ControlPrincipal;
+
 pub const DEFAULT_ARTIFACT_TTL_MS: u64 = 30 * 60 * 1000;
 pub const MAX_ARTIFACT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MIN_ARTIFACT_TTL_MS: u64 = 1_000;
 const STALE_UPLOAD_IDLE_MS: i64 = 30 * 60 * 1000;
 
 struct PendingUpload {
+    owner: ControlPrincipal,
     name: String,
     part_path: PathBuf,
     file: Option<File>,
@@ -29,6 +32,7 @@ struct PendingUpload {
 }
 
 struct StoredArtifact {
+    owner: ControlPrincipal,
     info: ArtifactInfoDto,
     path: PathBuf,
 }
@@ -48,8 +52,9 @@ impl ArtifactStore {
         }
     }
 
-    pub fn begin(
+    pub(crate) fn begin(
         &self,
+        owner: ControlPrincipal,
         name: &str,
         total_bytes: Option<u64>,
         ttl_ms: Option<u64>,
@@ -78,6 +83,7 @@ impl ArtifactStore {
             .clamp(MIN_ARTIFACT_TTL_MS, MAX_ARTIFACT_TTL_MS);
 
         let pending = PendingUpload {
+            owner,
             name: safe_name,
             part_path,
             file: Some(file),
@@ -95,8 +101,9 @@ impl ArtifactStore {
         Ok(upload_id)
     }
 
-    pub fn write_chunk(
+    pub(crate) fn write_chunk(
         &self,
+        owner: &ControlPrincipal,
         upload_id: &str,
         offset: u64,
         bytes: &[u8],
@@ -115,9 +122,10 @@ impl ArtifactStore {
         let mut guard = self.in_progress.lock().map_err(|_| {
             HostError::new("host_unavailable", "artifact upload table poisoned")
         })?;
-        let pending = guard.get_mut(upload_id).ok_or_else(|| {
-            HostError::new("not_found", format!("artifact upload '{upload_id}' not found"))
-        })?;
+        let pending = guard
+            .get_mut(upload_id)
+            .filter(|entry| &entry.owner == owner)
+            .ok_or_else(|| missing_upload(upload_id))?;
 
         if offset != pending.written_bytes {
             return Err(HostError::new(
@@ -157,8 +165,9 @@ impl ArtifactStore {
         Ok(pending.written_bytes)
     }
 
-    pub fn commit(
+    pub(crate) fn commit(
         &self,
+        owner: &ControlPrincipal,
         upload_id: &str,
         expected_sha256: Option<&str>,
     ) -> Result<ArtifactInfoDto, HostError> {
@@ -166,9 +175,8 @@ impl ArtifactStore {
             let mut guard = self.in_progress.lock().map_err(|_| {
                 HostError::new("host_unavailable", "artifact upload table poisoned")
             })?;
-            guard.remove(upload_id).ok_or_else(|| {
-                HostError::new("not_found", format!("artifact upload '{upload_id}' not found"))
-            })?
+            remove_owned_upload(&mut guard, owner, upload_id)
+                .ok_or_else(|| missing_upload(upload_id))?
         };
 
         if let Some(mut file) = pending.file.take() {
@@ -239,6 +247,7 @@ impl ArtifactStore {
         committed.insert(
             artifact_id,
             StoredArtifact {
+                owner: pending.owner,
                 info: info.clone(),
                 path: final_path,
             },
@@ -246,12 +255,12 @@ impl ArtifactStore {
         Ok(info)
     }
 
-    pub fn abort(&self, upload_id: &str) -> bool {
+    pub(crate) fn abort(&self, owner: &ControlPrincipal, upload_id: &str) -> bool {
         let pending = self
             .in_progress
             .lock()
             .ok()
-            .and_then(|mut guard| guard.remove(upload_id));
+            .and_then(|mut guard| remove_owned_upload(&mut guard, owner, upload_id));
         if let Some(mut entry) = pending {
             drop(entry.file.take());
             let _ = fs::remove_file(&entry.part_path);
@@ -261,21 +270,16 @@ impl ArtifactStore {
         }
     }
 
-    pub fn resolve(&self, artifact_id: &str) -> Option<(PathBuf, ArtifactInfoDto)> {
-        let now = now_ms();
+    pub(crate) fn resolve(&self, owner: &ControlPrincipal, artifact_id: &str) -> Option<(PathBuf, ArtifactInfoDto)> {
         let mut committed = self.committed.lock().ok()?;
-        let expired = committed
-            .get(artifact_id)
-            .is_some_and(|item| item.info.expires_at_ms <= now);
-        if expired {
+        let item = committed.get(artifact_id).filter(|item| &item.owner == owner)?;
+        if item.info.expires_at_ms <= now_ms() {
             if let Some(removed) = committed.remove(artifact_id) {
                 let _ = fs::remove_file(&removed.path);
             }
             return None;
         }
-        committed
-            .get(artifact_id)
-            .map(|item| (item.path.clone(), item.info.clone()))
+        Some((item.path.clone(), item.info.clone()))
     }
 
     pub fn reap_expired(&self) -> usize {
@@ -365,6 +369,23 @@ pub fn sanitize_artifact_name(raw: &str) -> String {
     }
 }
 
+fn missing_upload(upload_id: &str) -> HostError {
+    HostError::new("not_found", format!("artifact upload '{upload_id}' not found"))
+}
+
+fn remove_owned_upload(
+    uploads: &mut HashMap<String, PendingUpload>,
+    owner: &ControlPrincipal,
+    upload_id: &str,
+) -> Option<PendingUpload> {
+    match uploads.entry(upload_id.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(entry) if &entry.get().owner == owner => {
+            Some(entry.remove())
+        }
+        _ => None,
+    }
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -398,25 +419,25 @@ mod tests {
         let expected_sha = hex_lower(&Sha256::digest(payload));
 
         let upload_id = store
-            .begin("../bins/fw.bin", Some(payload.len() as u64), Some(60_000))
+            .begin(ControlPrincipal::Local, "../bins/fw.bin", Some(payload.len() as u64), Some(60_000))
             .unwrap();
-        assert_eq!(store.write_chunk(&upload_id, 0, &payload[..6]).unwrap(), 6);
-        assert_eq!(store.write_chunk(&upload_id, 6, &payload[6..]).unwrap(), payload.len() as u64);
+        assert_eq!(store.write_chunk(&ControlPrincipal::Local, &upload_id, 0, &payload[..6]).unwrap(), 6);
+        assert_eq!(store.write_chunk(&ControlPrincipal::Local, &upload_id, 6, &payload[6..]).unwrap(), payload.len() as u64);
 
         let info = store
-            .commit(&upload_id, Some(&expected_sha.to_ascii_uppercase()))
+            .commit(&ControlPrincipal::Local, &upload_id, Some(&expected_sha.to_ascii_uppercase()))
             .unwrap();
         assert_eq!(info.name, "fw.bin");
         assert_eq!(info.size_bytes, payload.len() as u64);
         assert_eq!(info.sha256, expected_sha);
 
-        let (path, resolved_info) = store.resolve(&info.artifact_id).unwrap();
+        let (path, resolved_info) = store.resolve(&ControlPrincipal::Local, &info.artifact_id).unwrap();
         assert_eq!(resolved_info, info);
         assert_eq!(fs::read(&path).unwrap(), payload);
 
         // Expiry removes both memory entry and file
         assert_eq!(store.reap_expired_at(info.expires_at_ms + 1), 1);
-        assert!(store.resolve(&info.artifact_id).is_none());
+        assert!(store.resolve(&ControlPrincipal::Local, &info.artifact_id).is_none());
         assert!(!path.exists());
 
         store.cleanup_all();
@@ -424,26 +445,44 @@ mod tests {
     }
 
     #[test]
+    fn upload_and_artifact_references_are_scoped_to_the_authenticated_peer() {
+        let (dir, store) = temp_store();
+        let owner = ControlPrincipal::Remote("paired-device-a".into());
+        let other = ControlPrincipal::Remote("paired-device-b".into());
+        let upload = store.begin(owner.clone(), "sample.bin", Some(4), None).unwrap();
+        assert_eq!(store.write_chunk(&other, &upload, 0, b"data").unwrap_err().code, "not_found");
+        assert_eq!(store.commit(&other, &upload, None).unwrap_err().code, "not_found");
+        assert!(!store.abort(&other, &upload));
+        assert_eq!(store.write_chunk(&owner, &upload, 0, b"data").unwrap(), 4);
+        let info = store.commit(&owner, &upload, None).unwrap();
+        assert!(store.resolve(&other, &info.artifact_id).is_none());
+        assert!(store.resolve(&ControlPrincipal::Local, &info.artifact_id).is_none());
+        assert!(store.resolve(&owner, &info.artifact_id).is_some());
+        store.cleanup_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rejects_bad_offset_bad_sha_and_abort_deletes_part() {
         let (dir, store) = temp_store();
 
-        let u1 = store.begin("a.bin", Some(4), None).unwrap();
+        let u1 = store.begin(ControlPrincipal::Local, "a.bin", Some(4), None).unwrap();
         assert_eq!(
-            store.write_chunk(&u1, 1, b"ab").unwrap_err().code,
+            store.write_chunk(&ControlPrincipal::Local, &u1, 1, b"ab").unwrap_err().code,
             "invalid_request"
         );
-        assert_eq!(store.write_chunk(&u1, 0, b"abcd").unwrap(), 4);
+        assert_eq!(store.write_chunk(&ControlPrincipal::Local, &u1, 0, b"abcd").unwrap(), 4);
         assert_eq!(
-            store.commit(&u1, Some(&"0".repeat(64))).unwrap_err().code,
+            store.commit(&ControlPrincipal::Local, &u1, Some(&"0".repeat(64))).unwrap_err().code,
             "invalid_request"
         );
         assert!(!store.base_dir().join(format!("{u1}.part")).exists());
 
-        let u2 = store.begin("b.bin", None, None).unwrap();
-        assert_eq!(store.write_chunk(&u2, 0, b"xyz").unwrap(), 3);
+        let u2 = store.begin(ControlPrincipal::Local, "b.bin", None, None).unwrap();
+        assert_eq!(store.write_chunk(&ControlPrincipal::Local, &u2, 0, b"xyz").unwrap(), 3);
         assert!(store.base_dir().join(format!("{u2}.part")).exists());
-        assert!(store.abort(&u2));
-        assert!(!store.abort(&u2));
+        assert!(store.abort(&ControlPrincipal::Local, &u2));
+        assert!(!store.abort(&ControlPrincipal::Local, &u2));
         assert!(!store.base_dir().join(format!("{u2}.part")).exists());
 
         store.cleanup_all();

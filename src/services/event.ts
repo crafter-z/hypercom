@@ -143,6 +143,9 @@ export const eventService = {
   onSerialExternalTx: (callback: (event: SerialExternalTxEvent) => void) =>
     listen<SerialExternalTxEvent>('serial:external-tx', event => callback(event.payload)),
 
+  onRemoteSerialGap: (callback: (event: Omit<SerialNoteEvent, 'text' | 'source'>) => void) =>
+    listen<Omit<SerialNoteEvent, 'text' | 'source'>>('remote:serial-gap', event => callback(event.payload)),
+
   onRemoteHostsChanged: (callback: () => void) =>
     listen<unknown>('remote:hosts-changed', () => callback()),
 

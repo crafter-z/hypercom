@@ -13,7 +13,7 @@ use hypercom_protocol::{
     Access, ControlCommand, EventPageDto, ExpectMatcher, ExpectSpec, HostError, LoanInfoDto,
     PluginToolDescriptorDto, PortRef, PortSnapshotDto, ProfileStore, RemotePluginViewEntryDto,
     RemoteRole, RequestOutcomeDto, SerialParamsDto, SerialRecoveryDto, StreamEventDto,
-    MAX_EXPECT_MS, MAX_POLL_MS, MAX_WRITE_BYTES, PROTOCOL_VERSION,
+    MAX_EXPECT_MS, MAX_FRAME_BYTES, MAX_POLL_MS, MAX_WRITE_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::commands::OpenPortArgs;
@@ -22,7 +22,7 @@ use crate::serial::{
 };
 
 use super::plugin_bridge::ResolvedArtifactDto;
-use super::{Actor, ControlHub, RemoteLeaseTrack};
+use super::{Actor, ControlHub, ControlPrincipal, RemoteLeaseTrack};
 
 const MAX_NOTE_BYTES: usize = 4096;
 
@@ -386,7 +386,8 @@ impl ControlHub {
                         )
                         .await?;
                     let page: EventPageDto = from_json(val)?;
-                    to_json(rewrite_namespaced_event_page(page, &namespaced_port_id))
+                    let page = rewrite_namespaced_event_page(page, &namespaced_port_id);
+                    to_json(fit_event_reply(page, after_seq.is_none())?)
                 }
             },
             ControlCommand::AddNote {
@@ -601,12 +602,12 @@ impl ControlHub {
                 mut payload,
             } => {
                 actor.check_access(Access::DevicePlugins, None)?;
-                enrich_remote_view_input_payload(&self.artifact_store, &kind, &mut payload);
+                enrich_remote_view_input_payload(&self.artifact_store, &actor.principal(), &kind, &mut payload);
                 let app = self.app_handle().ok_or_else(|| {
                     HostError::new("host_unavailable", "application window is not ready")
                 })?;
                 self.plugin_bridge
-                    .send_remote_view_input(&app, &remote_instance_id, &kind, payload)
+                    .send_remote_view_input(&app, actor.conn_owner(), &remote_instance_id, &kind, payload)
             }
             ControlCommand::PollRemotePluginViewEvents {
                 remote_instance_id,
@@ -616,7 +617,7 @@ impl ControlHub {
                 actor.check_access(Access::DevicePlugins, None)?;
                 to_json(
                     self.plugin_bridge
-                        .poll_remote_view_events(&remote_instance_id, after_seq, wait_ms)
+                        .poll_remote_view_events(actor.conn_owner(), &remote_instance_id, after_seq, wait_ms)
                         .await?,
                 )
             }
@@ -624,7 +625,7 @@ impl ControlHub {
                 actor.check_access(Access::DevicePlugins, None)?;
                 let app = self.app_handle();
                 self.plugin_bridge
-                    .close_remote_view(app.as_ref(), &remote_instance_id)?;
+                    .close_remote_view(app.as_ref(), actor.conn_owner(), &remote_instance_id)?;
                 Ok(json!({ "closed": true }))
             }
             ControlCommand::RemoteStatus
@@ -1085,7 +1086,7 @@ impl ControlHub {
             gap: page.gap,
             events: page.events.into_iter().map(hub_event_to_dto).collect(),
         };
-        to_json(dto)
+        to_json(fit_event_reply(dto, after_seq.is_none())?)
     }
 
     fn handle_add_note(
@@ -1443,7 +1444,7 @@ impl ControlHub {
                         ));
                     }
                     for id in ids {
-                        let (path, info) = self.artifact_store.resolve(&id).ok_or_else(|| {
+                        let (path, info) = self.artifact_store.resolve(&actor.principal(), &id).ok_or_else(|| {
                             HostError::new(
                                 "not_found",
                                 format!("artifact '{id}' not found or expired"),
@@ -1463,6 +1464,7 @@ impl ControlHub {
                 })?;
                 if desc.mode == "job" {
                     to_json(self.plugin_bridge.start_job(
+                        actor.principal(),
                         &app,
                         &plugin_id,
                         &desc.install_generation,
@@ -1516,7 +1518,7 @@ impl ControlHub {
                 actor.check_access(Access::DevicePlugins, None)?;
                 to_json(
                     self.plugin_bridge
-                        .poll_job(&job_id, after_seq, wait_ms, limit)
+                        .poll_job(&actor.principal(), &job_id, after_seq, wait_ms, limit)
                         .await?,
                 )
             }
@@ -1542,21 +1544,8 @@ impl ControlHub {
             }
             TargetHost::Local => {
                 actor.check_access(Access::DevicePlugins, None)?;
-                if let Actor::Remote { peer, .. } = actor {
-                    if let Some((plugin_id, tool)) = self.plugin_bridge.job_plugin_and_tool(&job_id)
-                    {
-                        if let Some(desc) = self.plugin_bridge.find_local_tool(&plugin_id, &tool) {
-                            if !peer.permissions().role.allows_tool_access(&desc.access) {
-                                return Err(HostError::new(
-                                    "forbidden",
-                                    "role is not allowed to cancel that plugin job",
-                                ));
-                            }
-                        }
-                    }
-                }
                 let app = self.app_handle();
-                to_json(self.plugin_bridge.cancel_job(app.as_ref(), &job_id)?)
+                to_json(self.plugin_bridge.cancel_job(&actor.principal(), app.as_ref(), &job_id)?)
             }
         }
     }
@@ -1584,9 +1573,10 @@ impl ControlHub {
             }
             TargetHost::Local => {
                 check_artifact_access(actor)?;
+                let owner = actor.principal();
                 let store = Arc::clone(&self.artifact_store);
                 let upload_id = tokio::task::spawn_blocking(move || {
-                    store.begin(&name, total_bytes, ttl_ms)
+                    store.begin(owner, &name, total_bytes, ttl_ms)
                 })
                 .await
                 .map_err(|err| {
@@ -1623,9 +1613,10 @@ impl ControlHub {
                 let bytes = STANDARD.decode(&data_base64).map_err(|_| {
                     HostError::new("invalid_request", "dataBase64 is not valid base64")
                 })?;
+                let owner = actor.principal();
                 let store = Arc::clone(&self.artifact_store);
                 let written = tokio::task::spawn_blocking(move || {
-                    store.write_chunk(&upload_id, offset, &bytes)
+                    store.write_chunk(&owner, &upload_id, offset, &bytes)
                 })
                 .await
                 .map_err(|err| {
@@ -1657,9 +1648,10 @@ impl ControlHub {
             }
             TargetHost::Local => {
                 check_artifact_access(actor)?;
+                let owner = actor.principal();
                 let store = Arc::clone(&self.artifact_store);
                 let info = tokio::task::spawn_blocking(move || {
-                    store.commit(&upload_id, expected_sha256.as_deref())
+                    store.commit(&owner, &upload_id, expected_sha256.as_deref())
                 })
                 .await
                 .map_err(|err| {
@@ -1689,8 +1681,9 @@ impl ControlHub {
             }
             TargetHost::Local => {
                 check_artifact_access(actor)?;
+                let owner = actor.principal();
                 let store = Arc::clone(&self.artifact_store);
-                let aborted = tokio::task::spawn_blocking(move || store.abort(&upload_id))
+                let aborted = tokio::task::spawn_blocking(move || store.abort(&owner, &upload_id))
                     .await
                     .map_err(|err| {
                         HostError::new("host_unavailable", format!("artifact abort panicked: {err}"))
@@ -1861,6 +1854,7 @@ fn check_artifact_access(actor: &Actor) -> Result<(), HostError> {
 
 fn enrich_remote_view_input_payload(
     artifact_store: &super::artifacts::ArtifactStore,
+    owner: &ControlPrincipal,
     kind: &str,
     payload: &mut Value,
 ) {
@@ -1870,34 +1864,24 @@ fn enrich_remote_view_input_payload(
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
-    let artifact_id = obj
-        .get("artifact")
-        .and_then(|v| v.as_object())
-        .and_then(|a| a.get("artifactId"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let Some(artifact_id) = artifact_id else {
+    let Some(artifact) = obj.remove("artifact").filter(|value| !value.is_null()) else {
+        // Cancellation or a picker error, not a file reference.
         return;
     };
-    match artifact_store.resolve(&artifact_id) {
-        Some((path, info)) => {
-            if let Some(artifact) = obj.get_mut("artifact").and_then(|v| v.as_object_mut()) {
-                artifact.insert(
-                    "path".to_string(),
-                    Value::String(path.to_string_lossy().into_owned()),
-                );
-                artifact.insert("name".to_string(), Value::String(info.name));
-                artifact.insert("sizeBytes".to_string(), Value::from(info.size_bytes));
-                artifact.insert("sha256".to_string(), Value::String(info.sha256));
-            }
-        }
-        None => {
-            obj.remove("artifact");
-            obj.insert(
-                "error".to_string(),
-                Value::String("artifact not found or expired".to_string()),
-            );
-        }
+    let resolved = artifact
+        .get("artifactId")
+        .and_then(Value::as_str)
+        .and_then(|id| artifact_store.resolve(owner, id));
+    if let Some((path, info)) = resolved {
+        obj.insert("artifact".to_string(), json!(ResolvedArtifactDto {
+            artifact_id: info.artifact_id,
+            name: info.name,
+            path: path.to_string_lossy().into_owned(),
+            size_bytes: info.size_bytes,
+            sha256: info.sha256,
+        }));
+    } else {
+        obj.insert("error".to_string(), Value::String("artifact not found or expired".into()));
     }
 }
 
@@ -1962,6 +1946,43 @@ pub(crate) fn rewrite_namespaced_stream_event(
         event.loan = Some(rewrite_namespaced_loan(loan, namespaced_port_id));
     }
     event
+}
+
+/// The ring is byte bounded before JSON/base64 encoding. Keep the wire page
+/// within the separate frame limit, advancing a live cursor only over events
+/// that were delivered (or an individual event that could never fit).
+fn fit_event_reply(mut page: EventPageDto, newest_first: bool) -> Result<EventPageDto, HostError> {
+    let mut events = std::mem::take(&mut page.events);
+    let encoded_len = |value: &StreamEventDto| -> Result<usize, HostError> {
+        serde_json::to_vec(value).map(|bytes| bytes.len() + 1)
+            .map_err(|err| HostError::new("host_unavailable", format!("cannot encode serial event: {err}")))
+    };
+    // Allow headroom for ReplyEnvelope/result and for replacing nextSeq/gap.
+    let base = serde_json::to_vec(&page)
+        .map_err(|err| HostError::new("host_unavailable", format!("cannot encode serial event page: {err}")))?.len();
+    let budget = MAX_FRAME_BYTES.checked_sub(base + 64)
+        .ok_or_else(|| HostError::new("invalid_request", "serial event page metadata exceeds the frame limit"))?;
+    let mut available = budget;
+    if newest_first { events.reverse(); }
+    for event in events {
+        let bytes = encoded_len(&event)?;
+        if bytes > available {
+            if page.events.is_empty() {
+                // Do not strand a subscriber on one individually unencodable event.
+                page.gap = true;
+                if !newest_first { page.next_seq = event.seq; }
+            } else {
+                if newest_first { page.gap = true; }
+                break;
+            }
+        } else {
+            available -= bytes;
+            if !newest_first { page.next_seq = event.seq; }
+            page.events.push(event);
+        }
+    }
+    if newest_first { page.events.reverse(); }
+    Ok(page)
 }
 
 pub(crate) fn rewrite_namespaced_event_page(
@@ -2228,6 +2249,30 @@ mod pure_tests {
     use super::*;
 
     #[test]
+    fn serial_event_wire_pages_fit_without_skipping_live_history() {
+        let event = |seq, size| StreamEventDto {
+            seq, port_id: "COM1".into(), generation: 1, timestamp_ms: 0, kind: "rx".into(),
+            data_base64: Some("A".repeat(size)), text: None, status: None, source: None, loan: None,
+        };
+        let page = |events| EventPageDto {
+            host_id: "host".into(), port_id: "COM1".into(), generation: 1,
+            latest_seq: 2, next_seq: 2, gap: false, events,
+        };
+        let width = MAX_FRAME_BYTES / 2 + 1;
+        let live = fit_event_reply(page(vec![event(1, width), event(2, width)]), false).unwrap();
+        assert_eq!(live.next_seq, 1);
+        assert!(!live.gap);
+        assert!(hypercom_protocol::FrameEnvelope::encode(&hypercom_protocol::ReplyEnvelope::ok(to_json(live).unwrap())).is_ok());
+        let recent = fit_event_reply(page(vec![event(1, width), event(2, width)]), true).unwrap();
+        assert_eq!(recent.events[0].seq, 2);
+        assert!(recent.gap);
+        let oversized = fit_event_reply(page(vec![event(1, MAX_FRAME_BYTES), event(2, 4)]), false).unwrap();
+        assert!(oversized.gap);
+        assert_eq!(oversized.events[0].seq, 2);
+        assert_eq!(oversized.next_seq, 2);
+    }
+
+    #[test]
     fn resolve_open_args_normalizes_protocol_case_and_rejects_invalid() {
         let args = resolve_open_args("COM3", Some(SerialParamsDto::default()), None).unwrap();
         assert_eq!(args.baud_rate, 115_200);
@@ -2439,10 +2484,10 @@ mod pure_tests {
     fn enrich_remote_view_input_resolves_and_handles_missing_artifacts() {
         let dir = std::env::temp_dir().join(format!("hc-enrich-{}", Uuid::new_v4()));
         let store = super::super::artifacts::ArtifactStore::new(dir.clone());
-        let upload_id = store.begin("firmware.bin", Some(5), None).unwrap();
-        store.write_chunk(&upload_id, 0, b"hello").unwrap();
-        let info = store.commit(&upload_id, None).unwrap();
-        let (expected_path, _) = store.resolve(&info.artifact_id).unwrap();
+        let upload_id = store.begin(ControlPrincipal::Local, "firmware.bin", Some(5), None).unwrap();
+        store.write_chunk(&ControlPrincipal::Local, &upload_id, 0, b"hello").unwrap();
+        let info = store.commit(&ControlPrincipal::Local, &upload_id, None).unwrap();
+        let (expected_path, _) = store.resolve(&ControlPrincipal::Local, &info.artifact_id).unwrap();
 
         let mut ok_payload = json!({
             "requestId": "req-1",
@@ -2453,7 +2498,7 @@ mod pure_tests {
                 "sha256": "wrong",
             }
         });
-        enrich_remote_view_input_payload(&store, "artifact-picked", &mut ok_payload);
+        enrich_remote_view_input_payload(&store, &ControlPrincipal::Local, "artifact-picked", &mut ok_payload);
         assert_eq!(
             ok_payload["artifact"]["path"].as_str(),
             Some(expected_path.to_string_lossy().as_ref())
@@ -2467,16 +2512,28 @@ mod pure_tests {
             "requestId": "req-2",
             "artifact": { "artifactId": "missing-id" }
         });
-        enrich_remote_view_input_payload(&store, "artifact-picked", &mut missing_payload);
+        enrich_remote_view_input_payload(&store, &ControlPrincipal::Local, "artifact-picked", &mut missing_payload);
         assert!(missing_payload.get("artifact").is_none());
         assert_eq!(missing_payload["error"], "artifact not found or expired");
+
+        for artifact in [json!({ "name": "client-only" }), json!("invalid artifact metadata")] {
+            let mut payload = json!({ "requestId": "invalid", "artifact": artifact });
+            enrich_remote_view_input_payload(&store, &ControlPrincipal::Local, "artifact-picked", &mut payload);
+            assert!(payload.get("artifact").is_none());
+            assert_eq!(payload["error"], "artifact not found or expired");
+        }
+
+        let mut cancelled = json!({ "requestId": "cancelled", "artifact": null });
+        enrich_remote_view_input_payload(&store, &ControlPrincipal::Local, "artifact-picked", &mut cancelled);
+        assert!(cancelled.get("error").is_none());
+        assert!(cancelled["artifact"].is_null());
 
         // Non-artifact-picked kinds remain untouched
         let mut other_payload = json!({
             "artifact": { "artifactId": "missing-id" }
         });
         let before = other_payload.clone();
-        enrich_remote_view_input_payload(&store, "state", &mut other_payload);
+        enrich_remote_view_input_payload(&store, &ControlPrincipal::Local, "state", &mut other_payload);
         assert_eq!(other_payload, before);
 
         store.cleanup_all();

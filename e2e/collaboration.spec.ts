@@ -1,0 +1,68 @@
+import { expect, test } from './browserTest';
+import { connectMockSerialPort, createTauriMock } from './tauriMock';
+
+test('remote observe role receives data and a history gap without enabling writes or mixing local ports', async ({ page }) => {
+  const portId = 'remote::bench::COM7';
+  const generation = 3;
+  await page.addInitScript({ content: createTauriMock({
+    config: { language: 'zh-CN' },
+    ports: [
+      { id: 'COM7', name: 'COM7', port_type: 'real' },
+      {
+        id: portId, name: 'COM7', port_type: 'remote', host_id: 'bench', host_label: 'Bench',
+        remote_port_id: 'COM7', remote_role: 'observe', remote_status: 'connected',
+        remote_generation: generation, remote_baud_rate: 115200,
+      },
+    ],
+  }) });
+  await page.goto('/');
+  await connectMockSerialPort(page, portId, generation);
+  const terminal = page.locator(`[data-port-id="${portId}"] .terminal-content`);
+  await expect(page.locator('.op-send-btn')).toBeDisabled();
+  await expect(page.locator('.op-send-btn')).toHaveAttribute('title', '当前远程权限仅支持只读观察');
+  await page.evaluate(({ id, generation }) => {
+    const data = (port_id: string, text: string) => window.__TAURI_INTERNALS__.dispatchEvent('serial:data', {
+      port_id, data: [...new TextEncoder().encode(text)], generation,
+      direction: 'RX', is_hex: false, timestamp: Date.now(),
+    });
+    data('COM7', 'local-only\n');
+    data(id, 'before gap');
+    window.__TAURI_INTERNALS__.dispatchEvent('remote:serial-gap', { portId: id, generation, timestamp: Date.now() });
+    data(id, 'after gap\n');
+  }, { id: portId, generation });
+  await expect(terminal).toHaveText(['before gap', '远程串口历史记录已超出保留范围，部分数据无法补齐。', 'after gap']);
+});
+
+
+test('remote writes use the host echo exactly once, not an optimistic local echo', async ({ page }) => {
+  const portId = 'remote::bench::COM7';
+  const generation = 3;
+  await page.addInitScript({ content: createTauriMock({
+    config: { language: 'zh-CN' },
+    ports: [{
+      id: portId, name: 'COM7', port_type: 'remote', host_id: 'bench', host_label: 'Bench',
+      remote_port_id: 'COM7', remote_role: 'write', remote_status: 'connected', remote_generation: generation,
+    }],
+  }) });
+  await page.goto('/');
+  await connectMockSerialPort(page, portId, generation);
+  const reported = await page.evaluate(async ({ portId, generation }) => {
+    const ipc = window.__TAURI_INTERNALS__;
+    const original = ipc.invoke;
+    ipc.invoke = (cmd, args) => cmd === 'send_serial_data' ? Promise.resolve(2) : original(cmd, args);
+    const sendModule = '/src/hooks/useSerialSend.ts';
+    const trafficModule = '/src/utils/trafficStats.ts';
+    const storeModule = '/src/stores/useSystemStore.ts';
+    const { sendToPort } = await import(sendModule);
+    const { trafficStats } = await import(trafficModule);
+    const { useSystemStore } = await import(storeModule);
+    const written = await sendToPort(portId, 'OK', false, 'None');
+    trafficStats.flushNow();
+    const beforeEcho = useSystemStore.getState().trafficStats[portId]?.txTotal ?? 0;
+    ipc.dispatchEvent('serial:external-tx', { portId, generation, timestamp: Date.now(), data: [79, 75], source: 'gui' });
+    trafficStats.flushNow();
+    return { written, beforeEcho, afterEcho: useSystemStore.getState().trafficStats[portId]?.txTotal };
+  }, { portId, generation });
+  expect(reported).toEqual({ written: 2, beforeEcho: 0, afterEcho: 2 });
+  await expect(page.locator(`[data-port-id="${portId}"] .terminal-content`)).toHaveText(['[gui] OK']);
+});
