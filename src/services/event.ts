@@ -6,6 +6,7 @@
  */
 import { listen } from '@tauri-apps/api/event';
 import type { ResolvedArtifactDto } from './control';
+import type { AppConfig } from '../types';
 
 /** 串口数据事件 payload */
 export interface SerialDataEvent {
@@ -121,6 +122,17 @@ export interface ControlRemoteViewCloseEvent {
   remoteInstanceId: string;
 }
 
+export interface ConfigUpdatedEvent {
+  source: string;
+  config: AppConfig;
+}
+
+export interface ControlHostUiRequestEvent {
+  requestId: string;
+  action: string;
+  payload: unknown;
+}
+
 export const eventService = {
   onSerialData: (callback: (event: SerialDataEvent) => void) => {
     return listen<SerialDataEvent>('serial:data', (event) => {
@@ -187,4 +199,10 @@ export const eventService = {
 
   onControlRemoteViewClose: (callback: (event: ControlRemoteViewCloseEvent) => void) =>
     listen<ControlRemoteViewCloseEvent>('control:remote-view-close', (event) => callback(event.payload)),
+
+  onConfigUpdated: (callback: (event: ConfigUpdatedEvent) => void) =>
+    listen<ConfigUpdatedEvent>('config:updated', (event) => callback(event.payload)),
+
+  onControlHostUiRequest: (callback: (event: ControlHostUiRequestEvent) => void) =>
+    listen<ControlHostUiRequestEvent>('control:host-ui-request', (event) => callback(event.payload)),
 };

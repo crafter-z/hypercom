@@ -2,10 +2,17 @@ import { useEffect } from 'react';
 import { useAppStore } from '../stores/useAppStore';
 import { useRuleStore } from '../stores/useRuleStore';
 import type { AppConfig, PortMetaEntry } from '../types';
-import { configService } from '../services/tauri';
+import { configService, eventService } from '../services/tauri';
 import { parseSessionSnapshot, restoreSessionSources } from '../utils/sessionSnapshot';
 import { jsonEqual } from '../utils/jsonEqual';
-import { collectPortMeta, saveCurrentPortGroups, saveCurrentPortMeta, useConfigPersistence } from './useConfigPersistence';
+import {
+  applyRemoteConfigSnapshot,
+  collectPortMeta,
+  isApplyingRemoteConfig,
+  saveCurrentPortGroups,
+  saveCurrentPortMeta,
+  useConfigPersistence,
+} from './useConfigPersistence';
 import { useSerialPorts } from './useSerialPorts';
 
 interface StartupResult {
@@ -102,6 +109,13 @@ export function useAppInit() {
     };
     const unsubscribe = useAppStore.subscribe((state, prevState) => {
       if (state.groups === prevState.groups) return;
+      if (isApplyingRemoteConfig()) {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        return;
+      }
       if (timeoutId !== null) clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
         timeoutId = null;
@@ -160,6 +174,14 @@ export function useAppInit() {
       // 统计都重算签名；3s 轮询会重建数组但这不携带 alias/isHidden 变化，
       // 签名比较仍能正确去重。
       if (state.ports === prevState.ports) return;
+      if (isApplyingRemoteConfig()) {
+        lastSignature = computeSignature();
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        return;
+      }
       if (pendingSnapshot) {
         const previousIds = new Set(prevState.ports.map(port => port.id));
         const pendingIds = new Set(pendingSnapshot.presentIds);
@@ -203,6 +225,27 @@ export function useAppInit() {
       if (timeoutId !== null) clearTimeout(timeoutId);
       if (retryId !== null) clearTimeout(retryId);
       if (pendingSignature !== null) flushMeta();
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    if (typeof eventService.onConfigUpdated === 'function') {
+      void eventService
+        .onConfigUpdated((payload) => {
+          if (disposed || !payload?.config) return;
+          void applyRemoteConfigSnapshot(payload.config);
+        })
+        .then((stop) => {
+          if (disposed) stop();
+          else unlisten = stop;
+        })
+        .catch((err) => console.debug('[useAppInit] onConfigUpdated failed:', err));
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
     };
   }, []);
 }

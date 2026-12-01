@@ -356,6 +356,14 @@ export const controlService = {
   }): Promise<void> =>
     invoke<void>('control_remote_view_event', params),
 
+  controlHostUiReply: (params: {
+    requestId: string;
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  }): Promise<void> =>
+    invoke<void>('control_host_ui_reply', params),
+
   remoteListPluginViews: (profileId: string): Promise<RemotePluginViewEntryDto[]> =>
     invoke<RemotePluginViewEntryDto[]>('remote_list_plugin_views', { profileId }),
 

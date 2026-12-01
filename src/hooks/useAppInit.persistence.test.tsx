@@ -19,7 +19,10 @@ vi.mock('./useConfigPersistence', async importOriginal => {
     saveCurrentPortGroups: vi.fn(async () => {}),
   };
 });
-vi.mock('../services/tauri', () => ({ configService: { getSessionSnapshot: vi.fn(async () => null) } }));
+vi.mock('../services/tauri', () => ({
+  configService: { getSessionSnapshot: vi.fn(async () => null) },
+  eventService: { onConfigUpdated: vi.fn(async () => () => {}) },
+}));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root;

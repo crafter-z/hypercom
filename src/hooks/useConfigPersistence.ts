@@ -18,6 +18,9 @@ import type { EntityKey } from '../utils/entityEditor';
 import { jsonEqual } from '../utils/jsonEqual';
 import { migrateLegacyFontConfig } from '../utils/fontDefaults';
 import { readEditorRecovery, recoveryKeys, recoveryRecord, writeEditorRecovery } from '../utils/entityEditorRecovery';
+import { useRuleStore } from '../stores/useRuleStore';
+import { applyUiScale } from '../utils/uiScale';
+import { setDiagLogForwardEnabled } from '../utils/diagLog';
 
 /**
  * 端口备注名 / 隐藏状态 / tty 模式 → config.portMeta 条目。
@@ -196,6 +199,98 @@ export function resetOrdinaryConfigBaselineForTests(preserveRecovery = false): v
   ordinaryConflicts.clear();
   publishingRecovery = false;
   if (!preserveRecovery) writeEditorRecovery('config', null);
+}
+
+let applyingRemoteConfig = false;
+export function isApplyingRemoteConfig(): boolean {
+  return applyingRemoteConfig;
+}
+
+/**
+ * Apply an external `config:updated` snapshot pushed by the Rust ControlHub.
+ * Runs inside `enqueueConfigWrite` so it serializes with UI saves and merges
+ * ordinary settings without clobbering unsaved user drafts.
+ */
+export function applyRemoteConfigSnapshot(incoming: AppConfig): Promise<void> {
+  return enqueueConfigWrite(async () => {
+    const appState = useAppStore.getState();
+    const current = appState.config;
+    if (
+      incoming.revision !== undefined &&
+      current.revision !== undefined &&
+      incoming.revision <= current.revision
+    ) {
+      return;
+    }
+    const migrated = migrateLegacyFontConfig(incoming);
+    const merged = mergeOrdinary(migrated, current, ordinaryBaseline ?? migrated);
+    applyingRemoteConfig = true;
+    publishingRecovery = true;
+    try {
+      ordinaryBaseline = { ...migrated };
+      ordinaryConflicts.clear();
+      for (const key of merged.conflicts) {
+        if (!jsonEqual(merged.values[key], migrated[key])) {
+          ordinaryConflicts.add(key);
+        }
+      }
+      appState.setConfig({
+        ...migrated,
+        ...merged.values,
+        revision: migrated.revision,
+      });
+
+      const rules = useRuleStore.getState();
+      rules.setSendCommandSets(migrated.sendCommandSets);
+      rules.setHighlightRuleSets(migrated.highlightRuleSets);
+      rules.setProtocolTemplates(migrated.protocolTemplates);
+      rules.setTriggerRules(migrated.triggerRules);
+      rules.setPortToolConfigs(migrated.portToolConfigs);
+
+      const groupByPort = new Map<string, string>();
+      for (const group of migrated.portGroups ?? []) {
+        for (const pid of group.portIds) {
+          groupByPort.set(pid, group.id);
+        }
+      }
+      const metaByPort = new Map<string, PortMetaEntry>();
+      for (const meta of migrated.portMeta ?? []) {
+        metaByPort.set(meta.portId, meta);
+      }
+
+      appState.setGroups(migrated.portGroups ?? []);
+      const currentPorts = useAppStore.getState().ports;
+      if (currentPorts.length > 0) {
+        appState.setPorts(
+          currentPorts.map((port) => {
+            const meta = metaByPort.get(port.id);
+            return {
+              ...port,
+              groupId: groupByPort.get(port.id),
+              alias: meta?.alias,
+              isHidden: meta?.isHidden ?? false,
+              mode: meta?.mode ?? 'trx',
+              displayView: meta?.displayView,
+            };
+          }),
+        );
+      }
+
+      commitUpdateMode(migrated.updateCheckMode);
+      commitPluginMarketplaceUrl(migrated.pluginMarketplaceUrl);
+      if (typeof window !== 'undefined') {
+        void applyUiScale(migrated.uiScalePercent);
+        setDiagLogForwardEnabled(migrated.diagLogEnabled);
+        if (migrated.language && migrated.language !== i18n.language) {
+          void i18n.changeLanguage(migrated.language);
+        }
+      }
+    } finally {
+      publishingRecovery = false;
+      applyingRemoteConfig = false;
+    }
+    recordOrdinaryRecovery();
+  });
 }
 /**
  * Hook: 配置持久化

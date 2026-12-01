@@ -28,6 +28,7 @@ import { applyUiScale } from './utils/uiScale';
 import { DEFAULT_TERMINAL_FONT } from './utils/fontDefaults';
 import { startPluginViewRuntime } from './utils/pluginViewRuntime';
 import { startPluginViewOverlayGuard } from './utils/pluginViewOverlay';
+import { startHostUiBridge } from './utils/hostUiBridge';
 import { EditorLeaveDialog, useEditorWindowClose } from './components/shared/EditorLeaveDialog';
 // 模块加载即安装前端 console 捕获（幂等），尽早收集前端诊断日志。
 setupDiagLogCapture();
@@ -151,7 +152,8 @@ const App: React.FC = () => {
   useEffect(() => {
     const stop = startPluginViewRuntime();
     const stopOverlayGuard = startPluginViewOverlayGuard();
-    return () => { stopOverlayGuard(); stop(); };
+    const stopHostUiBridge = startHostUiBridge();
+    return () => { stopHostUiBridge(); stopOverlayGuard(); stop(); };
   }, []);
   // issue #7-10：全局自定义右键菜单——可编辑元素（输入框/文本域/可编辑区）显示
   // 应用自己的 剪切/复制/粘贴/全选 菜单（替代 webview 原生菜单），其余元素一律
