@@ -210,6 +210,65 @@ export interface RemoteViewEventPageDto {
   events: RemoteViewEventDto[];
 }
 
+export interface SkillInstallTargetDto {
+  id: string;
+  label: string;
+  path: string;
+  detected: boolean;
+  installed: boolean;
+}
+
+export interface CliMcpEnvironmentDto {
+  appVersion: string;
+  platform: string;
+  arch: string;
+  cliAvailable: boolean;
+  cliPath?: string | null;
+  cliSource: string;
+  cliVersion?: string | null;
+  inUserPath: boolean;
+  pathEntryDir?: string | null;
+  localEndpoint: string;
+  skillTargets: SkillInstallTargetDto[];
+}
+
+export interface EnsureCliPathResultDto {
+  added: boolean;
+  alreadyPresent: boolean;
+  inUserPath: boolean;
+  targetDir: string;
+  message: string;
+}
+
+export interface ExportAgentKitRequest {
+  destinationPath: string;
+  format: string;
+  includeBinary: boolean;
+  includeSnapshot: boolean;
+  mcpCommandMode: string;
+  profileId?: string | null;
+}
+
+export interface ExportAgentKitResultDto {
+  outputPath: string;
+  format: string;
+  includedBinary: boolean;
+  binaryName?: string | null;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface InstallAgentSkillRequest {
+  targetDir: string;
+  includeSnapshot: boolean;
+}
+
+export interface InstallAgentSkillResultDto {
+  installedDir: string;
+  skillFile: string;
+  fileCount: number;
+}
+
 export const controlService = {
   getCollaborationStatus: (): Promise<CollaborationStatusDto> =>
     invoke<CollaborationStatusDto>('get_collaboration_status'),
@@ -363,4 +422,19 @@ export const controlService = {
 
   remoteCancelPluginJob: (profileId: string, jobId: string): Promise<PluginJobStatusDto> =>
     invoke<PluginJobStatusDto>('remote_cancel_plugin_job', { profileId, jobId }),
+
+  getCliMcpEnvironment: (): Promise<CliMcpEnvironmentDto> =>
+    invoke<CliMcpEnvironmentDto>('get_cli_mcp_environment'),
+
+  ensureCliInUserPath: (): Promise<EnsureCliPathResultDto> =>
+    invoke<EnsureCliPathResultDto>('ensure_cli_in_user_path'),
+
+  listExposedPluginTools: (): Promise<PluginToolDescriptorDto[]> =>
+    invoke<PluginToolDescriptorDto[]>('list_exposed_plugin_tools'),
+
+  exportAgentKit: (request: ExportAgentKitRequest): Promise<ExportAgentKitResultDto> =>
+    invoke<ExportAgentKitResultDto>('export_agent_kit', { request }),
+
+  installAgentSkill: (request: InstallAgentSkillRequest): Promise<InstallAgentSkillResultDto> =>
+    invoke<InstallAgentSkillResultDto>('install_agent_skill', { request }),
 };

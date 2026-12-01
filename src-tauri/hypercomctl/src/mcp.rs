@@ -3,9 +3,13 @@ use crate::{
         apply_eol_bytes, normalize_handshake, normalize_parity, normalize_stop_bits,
         parse_hex_strict, Target,
     },
+    doctor::extract_active_loans_count,
+    execute_flow_control,
+    loan_cmd::{apply_loan_child_env, resolve_loan_child_args},
     plugin_cmd::{
         is_terminal_job_state, parse_plugin_tools_value, upload_artifact_streaming, ControlCaller,
     },
+    target_label,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hypercom_protocol::{
@@ -30,6 +34,13 @@ use tokio::{
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_PLUGIN_JOB_WAIT_MS: u64 = 120_000;
+const MCP_INSTRUCTIONS: &str = "\
+HyperCom serial & hardware automation server. Rules: \
+(1) Inspect ports first via `list_ports` or `hypercom://ports` (remote ports use `remote::<profile>::<port>`). \
+(2) Prefer `request_serial` for command+reply to avoid RX race conditions. \
+(3) Never open an OS serial port directly in an external flasher while HyperCom holds it—use `run_with_serial_loan` (supports `{port}` in `args` and sets `HYPERCOM_PORT`/`HYPERCOM_LEASE_ID`). \
+(4) Upload firmware/files via `upload_artifact` before calling plugin tools that accept `artifacts`. \
+(5) Use `set_flow_control` (with optional `pulseDtrMs`/`pulseRtsMs`) for DTR/RTS reset pulses.";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -125,6 +136,14 @@ impl McpState {
                 format!("unexpected Host response shape: {err}"),
             )
         })
+    }
+
+    fn target_label(&self) -> String {
+        match &self.backend {
+            McpBackend::Live { target, .. } => target_label(target),
+            #[cfg(test)]
+            McpBackend::Mock(_) => "mock".to_owned(),
+        }
     }
 }
 
@@ -238,12 +257,15 @@ async fn dispatch_request(
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
-                    "tools": {}
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
                 },
                 "serverInfo": {
                     "name": "hypercomctl",
                     "version": env!("CARGO_PKG_VERSION"),
-                }
+                },
+                "instructions": MCP_INSTRUCTIONS
             }),
         ),
         "ping" => jsonrpc_ok(id, json!({})),
@@ -277,6 +299,33 @@ async fn dispatch_request(
                 return jsonrpc_ok(id, result);
             }
             jsonrpc_error(id, -32602, format!("Unknown tool: {name}"))
+        }
+        "resources/list" => jsonrpc_ok(id, json!({ "resources": resource_definitions() })),
+        "resources/read" => {
+            let Some(params_obj) = params.as_ref().and_then(Value::as_object) else {
+                return jsonrpc_error(id, -32602, "Invalid params: expected object");
+            };
+            let Some(uri) = params_obj.get("uri").and_then(Value::as_str) else {
+                return jsonrpc_error(id, -32602, "Invalid params: missing resource uri");
+            };
+            match read_resource(state, uri).await {
+                Ok(result) => jsonrpc_ok(id, result),
+                Err((code, msg)) => jsonrpc_error(id, code, msg),
+            }
+        }
+        "prompts/list" => jsonrpc_ok(id, json!({ "prompts": prompt_definitions() })),
+        "prompts/get" => {
+            let Some(params_obj) = params.as_ref().and_then(Value::as_object) else {
+                return jsonrpc_error(id, -32602, "Invalid params: expected object");
+            };
+            let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
+                return jsonrpc_error(id, -32602, "Invalid params: missing prompt name");
+            };
+            let args = params_obj.get("arguments");
+            match render_prompt(name, args) {
+                Ok(result) => jsonrpc_ok(id, result),
+                Err(msg) => jsonrpc_error(id, -32602, msg),
+            }
         }
         other => jsonrpc_error(id, -32601, format!("Method not found: {other}")),
     }
@@ -330,10 +379,13 @@ fn tool_err_host(err: HostError) -> Value {
 fn tool_exists(name: &str) -> bool {
     matches!(
         name,
-        "list_ports"
+        "get_host_info"
+            | "list_ports"
             | "get_port_status"
             | "open_port"
             | "close_port"
+            | "set_serial_params"
+            | "set_flow_control"
             | "read_recent_rx"
             | "send_serial"
             | "request_serial"
@@ -353,6 +405,24 @@ fn tool_exists(name: &str) -> bool {
 
 async fn execute_tool(state: &mut McpState, name: &str, args: Value) -> Value {
     match name {
+        "get_host_info" => match state.call_host(ControlCommand::HostInfo).await {
+            Ok(info) => {
+                let active_loans_count = match extract_active_loans_count(&info) {
+                    Some(n) => Some(n),
+                    None => state
+                        .call_host_typed::<Vec<LoanInfoDto>>(ControlCommand::ListLoans)
+                        .await
+                        .ok()
+                        .map(|l| l.len() as u64),
+                };
+                tool_ok(json!({
+                    "target": state.target_label(),
+                    "activeLoansCount": active_loans_count,
+                    "hostInfo": info,
+                }))
+            }
+            Err(e) => tool_err_host(e),
+        },
         "list_ports" => match state.call_host(ControlCommand::Ports).await {
             Ok(val) => match crate::parse_ports_value(val) {
                 Ok(ports) => tool_ok(json!({ "ports": ports })),
@@ -411,6 +481,79 @@ async fn execute_tool(state: &mut McpState, name: &str, args: Value) -> Value {
                 Err(e) => tool_err_host(e),
             }
         }
+        "set_serial_params" => {
+            let Some(port_id) = req_str(&args, "portId") else {
+                return tool_err("invalid_request", "missing required string field `portId`");
+            };
+            let params = match parse_mcp_serial_params(&args) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return tool_err(
+                        "invalid_request",
+                        "provide at least one serial parameter (baudRate, dataBits, parity, stopBits, handshake, dtr, rts)",
+                    );
+                }
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
+            let expected_generation = opt_u64(&args, "expectedGeneration");
+            match state
+                .call_host_typed::<PortSnapshotDto>(ControlCommand::SetParams {
+                    port_id,
+                    params,
+                    expected_generation,
+                })
+                .await
+            {
+                Ok(status) => tool_ok(serde_json::to_value(status).unwrap_or(Value::Null)),
+                Err(e) => tool_err_host(e),
+            }
+        }
+        "set_flow_control" => {
+            let Some(port_id) = req_str(&args, "portId") else {
+                return tool_err("invalid_request", "missing required string field `portId`");
+            };
+            let dtr = match parse_opt_bool(&args, "dtr") {
+                Ok(v) => v,
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
+            let rts = match parse_opt_bool(&args, "rts") {
+                Ok(v) => v,
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
+            let pulse_dtr_ms = match opt_bounded_u64(&args, "pulseDtrMs", 1, 10_000) {
+                Ok(v) => v,
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
+            let pulse_rts_ms = match opt_bounded_u64(&args, "pulseRtsMs", 1, 10_000) {
+                Ok(v) => v,
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
+            if dtr.is_none()
+                && rts.is_none()
+                && pulse_dtr_ms.is_none()
+                && pulse_rts_ms.is_none()
+            {
+                return tool_err(
+                    "invalid_request",
+                    "provide at least one of `dtr`, `rts`, `pulseDtrMs`, or `pulseRtsMs`",
+                );
+            }
+            let expected_generation = opt_u64(&args, "expectedGeneration");
+            match execute_flow_control(
+                state,
+                &port_id,
+                dtr,
+                rts,
+                pulse_dtr_ms,
+                pulse_rts_ms,
+                expected_generation,
+            )
+            .await
+            {
+                Ok(status) => tool_ok(serde_json::to_value(status).unwrap_or(Value::Null)),
+                Err(e) => tool_err_host(e),
+            }
+        }
         "read_recent_rx" => {
             let Some(port_id) = req_str(&args, "portId") else {
                 return tool_err("invalid_request", "missing required string field `portId`");
@@ -425,6 +568,21 @@ async fn execute_tool(state: &mut McpState, name: &str, args: Value) -> Value {
             }
             let wait_ms = opt_u64(&args, "waitMs").unwrap_or(0);
             let limit = opt_u64(&args, "limit").map(|n| n as usize);
+            let kinds = match args.get("kinds").filter(|v| !v.is_null()) {
+                Some(raw) => match parse_event_kinds(raw) {
+                    Ok(list) => Some(list),
+                    Err(msg) => return tool_err("invalid_request", msg),
+                },
+                None => None,
+            };
+            let include_hex = match parse_opt_bool(&args, "includeHex") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
+            let max_chars = match opt_positive_usize(&args, "maxChars") {
+                Ok(v) => v,
+                Err(msg) => return tool_err("invalid_request", msg),
+            };
             match state
                 .call_host_typed::<EventPageDto>(ControlCommand::PollEvents {
                     port_id,
@@ -439,7 +597,12 @@ async fn execute_tool(state: &mut McpState, name: &str, args: Value) -> Value {
                 })
                 .await
             {
-                Ok(page) => tool_ok(format_event_page_for_mcp(&page)),
+                Ok(page) => tool_ok(format_event_page_for_mcp(
+                    &page,
+                    kinds.as_deref(),
+                    include_hex,
+                    max_chars,
+                )),
                 Err(e) => tool_err_host(e),
             }
         }
@@ -721,6 +884,30 @@ async fn invoke_plugin_tool_mcp(state: &mut McpState, args: Value) -> Value {
     };
     let wait = opt_bool(&args, "wait").unwrap_or(false);
 
+    invoke_and_optionally_wait_plugin_tool(
+        state,
+        target,
+        plugin_id,
+        tool,
+        tool_args,
+        artifacts,
+        timeout_ms,
+        wait,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_and_optionally_wait_plugin_tool(
+    state: &mut McpState,
+    target: Option<String>,
+    plugin_id: String,
+    tool: String,
+    tool_args: Value,
+    artifacts: Option<Vec<String>>,
+    timeout_ms: Option<u64>,
+    wait: bool,
+) -> Value {
     let res: PluginToolInvokeResultDto = match state
         .call_host_typed(ControlCommand::InvokePluginTool {
             target: target.clone(),
@@ -832,6 +1019,9 @@ async fn execute_dynamic_tool(
     mut args: Value,
 ) -> Value {
     let mut artifacts: Option<Vec<String>> = None;
+    let mut wait = false;
+    let mut timeout_ms: Option<u64> = None;
+
     if let Some(obj) = args.as_object_mut() {
         if let Some(raw_artifacts) = obj.remove("artifacts") {
             if !raw_artifacts.is_null() {
@@ -842,22 +1032,42 @@ async fn execute_dynamic_tool(
                 }
             }
         }
+        if route.mode == "job" {
+            if let Some(raw_wait) = obj.remove("wait") {
+                if !raw_wait.is_null() {
+                    match raw_wait.as_bool() {
+                        Some(b) => wait = b,
+                        None => return tool_err("invalid_request", "`wait` must be a boolean"),
+                    }
+                }
+            }
+            if let Some(raw_timeout) = obj.remove("timeoutMs") {
+                if !raw_timeout.is_null() {
+                    match raw_timeout.as_u64() {
+                        Some(n) if n >= 1 => timeout_ms = Some(n),
+                        _ => {
+                            return tool_err(
+                                "invalid_request",
+                                "`timeoutMs` must be a positive integer",
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    match state
-        .call_host_typed::<PluginToolInvokeResultDto>(ControlCommand::InvokePluginTool {
-            target: route.target,
-            plugin_id: route.plugin_id,
-            tool: route.tool,
-            args,
-            artifacts,
-            timeout_ms: None,
-        })
-        .await
-    {
-        Ok(res) => tool_ok(serde_json::to_value(res).unwrap_or(Value::Null)),
-        Err(e) => tool_err_host(e),
-    }
+    invoke_and_optionally_wait_plugin_tool(
+        state,
+        route.target,
+        route.plugin_id,
+        route.tool,
+        args,
+        artifacts,
+        timeout_ms,
+        wait,
+    )
+    .await
 }
 
 async fn list_all_tools(state: &mut McpState) -> Vec<Value> {
@@ -918,7 +1128,11 @@ async fn refresh_dynamic_tools(state: &mut McpState) -> Result<Vec<Value>, HostE
                 desc.host, desc.plugin_name, desc.access, desc.mode, desc.description
             )
         };
-        let input_schema = enrich_plugin_schema(&desc.input_schema, desc.accepts_artifacts);
+        let input_schema = enrich_plugin_schema(
+            &desc.input_schema,
+            desc.accepts_artifacts,
+            desc.mode == "job",
+        );
         defs.push(json!({
             "name": mcp_name,
             "description": description,
@@ -1013,7 +1227,11 @@ fn truncate_mcp_name(raw: &str, max_len: usize) -> String {
     }
 }
 
-fn enrich_plugin_schema(raw_schema: &Value, accepts_artifacts: bool) -> Value {
+fn enrich_plugin_schema(
+    raw_schema: &Value,
+    accepts_artifacts: bool,
+    is_job_mode: bool,
+) -> Value {
     let mut schema = match raw_schema {
         Value::Object(map) => Value::Object(map.clone()),
         _ => json!({ "type": "object", "properties": {} }),
@@ -1028,13 +1246,28 @@ fn enrich_plugin_schema(raw_schema: &Value, accepts_artifacts: bool) -> Value {
         if !props.is_object() {
             *props = json!({});
         }
-        if accepts_artifacts {
-            if let Some(props_obj) = props.as_object_mut() {
+        if let Some(props_obj) = props.as_object_mut() {
+            if accepts_artifacts {
                 props_obj.entry("artifacts".to_owned()).or_insert_with(|| {
                     json!({
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional list of uploaded artifact IDs from upload_artifact"
+                    })
+                });
+            }
+            if is_job_mode {
+                props_obj.entry("wait".to_owned()).or_insert_with(|| {
+                    json!({
+                        "type": "boolean",
+                        "description": "If true, poll the async plugin job until terminal completion (default false)"
+                    })
+                });
+                props_obj.entry("timeoutMs".to_owned()).or_insert_with(|| {
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional invocation/wait timeout in milliseconds (wait defaults to 120000ms)"
                     })
                 });
             }
@@ -1095,13 +1328,16 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
         Err(e) => return tool_err_host(e),
     };
     let lease_id = loan.lease_id.clone();
+    let resolved_args = resolve_loan_child_args(&cmd_args, &port_id);
+    let target_lbl = state.target_label();
 
     let mut command = Command::new(&program);
     command
-        .args(&cmd_args)
+        .args(&resolved_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_loan_child_env(&mut command, &port_id, &lease_id, &target_lbl);
     if let Some(dir) = &cwd {
         command.current_dir(dir);
     }
@@ -1206,39 +1442,99 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
     })
 }
 
-fn format_event_page_for_mcp(page: &EventPageDto) -> Value {
+fn format_event_page_for_mcp(
+    page: &EventPageDto,
+    kinds: Option<&[String]>,
+    include_hex: bool,
+    max_chars: Option<usize>,
+) -> Value {
     let mut lines = Vec::new();
     let events: Vec<Value> = page
         .events
         .iter()
+        .filter(|ev| {
+            kinds.is_none_or(|allowed| allowed.iter().any(|k| k == &ev.kind))
+        })
         .map(|ev| {
+            let decoded_bytes = ev
+                .data_base64
+                .as_deref()
+                .and_then(|b64| STANDARD.decode(b64).ok());
             let decoded = ev.text.clone().or_else(|| {
-                ev.data_base64
+                decoded_bytes
                     .as_deref()
-                    .and_then(|b64| STANDARD.decode(b64).ok())
-                    .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+                    .map(|raw| String::from_utf8_lossy(raw).into_owned())
             });
             lines.push(format_stream_line(ev, decoded.as_deref()));
             let mut val = serde_json::to_value(ev).unwrap_or(Value::Null);
-            if ev.text.is_none() {
-                if let (Some(obj), Some(txt)) = (val.as_object_mut(), decoded) {
-                    obj.insert("text".into(), Value::String(txt));
+            if let Some(obj) = val.as_object_mut() {
+                if ev.text.is_none() {
+                    if let Some(txt) = decoded {
+                        obj.insert("text".into(), Value::String(txt));
+                    }
+                }
+                if include_hex {
+                    if let Some(raw) = decoded_bytes.as_deref() {
+                        obj.insert("dataHex".into(), Value::String(format_spaced_hex(raw)));
+                    }
                 }
             }
             val
         })
         .collect();
 
-    json!({
+    let mut formatted_text = lines.join("\n");
+    let mut truncated = false;
+    if let Some(limit) = max_chars {
+        let (capped, did_truncate) = truncate_chars_with_marker(&formatted_text, limit);
+        formatted_text = capped;
+        truncated = did_truncate;
+    }
+
+    let mut result = json!({
         "hostId": page.host_id,
         "portId": page.port_id,
         "generation": page.generation,
         "latestSeq": page.latest_seq,
         "nextSeq": page.next_seq,
         "gap": page.gap,
-        "formattedText": lines.join("\n"),
+        "formattedText": formatted_text,
         "events": events,
-    })
+    });
+    if truncated {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("truncated".into(), Value::Bool(true));
+        }
+    }
+    result
+}
+
+fn format_spaced_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+fn truncate_chars_with_marker(input: &str, max_chars: usize) -> (String, bool) {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return (input.to_owned(), false);
+    }
+    const MARKER: &str = "\n... [truncated]";
+    let marker_chars = MARKER.chars().count();
+    if max_chars <= marker_chars {
+        return (input.chars().take(max_chars).collect(), true);
+    }
+    let keep = max_chars - marker_chars;
+    let mut out: String = input.chars().take(keep).collect();
+    out.push_str(MARKER);
+    (out, true)
 }
 
 fn format_stream_line(ev: &StreamEventDto, decoded: Option<&str>) -> String {
@@ -1409,6 +1705,42 @@ fn opt_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> 
         .transpose()
 }
 
+fn parse_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn opt_bounded_u64(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err(format!("`{key}` must be an integer in {min}..={max}")),
+        },
+    }
+}
+
+fn parse_event_kinds(raw: &Value) -> Result<Vec<String>, String> {
+    let list = parse_string_array(raw, "kinds")?;
+    if list.is_empty() {
+        return Err("`kinds` cannot be empty when provided".into());
+    }
+    let mut normalized = Vec::with_capacity(list.len());
+    for item in list {
+        let lower = item.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "rx" | "tx" | "status" | "loan" | "note") {
+            return Err(format!(
+                "`kinds` elements must be rx, tx, status, loan, or note (got {item})"
+            ));
+        }
+        normalized.push(lower);
+    }
+    Ok(normalized)
+}
+
 fn parse_string_array(raw: &Value, key: &str) -> Result<Vec<String>, String> {
     let Some(items) = raw.as_array() else {
         return Err(format!("`{key}` must be an array of strings"));
@@ -1423,8 +1755,243 @@ fn parse_string_array(raw: &Value, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn resource_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "hypercom://host",
+            "name": "HyperCom Host Info",
+            "description": "Live HyperCom host capabilities, endpoint, remote listener status, and active loans",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "hypercom://ports",
+            "name": "Serial Ports",
+            "description": "Snapshot of all local and connected remote serial ports visible to the HyperCom host",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "hypercom://leases",
+            "name": "Active Serial Port Loans",
+            "description": "Currently active exclusive serial port loan leases",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "hypercom://plugin-tools",
+            "name": "Plugin Tools",
+            "description": "Available local and remote HyperCom plugin tool descriptors",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+async fn read_resource(state: &mut McpState, uri: &str) -> Result<Value, (i64, String)> {
+    let payload: Value = match uri {
+        "hypercom://host" => state
+            .call_host(ControlCommand::HostInfo)
+            .await
+            .map_err(|e| (-32603, e.to_string()))?,
+        "hypercom://ports" => {
+            let val = state
+                .call_host(ControlCommand::Ports)
+                .await
+                .map_err(|e| (-32603, e.to_string()))?;
+            let ports = crate::parse_ports_value(val).map_err(|e| (-32603, e.message))?;
+            json!({ "ports": ports })
+        }
+        "hypercom://leases" => {
+            let loans: Vec<LoanInfoDto> = state
+                .call_host_typed(ControlCommand::ListLoans)
+                .await
+                .map_err(|e| (-32603, e.to_string()))?;
+            json!({ "loans": loans })
+        }
+        "hypercom://plugin-tools" => {
+            let val = state
+                .call_host(ControlCommand::ListPluginTools)
+                .await
+                .map_err(|e| (-32603, e.to_string()))?;
+            let tools = parse_plugin_tools_value(val).map_err(|e| (-32603, e.to_string()))?;
+            json!({ "tools": tools })
+        }
+        _ => return Err((-32602, format!("Unknown resource URI: {uri}"))),
+    };
+
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    Ok(json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": text,
+        }]
+    }))
+}
+
+fn prompt_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "serial-at-probe",
+            "description": "Safely probe a serial device using atomic request_serial AT/UART command-expect workflow",
+            "arguments": [
+                {
+                    "name": "portId",
+                    "description": "Port identifier (e.g. COM3, /dev/ttyUSB0, or remote::lab::COM3)",
+                    "required": true
+                },
+                {
+                    "name": "command",
+                    "description": "Optional AT or CLI command to probe (defaults to AT)",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "flash-with-loan",
+            "description": "Run an external firmware flasher safely via run_with_serial_loan without port contention",
+            "arguments": [
+                {
+                    "name": "portId",
+                    "description": "Port identifier to borrow exclusively",
+                    "required": true
+                },
+                {
+                    "name": "command",
+                    "description": "Flasher command line (e.g. esptool.py --port {port} write_flash ...)",
+                    "required": true
+                }
+            ]
+        }),
+        json!({
+            "name": "diagnose-serial-log",
+            "description": "Inspect port state and recent RX/status/loan events to diagnose UART issues",
+            "arguments": [
+                {
+                    "name": "portId",
+                    "description": "Port identifier to inspect",
+                    "required": true
+                }
+            ]
+        }),
+        json!({
+            "name": "plugin-firmware-workflow",
+            "description": "Discover HyperCom plugin tools, upload firmware artifacts, and execute async plugin jobs",
+            "arguments": [
+                {
+                    "name": "pluginId",
+                    "description": "Optional plugin ID filter to focus on",
+                    "required": false
+                }
+            ]
+        }),
+    ]
+}
+
+fn prompt_arg<'a>(args: Option<&'a Value>, key: &str, required: bool) -> Result<Option<&'a str>, String> {
+    let val = args.and_then(Value::as_object).and_then(|m| m.get(key));
+    match val {
+        None | Some(Value::Null) => {
+            if required {
+                Err(format!("Missing required prompt argument: {key}"))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+        Some(Value::String(_)) => Err(format!("Prompt argument `{key}` cannot be empty")),
+        Some(_) => Err(format!("Prompt argument `{key}` must be a string")),
+    }
+}
+
+fn render_prompt(name: &str, args: Option<&Value>) -> Result<Value, String> {
+    if let Some(raw) = args {
+        if !raw.is_null() && !raw.is_object() {
+            return Err("Invalid params: prompt arguments must be an object".into());
+        }
+    }
+
+    let (description, text) = match name {
+        "serial-at-probe" => {
+            let port_id = prompt_arg(args, "portId", true)?.unwrap();
+            let command = prompt_arg(args, "command", false)?.unwrap_or("AT");
+            (
+                "Guided AT/UART command probe",
+                format!(
+                    "Probe serial port `{port_id}` safely:\n\
+1. Call `get_port_status` with `{{\"portId\": \"{port_id}\"}}` (or `list_ports` first if unsure) to check `status`, `baudRate`, `generation`, and any active `loan`.\n\
+2. If `status` is `disconnected`, call `open_port` with the required baud rate.\n\
+3. Call `request_serial` with `{{\"portId\": \"{port_id}\", \"text\": \"{command}\", \"eol\": \"crlf\", \"expectLine\": \"OK\", \"timeoutMs\": 3000}}` so the expectation is registered before TX.\n\
+4. If it times out, call `read_recent_rx` with `{{\"portId\": \"{port_id}\", \"recent\": 30}}` to inspect raw device output."
+                ),
+            )
+        }
+        "flash-with-loan" => {
+            let port_id = prompt_arg(args, "portId", true)?.unwrap();
+            let command = prompt_arg(args, "command", true)?.unwrap();
+            (
+                "Safe firmware flashing via exclusive port loan",
+                format!(
+                    "Run the flasher `{command}` against `{port_id}` WITHOUT opening the OS serial port directly:\n\
+1. Call `get_port_status` for `{port_id}` and verify no conflicting `loan` is active.\n\
+2. Call `run_with_serial_loan` with `portId: \"{port_id}\"`, `program`, and `args` (use `{{port}}` placeholder in `args`; HyperCom also injects `HYPERCOM_PORT` and `HYPERCOM_LEASE_ID`).\n\
+3. Inspect `exitCode`, `stdout`, `stderr`, and `serialRecovery` in the response—HyperCom will automatically release the lease and reopen `{port_id}`.\n\
+4. Call `read_recent_rx` on `{port_id}` afterward to verify the new firmware boot log."
+                ),
+            )
+        }
+        "diagnose-serial-log" => {
+            let port_id = prompt_arg(args, "portId", true)?.unwrap();
+            (
+                "Diagnose serial port state and recent RX/TX/status history",
+                format!(
+                    "Diagnose serial activity on `{port_id}`:\n\
+1. Call `get_port_status` for `{port_id}` and `list_active_leases` to see connection status, generation, and any active loan.\n\
+2. Call `read_recent_rx` with `{{\"portId\": \"{port_id}\", \"recent\": 100, \"includeHex\": true, \"maxChars\": 8000}}`.\n\
+3. Summarize recent RX/TX payloads, any line/status transitions, framing clues (e.g. garbled bytes suggesting baud mismatch), and concrete next actions."
+                ),
+            )
+        }
+        "plugin-firmware-workflow" => {
+            let plugin_hint = prompt_arg(args, "pluginId", false)?
+                .map(|id| format!(" focusing on plugin `{id}`"))
+                .unwrap_or_default();
+            (
+                "Plugin tool discovery, artifact upload, and job execution",
+                format!(
+                    "Execute a HyperCom plugin workflow{plugin_hint}:\n\
+1. Call `list_plugin_tools` (or read `hypercom://plugin-tools`) to inspect available tools, `access`, `mode` (`sync`/`job`), `acceptsArtifacts`, and `inputSchema`.\n\
+2. If the target tool has `acceptsArtifacts: true`, call `upload_artifact` with `filePath` (and matching `target` if remote) to get an `artifactId`.\n\
+3. Call the dynamic tool (`plugin_<seg>_<tool>` / `remote_<profile>_<seg>_<tool>`) or `invoke_plugin_tool` with `artifacts: [artifactId]` and `wait: true` for `job` mode tools.\n\
+4. If `wait` times out, use `poll_plugin_job` or `cancel_plugin_job`."
+                ),
+            )
+        }
+        _ => return Err(format!("Unknown prompt: {name}")),
+    };
+
+    Ok(json!({
+        "description": description,
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": text,
+                }
+            }
+        ]
+    }))
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
+        json!({
+            "name": "get_host_info",
+            "description": "Get HyperCom host metadata including hostId, local endpoint, remote listener status, and active serial port loans count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
         json!({
             "name": "list_ports",
             "description": "List all serial ports visible to the HyperCom host (both local ports and connected remote ports as remote::<profile>::<port>), including status, baud rate, USB metadata, and active exclusive leases.",
@@ -1480,6 +2047,43 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "set_serial_params",
+            "description": "Update baud rate, framing, handshake, or DTR/RTS parameters on a serial port.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "portId": { "type": "string", "description": "Port identifier: a local port (e.g. COM9) or a connected remote port (remote::<profile>::<port>) returned by list_ports" },
+                    "baudRate": { "type": "integer", "minimum": 1, "description": "Baud rate" },
+                    "dataBits": { "type": "integer", "enum": [5, 6, 7, 8], "description": "Data bits" },
+                    "parity": { "type": "string", "enum": ["none", "odd", "even"], "description": "Parity mode" },
+                    "stopBits": { "type": "string", "enum": ["one", "two", "1", "2"], "description": "Stop bits" },
+                    "handshake": { "type": "string", "enum": ["none", "xonxoff", "rtscts"], "description": "Flow control mode" },
+                    "dtr": { "type": "boolean", "description": "DTR line state" },
+                    "rts": { "type": "boolean", "description": "RTS line state" },
+                    "expectedGeneration": { "type": "integer", "minimum": 0, "description": "Optional generation CAS guard" }
+                },
+                "required": ["portId"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "set_flow_control",
+            "description": "Set DTR/RTS modem control lines and/or pulse them for 1..=10000 ms (useful for MCU/bootloader resets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "portId": { "type": "string", "description": "Port identifier: a local port (e.g. COM9) or a connected remote port (remote::<profile>::<port>) returned by list_ports" },
+                    "dtr": { "type": "boolean", "description": "Baseline DTR state (defaults to false if omitted)" },
+                    "rts": { "type": "boolean", "description": "Baseline RTS state (defaults to false if omitted)" },
+                    "pulseDtrMs": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional DTR pulse duration in ms (toggles relative to baseline DTR and restores)" },
+                    "pulseRtsMs": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional RTS pulse duration in ms (toggles relative to baseline RTS and restores)" },
+                    "expectedGeneration": { "type": "integer", "minimum": 0, "description": "Optional generation CAS guard" }
+                },
+                "required": ["portId"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "read_recent_rx",
             "description": "Fetch recent RX/TX/status/loan/note events from a port ring buffer, returning decoded UTF-8 text and nextSeq cursor.",
             "inputSchema": {
@@ -1489,7 +2093,14 @@ pub fn tool_definitions() -> Vec<Value> {
                     "recent": { "type": "integer", "minimum": 1, "description": "Number of most recent events to return (default 50 if afterSeq omitted)" },
                     "afterSeq": { "type": "integer", "minimum": 0, "description": "Resume reading events strictly after this sequence cursor" },
                     "waitMs": { "type": "integer", "minimum": 0, "description": "Long-poll wait duration in milliseconds (default 0)" },
-                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum events to return in one page" }
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum events to return in one page" },
+                    "kinds": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["rx", "tx", "status", "loan", "note"] },
+                        "description": "Optional event kind filter (nextSeq still advances across filtered events)"
+                    },
+                    "includeHex": { "type": "boolean", "description": "Include space-separated uppercase dataHex field on events with binary payloads" },
+                    "maxChars": { "type": "integer", "minimum": 1, "description": "Optional maximum character length for formattedText" }
                 },
                 "required": ["portId"],
                 "additionalProperties": false
@@ -1601,13 +2212,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "run_with_serial_loan",
-            "description": "Borrow exclusive OS ownership of a serial port, run a local command (such as esptool.py, openocd, pyocd, or cargo flash), capture stdout/stderr/exitCode, and automatically release & reopen the port.",
+            "description": "Borrow exclusive OS ownership of a serial port, run a local command (such as esptool.py, openocd, pyocd, or cargo flash) with `{port}` argument substitution and HYPERCOM_PORT/HYPERCOM_LEASE_ID env vars, capture stdout/stderr/exitCode, and automatically release & reopen the port.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "portId": { "type": "string", "description": "Port identifier to borrow: a local port (e.g. COM9) or a connected remote port (remote::<profile>::<port>) returned by list_ports" },
                     "program": { "type": "string", "description": "Program executable name or path" },
-                    "args": { "type": "array", "items": { "type": "string" }, "description": "Command arguments" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Command arguments (`{port}` is replaced with portId)" },
                     "cwd": { "type": "string", "description": "Optional working directory" },
                     "holder": { "type": "string", "description": "Optional holder name (defaults to program basename)" },
                     "reason": { "type": "string", "description": "Optional borrow reason" },
@@ -1715,6 +2326,12 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init["result"]["serverInfo"]["name"], "hypercomctl");
         assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+        assert!(init["result"]["capabilities"]["prompts"].is_object());
+        assert!(init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("run_with_serial_loan"));
 
         // Notification produces no reply
         assert!(handle_raw_line(
@@ -1735,7 +2352,7 @@ mod tests {
                 .await
                 .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 21);
         for tool in tools {
             assert!(tool["name"].as_str().is_some());
             assert!(tool["description"].as_str().is_some());
@@ -1980,7 +2597,7 @@ mod tests {
                 .await
                 .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21); // 18 static + 3 dynamic
+        assert_eq!(tools.len(), 24); // 21 static + 3 dynamic
 
         let names: Vec<&str> = tools
             .iter()
@@ -2002,13 +2619,16 @@ mod tests {
         assert!(desc.contains("STM32 Flasher"));
         assert!(desc.contains("control, job"));
         assert!(remote_flash["inputSchema"]["properties"]["artifacts"].is_object());
+        assert!(remote_flash["inputSchema"]["properties"]["wait"].is_object());
+        assert!(remote_flash["inputSchema"]["properties"]["timeoutMs"].is_object());
 
-        // Local tool without acceptsArtifacts does not get artifacts injected
+        // Local sync tool without acceptsArtifacts does not get artifacts/wait injected
         let local_probe = tools
             .iter()
             .find(|t| t["name"] == "plugin_diag_probe")
             .unwrap();
         assert!(local_probe["inputSchema"]["properties"]["artifacts"].is_null());
+        assert!(local_probe["inputSchema"]["properties"]["wait"].is_null());
 
         // Graceful fallback when host is unavailable
         let mut unavailable = McpState::mock(|_| {
@@ -2022,7 +2642,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fallback_list["result"]["tools"].as_array().unwrap().len(),
-            18
+            21
         );
     }
 
@@ -2285,5 +2905,241 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("cancelled"));
+
+        // 8. Dynamic job tool with wait=true polls until completion (reset poll_count to 0)
+        *poll_count.lock().unwrap() = 0;
+        let dyn_wait = handle_raw_line(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"remote_lab-bench_stm32-flasher_flash","arguments":{"portId":"COM3","artifacts":["art-77"],"wait":true,"timeoutMs":5000}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dyn_wait["result"]["isError"], false);
+        let dyn_wait_json: Value =
+            serde_json::from_str(dyn_wait["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dyn_wait_json["state"], "completed");
+        assert_eq!(dyn_wait_json["events"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_host_info_params_flow_rx_filters_loan_subst_resources_and_prompts() {
+        let recorded = Arc::new(Mutex::new(Vec::<ControlCommand>::new()));
+        let recorded_clone = recorded.clone();
+
+        let mut state = McpState::mock(move |cmd| {
+            recorded_clone.lock().unwrap().push(cmd.clone());
+            match cmd {
+                ControlCommand::HostInfo => Ok(json!({
+                    "hostId": "host-test",
+                    "localEndpoint": "default",
+                    "activeLoans": []
+                })),
+                ControlCommand::Ports => Ok(json!([
+                    { "id": "COM9", "name": "COM9", "portType": "USB", "status": "connected", "generation": 5, "baudRate": 115200 }
+                ])),
+                ControlCommand::ListLoans => Ok(json!([])),
+                ControlCommand::ListPluginTools => Ok(sample_plugin_descriptors()),
+                ControlCommand::SetParams { port_id, params, .. } => Ok(json!({
+                    "id": port_id,
+                    "name": port_id,
+                    "portType": "USB",
+                    "status": "connected",
+                    "generation": 5,
+                    "baudRate": params.baud_rate
+                })),
+                ControlCommand::SetFlowControl { port_id, .. } => Ok(json!({
+                    "id": port_id,
+                    "name": port_id,
+                    "portType": "USB",
+                    "status": "connected",
+                    "generation": 5
+                })),
+                ControlCommand::PollEvents { port_id, .. } => Ok(json!({
+                    "hostId": "host-1",
+                    "portId": port_id,
+                    "generation": 5,
+                    "latestSeq": 11,
+                    "nextSeq": 12,
+                    "gap": false,
+                    "events": [
+                        {
+                            "seq": 10,
+                            "portId": "COM9",
+                            "generation": 5,
+                            "timestampMs": 1000,
+                            "kind": "tx",
+                            "dataBase64": STANDARD.encode(b"AT\r\n")
+                        },
+                        {
+                            "seq": 11,
+                            "portId": "COM9",
+                            "generation": 5,
+                            "timestampMs": 1005,
+                            "kind": "rx",
+                            "dataBase64": STANDARD.encode(b"OK_LONG_LINE_RESPONSE\r\n")
+                        }
+                    ]
+                })),
+                ControlCommand::AcquireLoan { port_id, holder, .. } => Ok(json!({
+                    "leaseId": "lease-subst-1",
+                    "portId": port_id,
+                    "holder": holder,
+                    "acquiredAtMs": 1000,
+                    "expiresAtMs": 61000,
+                    "generation": 5,
+                    "autoReopen": true,
+                    "connectionBound": true
+                })),
+                ControlCommand::ReleaseLoan { .. } => Ok(json!({ "state": "reopened" })),
+                other => Err(HostError::new("invalid_request", format!("unexpected {other:?}"))),
+            }
+        });
+
+        // get_host_info
+        let host_res = execute_tool(&mut state, "get_host_info", json!({})).await;
+        assert_eq!(host_res["isError"], false);
+        let host_json: Value =
+            serde_json::from_str(host_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(host_json["activeLoansCount"], 0);
+        assert_eq!(host_json["hostInfo"]["hostId"], "host-test");
+
+        // set_serial_params validation & success
+        let bad_params = execute_tool(&mut state, "set_serial_params", json!({ "portId": "COM9" })).await;
+        assert_eq!(bad_params["isError"], true);
+        let ok_params = execute_tool(
+            &mut state,
+            "set_serial_params",
+            json!({ "portId": "COM9", "baudRate": 921600 }),
+        )
+        .await;
+        assert_eq!(ok_params["isError"], false);
+        assert!(ok_params["content"][0]["text"].as_str().unwrap().contains("921600"));
+
+        // set_flow_control with pulseDtrMs toggles and restores
+        let bad_flow = execute_tool(&mut state, "set_flow_control", json!({ "portId": "COM9" })).await;
+        assert_eq!(bad_flow["isError"], true);
+        let bad_pulse = execute_tool(
+            &mut state,
+            "set_flow_control",
+            json!({ "portId": "COM9", "pulseDtrMs": 20000 }),
+        )
+        .await;
+        assert_eq!(bad_pulse["isError"], true);
+        let ok_flow = execute_tool(
+            &mut state,
+            "set_flow_control",
+            json!({ "portId": "COM9", "dtr": false, "rts": false, "pulseDtrMs": 5 }),
+        )
+        .await;
+        assert_eq!(ok_flow["isError"], false);
+        let flow_cmds: Vec<(bool, bool)> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                ControlCommand::SetFlowControl { dtr, rts, .. } => Some((*dtr, *rts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flow_cmds, vec![(true, false), (false, false)]);
+
+        // read_recent_rx with kinds, includeHex, and maxChars
+        let rx_res = execute_tool(
+            &mut state,
+            "read_recent_rx",
+            json!({
+                "portId": "COM9",
+                "kinds": ["rx"],
+                "includeHex": true,
+                "maxChars": 24
+            }),
+        )
+        .await;
+        assert_eq!(rx_res["isError"], false);
+        let rx_json: Value =
+            serde_json::from_str(rx_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rx_json["nextSeq"], 12);
+        assert_eq!(rx_json["truncated"], true);
+        let events = rx_json["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "rx");
+        assert!(events[0]["dataHex"].as_str().unwrap().starts_with("4F 4B"));
+
+        // run_with_serial_loan substitutes {port} and injects HYPERCOM_PORT / HYPERCOM_LEASE_ID
+        let prog = if cfg!(windows) { "cmd" } else { "sh" };
+        let prog_args = if cfg!(windows) {
+            json!(["/C", "echo", "{port}", "%HYPERCOM_PORT%", "%HYPERCOM_LEASE_ID%"])
+        } else {
+            json!(["-c", "printf '%s %s %s' \"$1\" \"$HYPERCOM_PORT\" \"$HYPERCOM_LEASE_ID\"", "--", "{port}"])
+        };
+        let loan_res = execute_tool(
+            &mut state,
+            "run_with_serial_loan",
+            json!({ "portId": "COM9", "program": prog, "args": prog_args }),
+        )
+        .await;
+        assert_eq!(loan_res["isError"], false);
+        let loan_json: Value =
+            serde_json::from_str(loan_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let stdout = loan_json["stdout"].as_str().unwrap();
+        assert!(stdout.contains("COM9"));
+        assert!(stdout.contains("lease-subst-1"));
+
+        // resources/list & resources/read
+        let res_list = handle_raw_line(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":20,"method":"resources/list"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+
+        for uri in [
+            "hypercom://host",
+            "hypercom://ports",
+            "hypercom://leases",
+            "hypercom://plugin-tools",
+        ] {
+            let req = json!({"jsonrpc":"2.0","id":21,"method":"resources/read","params":{"uri":uri}});
+            let resp = handle_raw_line(&mut state, &req.to_string()).await.unwrap();
+            assert_eq!(resp["result"]["contents"][0]["uri"], uri);
+            assert_eq!(resp["result"]["contents"][0]["mimeType"], "application/json");
+        }
+        let bad_res = handle_raw_line(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":22,"method":"resources/read","params":{"uri":"hypercom://nope"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_res["error"]["code"], -32602);
+
+        // prompts/list & prompts/get
+        let prompts_list = handle_raw_line(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":30,"method":"prompts/list"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prompts_list["result"]["prompts"].as_array().unwrap().len(), 4);
+
+        let prompt_get = handle_raw_line(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":31,"method":"prompts/get","params":{"name":"flash-with-loan","arguments":{"portId":"COM9","command":"esptool.py"}}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("run_with_serial_loan"));
+
+        let missing_prompt_arg = handle_raw_line(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":32,"method":"prompts/get","params":{"name":"serial-at-probe","arguments":{}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_prompt_arg["error"]["code"], -32602);
     }
 }

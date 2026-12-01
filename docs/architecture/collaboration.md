@@ -7,8 +7,8 @@
 | 组件 | 位置 | 职责 |
 |---|---|---|
 | 共享协议 crate | `src-tauri/hypercom-protocol/` | 线协议帧编解码、`ControlCommand`、`PortRef`、IPC（Named Pipe / UDS）、PIN 校验 TLS 1.3、`Authority` / `ProfileStore` 凭据存储、`ExpectMatcher`、`AsyncControlClient` / `ControlClient` |
-| 独立 CLI / MCP | `src-tauri/hypercomctl/` | 命令行客户端与 stdio JSON-RPC 2.0 MCP Server（独立二进制，通过本地 IPC 或远程 TLS 连接宿主；`plugin_cmd.rs` 处理插件工具调用、job 跟踪与流式 Artifact 上传） |
-| 宿主控制面中心 | `src-tauri/src/control/{mod,server,dispatch}.rs` | `ControlHub`：托管本地 IPC 监听、可选远端 TLS 1.3 服务、1s 租约与 30s Artifact 过期回收器及命令分派 |
+| 独立 CLI / MCP | `src-tauri/hypercomctl/` | 命令行客户端与 stdio JSON-RPC 2.0 MCP Server（独立/sidecar 二进制，通过本地 IPC 或远程 TLS 连接宿主；`plugin_cmd.rs` 处理插件工具与 Artifact 上传、`doctor.rs` 诊断、`env_path.rs` 管理用户 `PATH`、`skill.rs` 生成 MCP 配置与 `SKILL.md` 套件） |
+| 宿主控制面中心 | `src-tauri/src/control/{mod,server,dispatch}.rs`、`agent_kit.rs` | `ControlHub`：托管本地 IPC 监听、可选远端 TLS 1.3 服务、1s 租约与 30s Artifact 过期回收器及命令分派；`agent_kit.rs` 负责 sidecar 探测、Agent 套件 `.zip` 打包导出与本机 Skill 安装 |
 | Artifact 暂存与插件桥 | `src-tauri/src/control/artifacts.rs`、`plugin_bridge.rs` | `ArtifactStore` 磁盘流式暂存与 SHA-256 校验；`PluginControlBridge` 工具注册表、同步/异步 job 派发与远端视图宿主代理 |
 | 远端客户端管理 | `src-tauri/src/remote_client/mod.rs` | `RemoteClientManager`：解析/预览邀请、配对与持久化配置、双向连接远端宿主、2s 状态轮询、事件桥接、远端插件工具/视图转发与 Artifact 流式上传 |
 | 串口事件总线与租约 | `src-tauri/src/serial/{event_hub,lease,managed_loan}.rs` | `SerialEventHub` 有界事件环形缓冲与广播、`PortLeaseRegistry` 租约注册表、`ManagedPortLoan` 关闭/重开屏障 |
@@ -112,12 +112,18 @@
 
 ## `hypercomctl` CLI 与 MCP Server
 
-独立可执行程序位于 `src-tauri/hypercomctl/`（通过 `npm run build:cli` 构建，`npm run test:cli` 与 `npm run test:protocol` 验证；`plugin_cmd.rs` 实现插件工具与流式 Artifact 上传）：
+独立可执行程序位于 `src-tauri/hypercomctl/`（通过 `npm run build:cli` 构建，`scripts/prepare-cli-sidecar.mjs` / `src-tauri/build.rs` 同步为桌面 sidecar，`npm run test:cli` 与 `npm run test:protocol` 验证；`plugin_cmd.rs` 实现插件工具与流式 Artifact 上传）：
 
 - **目标与格式**：通过 `--host NAME`（默认 `default` 或 `$HYPERCOM_HOST_ENDPOINT`）连接本地宿主，或 `--profile NAME` 连接已配对远端宿主（二者互斥）；支持 `--format text|json|ndjson`。
 - **退出码**：`0` 成功、`1` 内部/I/O/未知结果、`2` 用法错误、`3` 宿主不可达或指纹/协议不匹配、`4` 业务或权限拒绝、`5` `expect_timeout` / `idle_timeout` / `timeout`。
-- **命令集合**（`args.rs`）：`ping`/`info`、`ports`、`status`、`open`、`close`、`set-params`、`flow`、`send`、`request`、`tail`、`note`、`loan`（含直接包裹子命令 `loan <PORT> -- <CMD>` 与 `acquire`/`heartbeat`/`release`/`reclaim`/`list`）、`plugin`（`list`、`call <PLUGIN_ID> <TOOL> [--target local|remote::<PROFILE>] [--args JSON] [--artifact ID]... [--timeout 30s] [--wait]`、`job <JOB_ID> [--target ...] [--after SEQ] [--follow]`、`cancel <JOB_ID> [--target ...]`）、`artifact upload <FILE_PATH> [--target local|remote::<PROFILE>] [--name NAME] [--ttl 30m]`、`remote`（`status`/`start`/`stop`/`invite [--device-plugins]`/`clients`/`revoke`/`pair`/`profiles`/`check`/`forget`）、`mcp`。
-- **MCP Server**（`mcp.rs`）：运行在 stdio 的 JSON-RPC 2.0 服务端（协议版本 `2024-11-05`），暴露 **18 个静态工具**：13 个串口/租约工具（`list_ports`、`get_port_status`、`open_port`、`close_port`、`read_recent_rx`、`send_serial`、`request_serial`、`add_terminal_note`、`acquire_serial_loan`、`heartbeat_serial_loan`、`release_serial_loan`、`list_active_leases`、`run_with_serial_loan`）与 5 个插件/Artifact 工具（`list_plugin_tools`、`invoke_plugin_tool`、`poll_plugin_job`、`cancel_plugin_job`、`upload_artifact`）。此外，`tools/list` 与 `tools/call` 会通过 `ListPluginTools` 动态合并本地与已连接远端插件的工具（分别映射为 `plugin_<seg>_<tool>` 与 `remote_<profile>_<seg>_<tool>`，并在 `acceptsArtifacts` 时注入 `artifacts` schema 字段），调用时经 `DynamicToolRoute` 路由到对应 `target` 执行 `InvokePluginTool`。
+- **命令集合**（`args.rs`）：`ping`/`info`、`doctor`、`env-path`（`status`/`add`/`remove [--dir DIR]` 与供安装器调用的 `_install-env add|remove <DIR>`）、`ports`、`status`、`open`、`close`、`set-params`、`flow`（支持 `--dtr`/`--rts` 与 `--pulse-dtr`/`--pulse-rts` 1ms..=10s 复位脉冲）、`send`、`request`、`tail`、`note`、`loan`（含直接包裹子命令 `loan <PORT> -- <CMD>` 与 `acquire`/`heartbeat`/`release`/`reclaim`/`list`）、`plugin`（`list`、`call <PLUGIN_ID> <TOOL> [--target local|remote::<PROFILE>] [--args JSON] [--artifact ID]... [--timeout 30s] [--wait]`、`job <JOB_ID> [--target ...] [--after SEQ] [--follow]`、`cancel <JOB_ID> [--target ...]`）、`artifact upload <FILE_PATH> [--target local|remote::<PROFILE>] [--name NAME] [--ttl 30m]`、`remote`（`status`/`start`/`stop`/`invite [--device-plugins]`/`clients`/`revoke`/`pair`/`profiles`/`check`/`forget`）、`mcp`、`mcp config [--client generic|cursor|claude|codex|antigravity] [--abs-path]`、`skill export <DIR> [--include-bin] [--abs-path]`。
+- **借用进程注入**（`loan_cmd.rs`）：CLI `loan` 与 MCP `run_with_serial_loan` 均通过 `resolve_loan_child_args` 将子命令参数中的 `{port}` 替换为目标端口，并通过 `apply_loan_child_env` 向子进程环境注入 `HYPERCOM_PORT`、`HYPERCOM_LEASE_ID` 与 `HYPERCOM_TARGET`。
+- **Agent Skill 与环境集成**（`skill.rs`、`env_path.rs`、`agent_kit.rs`）：`hypercomctl` 内嵌 `assets/SKILL.md` 与 `assets/references/{cli-reference,mcp-tools,workflows}.md`、`mcp-configs/*` 及 `scripts/install.{ps1,sh}`，支持经 `skill export` 导出目录；桌面端 `src-tauri/src/control/agent_kit.rs` 提供设置页所需的套件 `.zip` 打包导出、向本机 Agent 技能目录一键安装以及 `PATH` 状态检查/注册。
+- **MCP Server**（`mcp.rs`）：运行在 stdio 的 JSON-RPC 2.0 服务端（协议版本 `2024-11-05`），`initialize` 返回 `MCP_INSTRUCTIONS` 并声明 `tools` / `resources` / `prompts` 能力：
+  - **21 个静态工具**：16 个宿主/串口/租约工具（`get_host_info`、`list_ports`、`get_port_status`、`open_port`、`close_port`、`set_serial_params`、`set_flow_control`、`read_recent_rx`、`send_serial`、`request_serial`、`add_terminal_note`、`acquire_serial_loan`、`heartbeat_serial_loan`、`release_serial_loan`、`list_active_leases`、`run_with_serial_loan`）与 5 个插件/Artifact 工具（`list_plugin_tools`、`invoke_plugin_tool`、`poll_plugin_job`、`cancel_plugin_job`、`upload_artifact`）。
+  - **动态插件工具**：`tools/list` 与 `tools/call` 通过 `ListPluginTools` 动态合并本地与已连接远端插件的工具（分别映射为 `plugin_<pluginSeg>_<tool>` 与 `remote_<profile>_<pluginSeg>_<tool>`，并在 `acceptsArtifacts` 时注入 `artifacts` schema 字段，在 `mode == "job"` 时注入 `wait` 与 `timeoutMs`），调用时经 `DynamicToolRoute` 路由到对应 `target` 执行 `InvokePluginTool`（`wait: true` 时自动轮询至终态）。
+  - **MCP Resources**（`resources/list`、`resources/read`）：暴露 `hypercom://host`、`hypercom://ports`、`hypercom://leases`、`hypercom://plugin-tools` 四项实时 JSON 资源。
+  - **MCP Prompts**（`prompts/list`、`prompts/get`）：提供 `serial-at-probe`、`flash-with-loan`、`diagnose-serial-log`、`plugin-firmware-workflow` 四个工作流模板。
 
 ## 前端协作与远端端口集成
 
@@ -135,4 +141,4 @@
 - `npm run test:protocol`（`cargo test --manifest-path src-tauri/hypercom-protocol/Cargo.toml`）验证协议帧、ACL/DPAPI/0600 存储、TLS 1.3 指纹校验、邀请兑换与 `ExpectMatcher`。
 - `npm run test:cli`（`cargo test --manifest-path src-tauri/hypercomctl/Cargo.toml`）验证 CLI 参数解析、退出码、子进程借用执行与 stdio MCP 工具分发。
 - `npm run test:rust` 覆盖 `ControlHub`、`PortLeaseRegistry`、`SerialEventHub` 与命令映射；前端 Vitest（`portCapabilities.test.ts`、`useSerialPorts.test.ts`、`pluginSerialLoan.test.ts`、`useAppStore.test.ts`）覆盖能力推导、远端合并与插件租约。
-- `hypercomctl` 随 stable/preview 发布独立签名产物，见[发版](release.md)。跨主机、原生插件投影、真实串口与安装包的发版验收见[协作发布验收](collaboration-acceptance.md)。
+- `hypercomctl` 作为 `externalBin` sidecar 随桌面安装包内置分发，同时在 stable/preview 发布独立签名产物供无桌面/远端环境使用，见[发版](release.md)。跨主机、原生插件投影、真实串口与安装包的发版验收见[协作发布验收](collaboration-acceptance.md)。

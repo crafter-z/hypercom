@@ -26,11 +26,11 @@ Commands:
                            Close a serial port
   set-params <PORT> [OPTIONS] [--generation N]
                            Update serial parameters (same framing/line options as open)
-  flow <PORT> --dtr on|off --rts on|off [--generation N]
-                           Update DTR/RTS flow control lines
-  send <PORT> (--text TEXT | --hex HEX) [--eol none|lf|cr|crlf] [--source NAME] [--generation N]
+  flow <PORT> [--dtr on|off] [--rts on|off] [--pulse-dtr DUR] [--pulse-rts DUR] [--generation N]
+                           Update DTR/RTS lines and/or pulse them (1ms..=10s)
+  send <PORT> (--text TEXT | --hex HEX | --stdin | --file PATH) [--eol none|lf|cr|crlf] [--source NAME] [--generation N]
                            Send bytes to an open serial port
-  request <PORT> (--text TEXT | --hex HEX) [--eol none|lf|cr|crlf]
+  request <PORT> (--text TEXT | --hex HEX | --stdin | --file PATH) [--eol none|lf|cr|crlf]
                  (--expect-line LINE | --expect-text TEXT | --expect-hex HEX)
                  [--timeout 3s] [--source NAME] [--generation N]
                            Atomically pre-register expect pattern, send, and wait for match
@@ -39,7 +39,7 @@ Commands:
   note <PORT> --text TEXT [--source NAME]
                            Insert a visible NOTE line into the HyperCom terminal
   loan <PORT> [--holder NAME] [--reason TEXT] [--ttl 60s] [--no-reopen] [--generation N] -- <CMD> [ARGS...]
-                           Borrow exclusive OS port ownership for child command, then auto-reopen
+                           Borrow exclusive OS port ownership for child command ({port} substituted, HYPERCOM_PORT/HYPERCOM_LEASE_ID set), then auto-reopen
   loan acquire <PORT> [--holder NAME] [--reason TEXT] [--ttl 60s] [--no-reopen] [--generation N]
   loan heartbeat <LEASE_ID> [--ttl 60s]
   loan release <LEASE_ID> [--reopen | --no-reopen]
@@ -59,6 +59,13 @@ Commands:
                            Manage remote TLS 1.3 host listener and paired client profiles
                            (remote invite supports [--device-plugins])
   mcp                      Run built-in JSON-RPC 2.0 stdio MCP server
+  mcp config [--client generic|cursor|claude|codex|antigravity] [--abs-path]
+                           Generate ready-to-paste MCP client configuration
+  skill export <DIR> [--include-bin] [--abs-path]
+                           Export hypercom-serial Agent Skill, MCP configs, and install scripts
+  env-path status|add|remove [--dir DIR]
+                           Inspect or manage hypercomctl on user-level PATH
+  doctor                   Run environment, PATH, and HyperCom host connectivity diagnostics
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,11 +189,89 @@ pub enum ArtifactAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eol {
+    None,
+    Lf,
+    Cr,
+    Crlf,
+}
+
+impl Eol {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("none") => Ok(Self::None),
+            Some("lf") => Ok(Self::Lf),
+            Some("cr") => Ok(Self::Cr),
+            Some("crlf") => Ok(Self::Crlf),
+            Some(other) => Err(format!("--eol must be none, lf, cr, or crlf (got {other})")),
+        }
+    }
+
+    pub fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::None => b"",
+            Self::Lf => b"\n",
+            Self::Cr => b"\r",
+            Self::Crlf => b"\r\n",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxPayload {
+    Bytes(Vec<u8>),
+    Stdin { eol: Eol },
+    File { path: String, eol: Eol },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpClient {
+    Generic,
+    Cursor,
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl McpClient {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "generic" => Ok(Self::Generic),
+            "cursor" => Ok(Self::Cursor),
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "antigravity" => Ok(Self::Antigravity),
+            _ => Err(format!(
+                "--client must be generic, cursor, claude, codex, or antigravity (got {raw})"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Cursor => "cursor",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvPathAction {
+    Status { dir: Option<String> },
+    Add { dir: Option<String> },
+    Remove { dir: Option<String> },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Help,
     Version,
     Ping,
+    Doctor,
     Ports,
     Status {
         port: String,
@@ -207,19 +292,21 @@ pub enum Action {
     },
     Flow {
         port: String,
-        dtr: bool,
-        rts: bool,
+        dtr: Option<bool>,
+        rts: Option<bool>,
+        pulse_dtr_ms: Option<u64>,
+        pulse_rts_ms: Option<u64>,
         expected_generation: Option<u64>,
     },
     Send {
         port: String,
-        bytes: Vec<u8>,
+        payload: TxPayload,
         source: Option<String>,
         expected_generation: Option<u64>,
     },
     Request {
         port: String,
-        bytes: Vec<u8>,
+        payload: TxPayload,
         expect: ExpectInput,
         timeout_ms: u64,
         source: Option<String>,
@@ -242,11 +329,26 @@ pub enum Action {
     Artifact(ArtifactAction),
     Remote(RemoteAction),
     Mcp,
+    McpConfig {
+        client: McpClient,
+        abs_path: bool,
+    },
+    SkillExport {
+        dir: String,
+        include_bin: bool,
+        abs_path: bool,
+    },
+    EnvPath(EnvPathAction),
+    InstallEnv {
+        add: bool,
+        dir: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub target: Target,
+    pub explicit_target: Option<Target>,
     pub format: Format,
     pub action: Action,
 }
@@ -262,9 +364,12 @@ const VALUE_OPTIONS: &[&str] = &[
     "handshake",
     "dtr",
     "rts",
+    "pulse-dtr",
+    "pulse-rts",
     "generation",
     "text",
     "hex",
+    "file",
     "eol",
     "source",
     "expect-line",
@@ -289,6 +394,8 @@ const VALUE_OPTIONS: &[&str] = &[
     "args",
     "artifact",
     "name",
+    "client",
+    "dir",
 ];
 
 const FLAG_OPTIONS: &[&str] = &[
@@ -298,6 +405,9 @@ const FLAG_OPTIONS: &[&str] = &[
     "device-plugins",
     "wait",
     "follow",
+    "stdin",
+    "include-bin",
+    "abs-path",
 ];
 
 pub fn detect_format_hint(args: &[String]) -> Format {
@@ -355,6 +465,7 @@ pub fn parse_with_env(
         if arg == "--help" || arg == "-h" {
             return Ok(Cli {
                 target: resolve_target(None, None, env_host.as_deref())?,
+                explicit_target: None,
                 format: Format::Text,
                 action: Action::Help,
             });
@@ -362,6 +473,7 @@ pub fn parse_with_env(
         if arg == "--version" || arg == "-V" {
             return Ok(Cli {
                 target: resolve_target(None, None, env_host.as_deref())?,
+                explicit_target: None,
                 format: Format::Text,
                 action: Action::Version,
             });
@@ -441,6 +553,11 @@ pub fn parse_with_env(
         global_profile_opt.as_deref(),
         env_host.as_deref(),
     )?;
+    let explicit_target = if let Some(ref p) = global_profile_opt {
+        Some(Target::Profile(p.clone()))
+    } else {
+        host_opt.as_ref().map(|h| Target::Local(h.clone()))
+    };
 
     let pos_refs: Vec<&str> = positionals.iter().map(String::as_str).collect();
 
@@ -451,6 +568,7 @@ pub fn parse_with_env(
     let action = match pos_refs.as_slice() {
         [] | ["help"] => Action::Help,
         ["ping"] | ["info"] => Action::Ping,
+        ["doctor"] => Action::Doctor,
         ["ports"] => Action::Ports,
         ["status", port] => Action::Status {
             port: non_empty_port(port)?,
@@ -480,29 +598,47 @@ pub fn parse_with_env(
             }
         }
         ["flow", port] => {
-            let dtr = parse_on_off_required(&mut opts, "dtr")?;
-            let rts = parse_on_off_required(&mut opts, "rts")?;
+            let dtr = parse_on_off_opt(&mut opts, "dtr")?;
+            let rts = parse_on_off_opt(&mut opts, "rts")?;
+            let pulse_dtr_ms = take_single_opt(&mut opts, "pulse-dtr")?
+                .map(|raw| parse_pulse_duration_ms(&raw, "--pulse-dtr"))
+                .transpose()?;
+            let pulse_rts_ms = take_single_opt(&mut opts, "pulse-rts")?
+                .map(|raw| parse_pulse_duration_ms(&raw, "--pulse-rts"))
+                .transpose()?;
+            if dtr.is_none()
+                && rts.is_none()
+                && pulse_dtr_ms.is_none()
+                && pulse_rts_ms.is_none()
+            {
+                return Err(
+                    "flow requires at least one of --dtr, --rts, --pulse-dtr, or --pulse-rts"
+                        .into(),
+                );
+            }
             let expected_generation = take_u64_opt(&mut opts, "generation", 0, u64::MAX)?;
             Action::Flow {
                 port: non_empty_port(port)?,
                 dtr,
                 rts,
+                pulse_dtr_ms,
+                pulse_rts_ms,
                 expected_generation,
             }
         }
         ["send", port] => {
-            let bytes = parse_tx_payload(&mut opts)?;
+            let payload = parse_tx_payload(&mut opts, &mut flags)?;
             let source = take_single_opt(&mut opts, "source")?;
             let expected_generation = take_u64_opt(&mut opts, "generation", 0, u64::MAX)?;
             Action::Send {
                 port: non_empty_port(port)?,
-                bytes,
+                payload,
                 source,
                 expected_generation,
             }
         }
         ["request", port] => {
-            let bytes = parse_tx_payload(&mut opts)?;
+            let payload = parse_tx_payload(&mut opts, &mut flags)?;
             let expect = parse_expect(&mut opts)?;
             let timeout_ms = match take_single_opt(&mut opts, "timeout")? {
                 Some(raw) => {
@@ -518,7 +654,7 @@ pub fn parse_with_env(
             let expected_generation = take_u64_opt(&mut opts, "generation", 0, u64::MAX)?;
             Action::Request {
                 port: non_empty_port(port)?,
-                bytes,
+                payload,
                 expect,
                 timeout_ms,
                 source,
@@ -583,6 +719,46 @@ pub fn parse_with_env(
             Action::Remote(remote_action)
         }
         ["mcp"] => Action::Mcp,
+        ["mcp", "help"] => Action::Help,
+        ["mcp", "config"] => {
+            let client = match take_single_opt(&mut opts, "client")? {
+                Some(raw) => McpClient::parse(&raw)?,
+                None => McpClient::Generic,
+            };
+            let abs_path = take_flag(&mut flags, "abs-path")?;
+            Action::McpConfig { client, abs_path }
+        }
+        ["skill", "help"] => Action::Help,
+        ["skill", "export", dir] => {
+            let dir = non_empty_value(dir, "<DIR>")?;
+            let include_bin = take_flag(&mut flags, "include-bin")?;
+            let abs_path = take_flag(&mut flags, "abs-path")?;
+            Action::SkillExport {
+                dir,
+                include_bin,
+                abs_path,
+            }
+        }
+        ["env-path", "help"] => Action::Help,
+        ["env-path", sub] => {
+            let dir = take_non_empty_opt(&mut opts, "dir")?;
+            let env_action = match *sub {
+                "status" => EnvPathAction::Status { dir },
+                "add" => EnvPathAction::Add { dir },
+                "remove" => EnvPathAction::Remove { dir },
+                _ => return Err("usage: hypercomctl env-path (status|add|remove) [--dir DIR]".into()),
+            };
+            Action::EnvPath(env_action)
+        }
+        ["_install-env", sub, dir] => {
+            let dir = non_empty_value(dir, "<DIR>")?;
+            let add = match *sub {
+                "add" => true,
+                "remove" => false,
+                _ => return Err("usage: hypercomctl _install-env (add|remove) <DIR>".into()),
+            };
+            Action::InstallEnv { add, dir }
+        }
         [cmd, ..] => {
             return Err(format!("unknown command or wrong arguments for: {cmd}"));
         }
@@ -597,6 +773,7 @@ pub fn parse_with_env(
 
     Ok(Cli {
         target,
+        explicit_target,
         format,
         action,
     })
@@ -741,42 +918,72 @@ pub fn parse_hex_strict(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn apply_eol_bytes(text: &str, eol: Option<&str>) -> Result<Vec<u8>, String> {
-    let suffix: &[u8] = match eol {
-        None | Some("none") => b"",
-        Some("lf") => b"\n",
-        Some("cr") => b"\r",
-        Some("crlf") => b"\r\n",
-        Some(other) => return Err(format!("--eol must be none, lf, cr, or crlf (got {other})")),
-    };
+    let parsed_eol = Eol::parse(eol)?;
+    let suffix = parsed_eol.as_bytes();
     let mut bytes = Vec::with_capacity(text.len() + suffix.len());
     bytes.extend_from_slice(text.as_bytes());
     bytes.extend_from_slice(suffix);
     Ok(bytes)
 }
 
-fn parse_tx_payload(opts: &mut BTreeMap<String, Vec<String>>) -> Result<Vec<u8>, String> {
+fn parse_pulse_duration_ms(raw: &str, option: &str) -> Result<u64, String> {
+    let ms = parse_duration_ms(raw, option)?;
+    if !(1..=10_000).contains(&ms) {
+        return Err(format!("{option} must be between 1ms and 10000ms"));
+    }
+    Ok(ms)
+}
+
+fn parse_tx_payload(
+    opts: &mut BTreeMap<String, Vec<String>>,
+    flags: &mut BTreeMap<String, usize>,
+) -> Result<TxPayload, String> {
     let text = take_single_opt(opts, "text")?;
     let hex = take_single_opt(opts, "hex")?;
-    let eol = take_single_opt(opts, "eol")?;
+    let file = take_single_opt(opts, "file")?;
+    let stdin = take_flag(flags, "stdin")?;
+    let eol_raw = take_single_opt(opts, "eol")?;
 
-    let bytes = match (text, hex) {
-        (Some(t), None) => apply_eol_bytes(&t, eol.as_deref())?,
-        (None, Some(h)) => {
-            if eol.is_some() {
-                return Err("--eol cannot be combined with --hex".into());
-            }
-            parse_hex_strict(&h)?
-        }
-        (Some(_), Some(_)) => return Err("--text and --hex are mutually exclusive".into()),
-        (None, None) => return Err("supply exactly one of --text or --hex".into()),
-    };
-
-    if bytes.is_empty() || bytes.len() > MAX_WRITE_BYTES {
-        return Err(format!(
-            "send payload must contain 1..={MAX_WRITE_BYTES} bytes"
-        ));
+    let count = usize::from(text.is_some())
+        + usize::from(hex.is_some())
+        + usize::from(file.is_some())
+        + usize::from(stdin);
+    if count != 1 {
+        return Err("supply exactly one of --text, --hex, --stdin, or --file".into());
     }
-    Ok(bytes)
+
+    if let Some(h) = hex {
+        if eol_raw.is_some() {
+            return Err("--eol cannot be combined with --hex".into());
+        }
+        let bytes = parse_hex_strict(&h)?;
+        if bytes.is_empty() || bytes.len() > MAX_WRITE_BYTES {
+            return Err(format!(
+                "send payload must contain 1..={MAX_WRITE_BYTES} bytes"
+            ));
+        }
+        return Ok(TxPayload::Bytes(bytes));
+    }
+
+    let eol = Eol::parse(eol_raw.as_deref())?;
+    if let Some(t) = text {
+        let mut bytes = Vec::with_capacity(t.len() + eol.as_bytes().len());
+        bytes.extend_from_slice(t.as_bytes());
+        bytes.extend_from_slice(eol.as_bytes());
+        if bytes.is_empty() || bytes.len() > MAX_WRITE_BYTES {
+            return Err(format!(
+                "send payload must contain 1..={MAX_WRITE_BYTES} bytes"
+            ));
+        }
+        return Ok(TxPayload::Bytes(bytes));
+    }
+
+    if stdin {
+        return Ok(TxPayload::Stdin { eol });
+    }
+
+    let path = non_empty_value(&file.expect("file checked"), "--file")?;
+    Ok(TxPayload::File { path, eol })
 }
 
 fn parse_expect(opts: &mut BTreeMap<String, Vec<String>>) -> Result<ExpectInput, String> {
@@ -902,13 +1109,6 @@ fn parse_on_off_opt(
             _ => Err(format!("--{name} must be on or off")),
         })
         .transpose()
-}
-
-fn parse_on_off_required(
-    opts: &mut BTreeMap<String, Vec<String>>,
-    name: &str,
-) -> Result<bool, String> {
-    parse_on_off_opt(opts, name)?.ok_or_else(|| format!("--{name} on|off is required"))
 }
 
 fn parse_loan(
@@ -1276,11 +1476,29 @@ mod tests {
                 .action,
             Action::Flow {
                 port: "COM3".into(),
-                dtr: true,
-                rts: false,
+                dtr: Some(true),
+                rts: Some(false),
+                pulse_dtr_ms: None,
+                pulse_rts_ms: None,
                 expected_generation: None,
             }
         );
+        assert_eq!(
+            test_parse(&["flow", "COM3", "--pulse-dtr", "200ms", "--rts", "off"])
+                .unwrap()
+                .action,
+            Action::Flow {
+                port: "COM3".into(),
+                dtr: None,
+                rts: Some(false),
+                pulse_dtr_ms: Some(200),
+                pulse_rts_ms: None,
+                expected_generation: None,
+            }
+        );
+        assert!(test_parse(&["flow", "COM3"]).is_err());
+        assert!(test_parse(&["flow", "COM3", "--pulse-dtr", "11s"]).is_err());
+        assert!(test_parse(&["flow", "COM3", "--pulse-rts", "0ms"]).is_err());
         assert_eq!(
             test_parse(&["set-params", "COM3", "--baud", "57600"])
                 .unwrap()
@@ -1307,7 +1525,7 @@ mod tests {
             send_text.action,
             Action::Send {
                 port: "COM3".into(),
-                bytes: b"AT\r\n".to_vec(),
+                payload: TxPayload::Bytes(b"AT\r\n".to_vec()),
                 source: Some("agent".into()),
                 expected_generation: None,
             }
@@ -1318,13 +1536,38 @@ mod tests {
             send_hex.action,
             Action::Send {
                 port: "COM3".into(),
-                bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                payload: TxPayload::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
                 source: None,
                 expected_generation: None,
             }
         );
 
-        // Strict HEX rejection cases: odd length, invalid digit, combined with --eol, empty
+        let send_stdin = test_parse(&["send", "COM3", "--stdin", "--eol", "lf"]).unwrap();
+        assert_eq!(
+            send_stdin.action,
+            Action::Send {
+                port: "COM3".into(),
+                payload: TxPayload::Stdin { eol: Eol::Lf },
+                source: None,
+                expected_generation: None,
+            }
+        );
+
+        let send_file = test_parse(&["send", "COM3", "--file", "cmd.txt", "--eol", "crlf"]).unwrap();
+        assert_eq!(
+            send_file.action,
+            Action::Send {
+                port: "COM3".into(),
+                payload: TxPayload::File {
+                    path: "cmd.txt".into(),
+                    eol: Eol::Crlf,
+                },
+                source: None,
+                expected_generation: None,
+            }
+        );
+
+        // Strict HEX rejection cases: odd length, invalid digit, combined with --eol, empty, conflicting inputs
         for bad in [
             &["send", "COM3", "--hex", "0"][..],
             &["send", "COM3", "--hex", "ABC"][..],
@@ -1332,6 +1575,9 @@ mod tests {
             &["send", "COM3", "--hex", "AA", "--eol", "lf"][..],
             &["send", "COM3", "--hex", "   "][..],
             &["send", "COM3", "--text", "a", "--hex", "AA"][..],
+            &["send", "COM3", "--text", "a", "--stdin"][..],
+            &["send", "COM3", "--stdin", "--file", "x.bin"][..],
+            &["send", "COM3", "--file", ""][..],
             &["send", "COM3", "--text", ""][..],
         ] {
             assert!(test_parse(bad).is_err(), "expected failure for {bad:?}");
@@ -1354,9 +1600,29 @@ mod tests {
             req.action,
             Action::Request {
                 port: "COM3".into(),
-                bytes: b"AT\r".to_vec(),
+                payload: TxPayload::Bytes(b"AT\r".to_vec()),
                 expect: ExpectInput::Line("OK".into()),
                 timeout_ms: 500,
+                source: None,
+                expected_generation: None,
+            }
+        );
+
+        let req_stdin = test_parse(&[
+            "request",
+            "COM3",
+            "--stdin",
+            "--expect-text",
+            "READY",
+        ])
+        .unwrap();
+        assert_eq!(
+            req_stdin.action,
+            Action::Request {
+                port: "COM3".into(),
+                payload: TxPayload::Stdin { eol: Eol::None },
+                expect: ExpectInput::Text("READY".into()),
+                timeout_ms: 3_000,
                 source: None,
                 expected_generation: None,
             }
@@ -1687,5 +1953,94 @@ mod tests {
         assert!(parse_duration_ms("0ms", "--t").is_err());
         assert!(parse_duration_ms("5", "--t").is_err());
         assert!(parse_duration_ms("-3s", "--t").is_err());
+    }
+
+    #[test]
+    fn parses_doctor_mcp_config_skill_export_env_path_and_install_env() {
+        assert_eq!(test_parse(&["doctor"]).unwrap().action, Action::Doctor);
+
+        let cfg = test_parse(&[
+            "--profile",
+            "lab-1",
+            "mcp",
+            "config",
+            "--client",
+            "codex",
+            "--abs-path",
+        ])
+        .unwrap();
+        assert_eq!(cfg.explicit_target, Some(Target::Profile("lab-1".into())));
+        assert_eq!(
+            cfg.action,
+            Action::McpConfig {
+                client: McpClient::Codex,
+                abs_path: true,
+            }
+        );
+
+        let cfg_default = test_parse(&["mcp", "config"]).unwrap();
+        assert_eq!(cfg_default.explicit_target, None);
+        assert_eq!(
+            cfg_default.action,
+            Action::McpConfig {
+                client: McpClient::Generic,
+                abs_path: false,
+            }
+        );
+        assert!(test_parse(&["mcp", "config", "--client", "unknown"]).is_err());
+
+        let export = test_parse(&[
+            "skill",
+            "export",
+            "./dist-kit",
+            "--include-bin",
+            "--abs-path",
+        ])
+        .unwrap();
+        assert_eq!(
+            export.action,
+            Action::SkillExport {
+                dir: "./dist-kit".into(),
+                include_bin: true,
+                abs_path: true,
+            }
+        );
+
+        assert_eq!(
+            test_parse(&["env-path", "status"]).unwrap().action,
+            Action::EnvPath(EnvPathAction::Status { dir: None })
+        );
+        assert_eq!(
+            test_parse(&["env-path", "add", "--dir", "C:\\HyperCom\\bin"])
+                .unwrap()
+                .action,
+            Action::EnvPath(EnvPathAction::Add {
+                dir: Some("C:\\HyperCom\\bin".into()),
+            })
+        );
+        assert_eq!(
+            test_parse(&["env-path", "remove"]).unwrap().action,
+            Action::EnvPath(EnvPathAction::Remove { dir: None })
+        );
+        assert!(test_parse(&["env-path", "bogus"]).is_err());
+
+        assert_eq!(
+            test_parse(&["_install-env", "add", "C:\\HyperCom\\bin"])
+                .unwrap()
+                .action,
+            Action::InstallEnv {
+                add: true,
+                dir: "C:\\HyperCom\\bin".into(),
+            }
+        );
+        assert_eq!(
+            test_parse(&["_install-env", "remove", "C:\\HyperCom\\bin"])
+                .unwrap()
+                .action,
+            Action::InstallEnv {
+                add: false,
+                dir: "C:\\HyperCom\\bin".into(),
+            }
+        );
     }
 }

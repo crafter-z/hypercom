@@ -1,22 +1,26 @@
 mod args;
+mod doctor;
+mod env_path;
 mod loan_cmd;
 mod mcp;
 mod plugin_cmd;
 mod remote_cmd;
+mod skill;
 
 #[cfg(test)]
 mod test_support;
 
-use args::{Action, Cli, ExpectInput, Format, Target, USAGE};
+use args::{Action, Cli, Eol, ExpectInput, Format, Target, TxPayload, USAGE};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hypercom_protocol::{
     AsyncControlClient, ControlCommand, EventPageDto, ExpectSpec, HostError, LoanInfoDto,
-    PortSnapshotDto, RequestOutcomeDto, StreamEventDto,
+    PortSnapshotDto, RequestOutcomeDto, StreamEventDto, MAX_WRITE_BYTES,
 };
 use serde_json::{json, Value};
 use std::{
-    env,
-    io::{self, Write},
+    env, fs,
+    io::{self, Read, Write},
+    path::Path,
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -119,9 +123,134 @@ pub fn parse_ports_value(value: Value) -> Result<Vec<PortSnapshotDto>, Failure> 
     }
 }
 
+pub fn target_label(target: &Target) -> String {
+    match target {
+        Target::Local(name) => name.clone(),
+        Target::Profile(name) => format!("profile:{name}"),
+    }
+}
+
+async fn send_flow_control<C: plugin_cmd::ControlCaller>(
+    caller: &mut C,
+    port_id: &str,
+    dtr: bool,
+    rts: bool,
+    expected_generation: Option<u64>,
+) -> Result<PortSnapshotDto, HostError> {
+    let val = caller
+        .call_cmd(ControlCommand::SetFlowControl {
+            port_id: port_id.to_owned(),
+            dtr,
+            rts,
+            expected_generation,
+        })
+        .await?;
+    serde_json::from_value::<PortSnapshotDto>(val).map_err(|err| {
+        HostError::new(
+            "protocol_mismatch",
+            format!("unexpected SetFlowControl response shape: {err}"),
+        )
+    })
+}
+
+pub async fn execute_flow_control<C: plugin_cmd::ControlCaller>(
+    caller: &mut C,
+    port_id: &str,
+    dtr: Option<bool>,
+    rts: Option<bool>,
+    pulse_dtr_ms: Option<u64>,
+    pulse_rts_ms: Option<u64>,
+    expected_generation: Option<u64>,
+) -> Result<PortSnapshotDto, HostError> {
+    let base_dtr = dtr.unwrap_or(false);
+    let base_rts = rts.unwrap_or(false);
+
+    match (pulse_dtr_ms, pulse_rts_ms) {
+        (None, None) => {
+            send_flow_control(caller, port_id, base_dtr, base_rts, expected_generation).await
+        }
+        (Some(dtr_ms), None) => {
+            send_flow_control(caller, port_id, !base_dtr, base_rts, expected_generation).await?;
+            tokio::time::sleep(Duration::from_millis(dtr_ms)).await;
+            send_flow_control(caller, port_id, base_dtr, base_rts, expected_generation).await
+        }
+        (None, Some(rts_ms)) => {
+            send_flow_control(caller, port_id, base_dtr, !base_rts, expected_generation).await?;
+            tokio::time::sleep(Duration::from_millis(rts_ms)).await;
+            send_flow_control(caller, port_id, base_dtr, base_rts, expected_generation).await
+        }
+        (Some(dtr_ms), Some(rts_ms)) => {
+            send_flow_control(caller, port_id, !base_dtr, !base_rts, expected_generation).await?;
+            if dtr_ms == rts_ms {
+                tokio::time::sleep(Duration::from_millis(dtr_ms)).await;
+                send_flow_control(caller, port_id, base_dtr, base_rts, expected_generation).await
+            } else if dtr_ms < rts_ms {
+                tokio::time::sleep(Duration::from_millis(dtr_ms)).await;
+                send_flow_control(caller, port_id, base_dtr, !base_rts, expected_generation)
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(rts_ms - dtr_ms)).await;
+                send_flow_control(caller, port_id, base_dtr, base_rts, expected_generation).await
+            } else {
+                tokio::time::sleep(Duration::from_millis(rts_ms)).await;
+                send_flow_control(caller, port_id, !base_dtr, base_rts, expected_generation)
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(dtr_ms - rts_ms)).await;
+                send_flow_control(caller, port_id, base_dtr, base_rts, expected_generation).await
+            }
+        }
+    }
+}
+
+fn finalize_tx_bytes(mut bytes: Vec<u8>, eol: Eol) -> Result<Vec<u8>, Failure> {
+    bytes.extend_from_slice(eol.as_bytes());
+    if bytes.is_empty() || bytes.len() > MAX_WRITE_BYTES {
+        return Err(Failure::new(
+            "usage",
+            format!("send payload must contain 1..={MAX_WRITE_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn resolve_tx_payload(payload: TxPayload, stdin_reader: &mut impl Read) -> Result<Vec<u8>, Failure> {
+    match payload {
+        TxPayload::Bytes(bytes) => Ok(bytes),
+        TxPayload::Stdin { eol } => {
+            let mut buf = Vec::new();
+            stdin_reader
+                .take((MAX_WRITE_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            finalize_tx_bytes(buf, eol)
+        }
+        TxPayload::File { path, eol } => {
+            let p = Path::new(&path);
+            let meta = fs::metadata(p).map_err(|err| {
+                Failure::new("input_io", format!("cannot read `{path}`: {err}"))
+            })?;
+            if !meta.is_file() {
+                return Err(Failure::new(
+                    "input_io",
+                    format!("`{path}` is not a regular file"),
+                ));
+            }
+            if meta.len() > MAX_WRITE_BYTES as u64 {
+                return Err(Failure::new(
+                    "usage",
+                    format!("send payload must contain 1..={MAX_WRITE_BYTES} bytes"),
+                ));
+            }
+            let buf = fs::read(p).map_err(|err| {
+                Failure::new("input_io", format!("cannot read `{path}`: {err}"))
+            })?;
+            finalize_tx_bytes(buf, eol)
+        }
+    }
+}
+
 async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
     let Cli {
         target,
+        explicit_target,
         format,
         action,
     } = cli;
@@ -141,6 +270,34 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
             mcp::run_stdio(target).await?;
             Ok(0)
         }
+        Action::McpConfig { client, abs_path } => {
+            skill::execute_mcp_config(client, abs_path, explicit_target.as_ref(), format, out)?;
+            Ok(0)
+        }
+        Action::SkillExport {
+            dir,
+            include_bin,
+            abs_path,
+        } => {
+            skill::execute_skill_export(
+                &dir,
+                include_bin,
+                abs_path,
+                explicit_target.as_ref(),
+                format,
+                out,
+            )?;
+            Ok(0)
+        }
+        Action::EnvPath(env_action) => {
+            env_path::execute(env_action, format, out)?;
+            Ok(0)
+        }
+        Action::InstallEnv { add, dir } => {
+            env_path::execute_install_hook(add, &dir)?;
+            Ok(0)
+        }
+        Action::Doctor => doctor::execute(&target, format, out).await,
         Action::Loan(loan_action) => {
             loan_cmd::execute(&target, format, loan_action, out).await
         }
@@ -160,16 +317,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
             let host_id = client.host_id().to_owned();
             let hello = client.hello_info().clone();
             let info = client.call(ControlCommand::HostInfo).await?;
-            let active_loans = info
-                .get("activeLoans")
-                .and_then(Value::as_u64)
-                .or_else(|| info.get("activeLoansCount").and_then(Value::as_u64))
-                .or_else(|| {
-                    info.get("loans")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len() as u64)
-                });
-            let active_loans = match active_loans {
+            let active_loans = match doctor::extract_active_loans_count(&info) {
                 Some(n) => Some(n),
                 None => client
                     .call_typed::<Vec<LoanInfoDto>>(ControlCommand::ListLoans)
@@ -177,10 +325,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
                     .ok()
                     .map(|l| l.len() as u64),
             };
-            let endpoint_label = match &target {
-                Target::Local(name) => name.clone(),
-                Target::Profile(name) => format!("profile:{name}"),
-            };
+            let endpoint_label = target_label(&target);
 
             let combined = json!({
                 "ok": true,
@@ -317,17 +462,21 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
             port,
             dtr,
             rts,
+            pulse_dtr_ms,
+            pulse_rts_ms,
             expected_generation,
         } => {
             let mut client = connect_target(&target).await?;
-            let status: PortSnapshotDto = client
-                .call_typed(ControlCommand::SetFlowControl {
-                    port_id: port,
-                    dtr,
-                    rts,
-                    expected_generation,
-                })
-                .await?;
+            let status = execute_flow_control(
+                &mut client,
+                &port,
+                dtr,
+                rts,
+                pulse_dtr_ms,
+                pulse_rts_ms,
+                expected_generation,
+            )
+            .await?;
             if format != Format::Text {
                 write_json(out, &serde_json::to_value(&status)?)?;
             } else {
@@ -338,10 +487,11 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
         }
         Action::Send {
             port,
-            bytes,
+            payload,
             source,
             expected_generation,
         } => {
+            let bytes = resolve_tx_payload(payload, &mut io::stdin().lock())?;
             let mut client = connect_target(&target).await?;
             let res = client
                 .call(ControlCommand::Send {
@@ -365,12 +515,13 @@ async fn run(cli: Cli, out: &mut impl Write) -> Result<i32, Failure> {
         }
         Action::Request {
             port,
-            bytes,
+            payload,
             expect,
             timeout_ms,
             source,
             expected_generation,
         } => {
+            let bytes = resolve_tx_payload(payload, &mut io::stdin().lock())?;
             let expect_spec = match expect {
                 ExpectInput::Line(text) => ExpectSpec::Line { text },
                 ExpectInput::Text(text) => ExpectSpec::Text { text },
@@ -775,5 +926,33 @@ mod tests {
         let line = String::from_utf8(text).unwrap();
         assert!(line.contains("[RX] READY"));
         assert!(!line.contains('\r'));
+    }
+
+    #[test]
+    fn resolve_tx_payload_reads_stdin_and_file_with_eol_and_size_guard() {
+        let mut cursor = io::Cursor::new(b"AT+GMR".to_vec());
+        let from_stdin = resolve_tx_payload(TxPayload::Stdin { eol: Eol::Crlf }, &mut cursor).unwrap();
+        assert_eq!(from_stdin, b"AT+GMR\r\n");
+
+        let mut empty = io::Cursor::new(Vec::<u8>::new());
+        let err = resolve_tx_payload(TxPayload::Stdin { eol: Eol::None }, &mut empty).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        let mut oversized = io::Cursor::new(vec![b'A'; MAX_WRITE_BYTES + 1]);
+        let err = resolve_tx_payload(TxPayload::Stdin { eol: Eol::None }, &mut oversized).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        let scratch = test_support::Scratch::new();
+        let file_path = scratch.path().join("payload.bin");
+        fs::write(&file_path, b"PING").unwrap();
+        let from_file = resolve_tx_payload(
+            TxPayload::File {
+                path: file_path.to_string_lossy().into_owned(),
+                eol: Eol::Lf,
+            },
+            &mut io::Cursor::new(Vec::<u8>::new()),
+        )
+        .unwrap();
+        assert_eq!(from_file, b"PING\n");
     }
 }

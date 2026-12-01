@@ -4,9 +4,9 @@
   "version": "1.2.2",
   "identifier": "com.hypercom.app",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "node scripts/prepare-cli-sidecar.mjs --debug && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && node scripts/prepare-cli-sidecar.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -32,6 +32,9 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": "all",
+    "externalBin": [
+      "binaries/hypercomctl"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -48,7 +51,16 @@
           "English"
         ],
         "displayLanguageSelector": true,
-        "startMenuFolder": "HyperCom"
+        "startMenuFolder": "HyperCom",
+        "installerHooks": "windows/nsis-hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": [
+          "windows/wix-path.wxs"
+        ],
+        "componentRefs": [
+          "HyperComUserPathEnv"
+        ]
       }
     }
   },

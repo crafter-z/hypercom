@@ -235,7 +235,7 @@ test('compact command editor fits six editable commands and stays within narrow 
 
 test('the unified command toolbar adds baud steps with focus and saves their enhanced schema', async ({ page }, testInfo) => {
   await openCommands(page);
-  await page.locator('.command-list-toolbar').getByRole('button', { name: '添加波特率步骤', exact: true }).click();
+  await page.locator('.command-list-actions').getByRole('button', { name: '添加波特率步骤', exact: true }).click();
   const step = page.locator('.command-step-row').last();
   await expect(step.getByRole('textbox', { name: '名称', exact: true })).toBeFocused();
   await expect(step.getByRole('combobox', { name: '步骤类型', exact: true })).toHaveValue('setParams');

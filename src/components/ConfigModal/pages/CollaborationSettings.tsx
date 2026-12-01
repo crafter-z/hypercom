@@ -1,15 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import {
-  Check, Copy, Globe, KeyRound, Lock, Play, PlugZap, Radio, RefreshCw,
-  RotateCcw, ShieldAlert, Square, Trash2, Unplug,
+  Archive, BookOpen, Check, Copy, FolderDown, FolderPlus, Globe, KeyRound,
+  Lock, Play, PlugZap, Radio, RefreshCw, RotateCcw, ShieldAlert, Sparkles,
+  Square, Terminal, Trash2, Unplug, Wrench,
 } from 'lucide-react';
 import { useAppStore } from '../../../stores/useAppStore';
 import {
   controlService,
   eventService,
+  type CliMcpEnvironmentDto,
   type CollaborationStatusDto,
+  type ExportAgentKitResultDto,
+  type InstallAgentSkillResultDto,
   type InvitePreviewDto,
+  type PluginToolDescriptorDto,
   type RemoteClientDto,
   type RemoteInviteDto,
   type RemoteProfileSummaryDto,
@@ -17,24 +23,768 @@ import {
 import type { RemoteRole } from '../../../types';
 import { isRemotePort } from '../../../utils/portCapabilities';
 import { writeClipboardText } from '../../../utils/clipboard';
-import { notifyError, notifySuccess } from '../../../stores/useToastStore';
+import { notifyError, notifyInfo, notifySuccess } from '../../../stores/useToastStore';
+import { openHelpCenter } from '../../../utils/help/helpNavigation';
 import { SegmentedControl } from '../../shared/SegmentedControl';
 import ConfirmDialog from '../../shared/ConfirmDialog';
 
-const MCP_SNIPPET = JSON.stringify(
+type McpClientId = 'generic' | 'cursor' | 'claude' | 'codex' | 'antigravity';
+type WorkbenchTab = 'mcp' | 'cli' | 'tools';
+
+interface StaticMcpGroup {
+  labelKey: string;
+  items: readonly string[];
+}
+
+const STATIC_MCP_GROUPS: readonly StaticMcpGroup[] = [
   {
-    mcpServers: {
-      hypercom: {
-        command: 'hypercomctl',
-        args: ['mcp'],
+    labelKey: 'collaboration.workbench.staticSerial',
+    items: [
+      'get_host_info', 'list_ports', 'get_port_status', 'open_port', 'close_port',
+      'set_serial_params', 'set_flow_control', 'read_recent_rx', 'send_serial',
+      'request_serial', 'add_terminal_note',
+    ],
+  },
+  {
+    labelKey: 'collaboration.workbench.staticLoan',
+    items: [
+      'acquire_serial_loan', 'heartbeat_serial_loan', 'release_serial_loan',
+      'list_active_leases', 'run_with_serial_loan',
+    ],
+  },
+  {
+    labelKey: 'collaboration.workbench.staticPlugin',
+    items: [
+      'list_plugin_tools', 'invoke_plugin_tool', 'poll_plugin_job',
+      'cancel_plugin_job', 'upload_artifact',
+    ],
+  },
+  {
+    labelKey: 'collaboration.workbench.staticResources',
+    items: [
+      'hypercom://host', 'hypercom://ports', 'hypercom://leases', 'hypercom://plugin-tools',
+      'prompt:serial-at-probe', 'prompt:flash-with-loan',
+      'prompt:diagnose-serial-log', 'prompt:plugin-firmware-workflow',
+    ],
+  },
+];
+
+const EXIT_CODE_KEYS = [
+  'collaboration.workbench.exitCode0',
+  'collaboration.workbench.exitCode1',
+  'collaboration.workbench.exitCode2',
+  'collaboration.workbench.exitCode3',
+  'collaboration.workbench.exitCode4',
+  'collaboration.workbench.exitCode5',
+] as const;
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function cliSourceLabelKey(source: string | undefined): string {
+  switch (source) {
+    case 'bundled': return 'collaboration.env.source.bundled';
+    case 'sibling': return 'collaboration.env.source.sibling';
+    case 'path': return 'collaboration.env.source.path';
+    default: return 'collaboration.env.source.missing';
+  }
+}
+
+function escapeTomlBasicString(raw: string): string {
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t');
+}
+
+function buildMcpArgs(localEndpoint: string | undefined, profileId: string): string[] {
+  const args: string[] = [];
+  const trimmedProfile = profileId.trim();
+  const trimmedEndpoint = (localEndpoint ?? '').trim();
+  if (trimmedProfile) {
+    args.push('--profile', trimmedProfile);
+  } else if (trimmedEndpoint && trimmedEndpoint !== 'default') {
+    args.push('--host', trimmedEndpoint);
+  }
+  args.push('mcp');
+  return args;
+}
+
+function renderMcpConfig(client: McpClientId, command: string, args: string[]): string {
+  if (client === 'codex') {
+    const escapedCmd = escapeTomlBasicString(command);
+    const escapedArgs = args.map((a) => `"${escapeTomlBasicString(a)}"`).join(', ');
+    return `[mcp_servers.hypercom]\ncommand = "${escapedCmd}"\nargs = [${escapedArgs}]`;
+  }
+  return JSON.stringify(
+    {
+      mcpServers: {
+        hypercom: {
+          command,
+          args,
+        },
       },
     },
-  },
-  null,
-  2,
-);
+    null,
+    2,
+  );
+}
 
-const CLI_LOAN_SNIPPET = 'hypercomctl loan COM9 --reason "flash" -- esptool.py --port {port} write_flash 0x0 firmware.bin';
+function getMcpConfigLocationHint(client: McpClientId): string {
+  switch (client) {
+    case 'cursor': return '~/.cursor/mcp.json';
+    case 'claude': return 'claude_desktop_config.json / .mcp.json';
+    case 'codex': return '~/.codex/config.toml';
+    case 'antigravity': return '~/.gemini/antigravity/mcp_config.json';
+    default: return 'mcp.json';
+  }
+}
+
+function sanitizeMcpSegment(raw: string): string {
+  let out = '';
+  let prevUnderscore = false;
+  for (const ch of raw) {
+    if (/[a-zA-Z0-9_-]/.test(ch)) {
+      if (ch === '_') {
+        if (!prevUnderscore && out.length > 0) out += '_';
+        prevUnderscore = true;
+      } else {
+        out += ch;
+        prevUnderscore = false;
+      }
+    } else if (!prevUnderscore && out.length > 0) {
+      out += '_';
+      prevUnderscore = true;
+    }
+  }
+  while (out.endsWith('_')) out = out.slice(0, -1);
+  return out || 'tool';
+}
+
+function pluginIdSegment(pluginId: string): string {
+  const parts = pluginId.split(/[./:]/).filter((s) => s.length > 0);
+  const last = parts[parts.length - 1] ?? pluginId;
+  return sanitizeMcpSegment(last);
+}
+
+function truncateMcpName(raw: string, maxLen: number): string {
+  let s = raw.slice(0, maxLen);
+  while (s.endsWith('_') && s.length > 1) s = s.slice(0, -1);
+  return s || 'plugin'.slice(0, Math.max(1, maxLen));
+}
+
+function buildUniqueMcpToolNames(
+  tools: PluginToolDescriptorDto[],
+): Array<{ descriptor: PluginToolDescriptorDto; mcpName: string }> {
+  const used = new Set<string>();
+  return tools.map((descriptor) => {
+    let prefix = 'plugin_';
+    if (descriptor.host && descriptor.host !== 'local') {
+      const profile = descriptor.host.startsWith('remote::')
+        ? descriptor.host.slice('remote::'.length)
+        : descriptor.host;
+      prefix = `remote_${sanitizeMcpSegment(profile)}_`;
+    }
+    const rawBase = `${prefix}${pluginIdSegment(descriptor.pluginId)}_${sanitizeMcpSegment(descriptor.tool)}`;
+    const base = truncateMcpName(rawBase, 64);
+    if (!used.has(base)) {
+      used.add(base);
+      return { descriptor, mcpName: base };
+    }
+    for (let n = 2; ; n += 1) {
+      const suffix = `_${n}`;
+      const maxPrefix = Math.max(1, 64 - suffix.length);
+      const candidate = `${truncateMcpName(rawBase, maxPrefix)}${suffix}`;
+      if (!used.has(candidate)) {
+        used.add(candidate);
+        return { descriptor, mcpName: candidate };
+      }
+    }
+  });
+}
+
+function quoteCliArg(value: string): string {
+  return /\s/.test(value) ? `"${value}"` : value;
+}
+
+function buildCliPrefix(localEndpoint: string | undefined, profileId: string): string {
+  const trimmedProfile = profileId.trim();
+  if (trimmedProfile) return `hypercomctl --profile ${quoteCliArg(trimmedProfile)} `;
+  const trimmedEndpoint = (localEndpoint ?? '').trim();
+  if (trimmedEndpoint && trimmedEndpoint !== 'default') {
+    return `hypercomctl --host ${quoteCliArg(trimmedEndpoint)} `;
+  }
+  return 'hypercomctl ';
+}
+
+function buildCliSnippets(opts: {
+  samplePort: string;
+  profileId: string;
+  localEndpoint: string | undefined;
+}): Array<{ id: string; titleKey: string; command: string }> {
+  const prefix = buildCliPrefix(opts.localEndpoint, opts.profileId);
+  const portArg = quoteCliArg(opts.samplePort);
+  return [
+    { id: 'doctor', titleKey: 'collaboration.workbench.cliGroup.doctor', command: `${prefix}doctor` },
+    { id: 'ports', titleKey: 'collaboration.workbench.cliGroup.ports', command: `${prefix}ports` },
+    {
+      id: 'request',
+      titleKey: 'collaboration.workbench.cliGroup.request',
+      command: `${prefix}request ${portArg} --text "AT" --eol crlf --expect-line "OK"`,
+    },
+    {
+      id: 'tail',
+      titleKey: 'collaboration.workbench.cliGroup.tail',
+      command: `${prefix}tail ${portArg} --format ndjson`,
+    },
+    {
+      id: 'loan',
+      titleKey: 'collaboration.workbench.cliGroup.loan',
+      command: `${prefix}loan ${portArg} --reason "flash" -- esptool.py --port {port} write_flash 0x0 firmware.bin`,
+    },
+    {
+      id: 'flow',
+      titleKey: 'collaboration.workbench.cliGroup.flow',
+      command: `${prefix}flow ${portArg} --pulse-dtr 100`,
+    },
+    {
+      id: 'plugin',
+      titleKey: 'collaboration.workbench.cliGroup.plugin',
+      command: `${prefix}plugin list && ${prefix}artifact upload ./firmware.bin`,
+    },
+  ];
+}
+
+function buildAiSetupPrompt(opts: {
+  client: McpClientId;
+  configSnippet: string;
+  configLocation: string;
+  cliCommand: string;
+  installedSkillPaths: string[];
+}): string {
+  const langFence = opts.client === 'codex' ? 'toml' : 'json';
+  const skillSection = opts.installedSkillPaths.length > 0
+    ? `Already installed skill files:\n${opts.installedSkillPaths.map((p) => `- ${p}/SKILL.md`).join('\n')}`
+    : 'Check `~/.agents/skills/hypercom-serial/SKILL.md` (or `~/.claude/skills/hypercom-serial/SKILL.md` / `~/.codex/skills/hypercom-serial/SKILL.md` / `~/.cursor/skills/hypercom-serial/SKILL.md`), or install the skill from HyperCom -> Settings -> Collaboration.';
+  return [
+    'Please configure HyperCom MCP & Serial Skill integration in this environment:',
+    `1. Add this HyperCom MCP server entry to \`${opts.configLocation}\`:`,
+    `\`\`\`${langFence}`,
+    opts.configSnippet,
+    '```',
+    `2. Verify CLI & host connectivity by running \`${opts.cliCommand} doctor\`.`,
+    `3. Read the \`hypercom-serial\` skill instructions before interacting with serial ports or flashers. ${skillSection}`,
+    '4. Always inspect ports (`list_ports`), use `request_serial` for command+reply, and use `run_with_serial_loan` for external flashers.',
+  ].join('\n');
+}
+
+function normalizeDialogSinglePath(picked: string | string[] | null): string | null {
+  if (typeof picked === 'string') return picked;
+  if (Array.isArray(picked) && picked.length > 0) return picked[0];
+  return null;
+}
+
+interface EnvironmentStatusSectionProps {
+  cliEnv: CliMcpEnvironmentDto | null;
+  pathBusy: boolean;
+  pathFeedback: string | null;
+  copiedKey: string | null;
+  onCopy: (key: string, text: string) => void;
+  onEnsurePath: () => void;
+}
+
+const EnvironmentStatusSection: React.FC<EnvironmentStatusSectionProps> = ({
+  cliEnv,
+  pathBusy,
+  pathFeedback,
+  copiedKey,
+  onCopy,
+  onEnsurePath,
+}) => {
+  const { t } = useTranslation();
+  const cliPath = cliEnv?.cliPath ?? '';
+  const sourceKey = cliSourceLabelKey(cliEnv?.cliSource);
+  const versionText = cliEnv
+    ? cliEnv.cliVersion && cliEnv.cliVersion !== cliEnv.appVersion
+      ? `CLI v${cliEnv.cliVersion} / App v${cliEnv.appVersion}`
+      : `v${cliEnv.cliVersion ?? cliEnv.appVersion}`
+    : '—';
+
+  return (
+    <div className="collab-subblock">
+      <div className="collab-subblock-header">
+        <span className="collab-subblock-title">
+          <Terminal size={13} aria-hidden="true" />
+          {t('collaboration.env.title')}
+        </span>
+        {cliEnv && (
+          <span className={`collab-status-pill ${cliEnv.inUserPath ? 'is-live' : 'is-off'}`}>
+            {cliEnv.inUserPath ? t('collaboration.env.inPath') : t('collaboration.env.notInPath')}
+          </span>
+        )}
+      </div>
+
+      <div className="collab-meta-grid">
+        <div className="collab-meta-item">
+          <span className="collab-meta-label">{t('collaboration.env.source')}</span>
+          <div className="collab-inline-badges">
+            <span className={`collab-badge ${cliEnv?.cliAvailable ? 'is-ok' : 'is-warn'}`}>
+              {t(sourceKey)}
+            </span>
+            {cliEnv && (
+              <span className="collab-meta-count">{`${cliEnv.platform}/${cliEnv.arch}`}</span>
+            )}
+          </div>
+        </div>
+        <div className="collab-meta-item">
+          <span className="collab-meta-label">{t('collaboration.env.version')}</span>
+          <span className="collab-meta-value">{versionText}</span>
+        </div>
+        <div className="collab-meta-item collab-meta-item-wide">
+          <span className="collab-meta-label">{t('collaboration.env.cliPath')}</span>
+          {cliPath ? (
+            <div className="collab-copy-inline">
+              <code className="collab-code collab-code-wrap">{cliPath}</code>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onCopy('cli-path', cliPath)}
+              >
+                {copiedKey === 'cli-path' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedKey === 'cli-path' ? t('collaboration.copied') : t('collaboration.copy')}
+              </button>
+              {cliEnv?.cliAvailable && !cliEnv.inUserPath && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={pathBusy}
+                  onClick={onEnsurePath}
+                >
+                  {pathBusy ? t('collaboration.env.addingToPath') : t('collaboration.env.addToPath')}
+                </button>
+              )}
+            </div>
+          ) : (
+            <span className="collab-empty-hint">{t('collaboration.env.cliMissing')}</span>
+          )}
+        </div>
+      </div>
+      {pathFeedback && <p className="collab-empty-hint">{pathFeedback}</p>}
+    </div>
+  );
+};
+
+interface AgentKitAndSkillsSectionProps {
+  cliEnv: CliMcpEnvironmentDto | null;
+  profiles: RemoteProfileSummaryDto[];
+  includeBinary: boolean;
+  includeSnapshot: boolean;
+  targetProfileId: string;
+  kitBusy: boolean;
+  skillBusyTarget: string | null;
+  lastKitResult: ExportAgentKitResultDto | null;
+  lastSkillResult: InstallAgentSkillResultDto | null;
+  copiedKey: string | null;
+  onIncludeBinaryChange: (checked: boolean) => void;
+  onIncludeSnapshotChange: (checked: boolean) => void;
+  onTargetProfileChange: (profileId: string) => void;
+  onExportZip: () => void;
+  onExportDir: () => void;
+  onInstallSkillTarget: (targetDir: string) => void;
+  onInstallSkillCustom: () => void;
+  onCopyPrompt: () => void;
+  onOpenGuide: () => void;
+}
+
+const AgentKitAndSkillsSection: React.FC<AgentKitAndSkillsSectionProps> = ({
+  cliEnv,
+  profiles,
+  includeBinary,
+  includeSnapshot,
+  targetProfileId,
+  kitBusy,
+  skillBusyTarget,
+  lastKitResult,
+  lastSkillResult,
+  copiedKey,
+  onIncludeBinaryChange,
+  onIncludeSnapshotChange,
+  onTargetProfileChange,
+  onExportZip,
+  onExportDir,
+  onInstallSkillTarget,
+  onInstallSkillCustom,
+  onCopyPrompt,
+  onOpenGuide,
+}) => {
+  const { t } = useTranslation();
+
+  return (
+    <div className="collab-subblock">
+      <div className="collab-subblock-header">
+        <span className="collab-subblock-title">
+          <Archive size={13} aria-hidden="true" />
+          {t('collaboration.kit.title')}
+        </span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={onOpenGuide}
+        >
+          <BookOpen size={12} aria-hidden="true" />
+          {t('collaboration.kit.openGuide')}
+        </button>
+      </div>
+
+      <div className="collab-kit-options">
+        <label className="checkbox-wrapper collab-kit-check">
+          <input
+            type="checkbox"
+            checked={includeBinary}
+            onChange={(e) => onIncludeBinaryChange(e.target.checked)}
+          />
+          {t('collaboration.kit.includeBinary')}
+        </label>
+        <label className="checkbox-wrapper collab-kit-check">
+          <input
+            type="checkbox"
+            checked={includeSnapshot}
+            onChange={(e) => onIncludeSnapshotChange(e.target.checked)}
+          />
+          {t('collaboration.kit.includeSnapshot')}
+        </label>
+        <label className="collab-kit-target">
+          <span>{t('collaboration.kit.targetLabel')}</span>
+          <select
+            className="select"
+            aria-label={t('collaboration.kit.targetLabel')}
+            value={targetProfileId}
+            onChange={(e) => onTargetProfileChange(e.target.value)}
+          >
+            <option value="">{t('collaboration.kit.targetLocal')}</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {`${p.label} (${p.id})`}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="collab-action-row">
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={kitBusy}
+          onClick={onExportZip}
+        >
+          <Archive size={12} aria-hidden="true" />
+          {t('collaboration.kit.exportZip')}
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={kitBusy}
+          onClick={onExportDir}
+        >
+          <FolderDown size={12} aria-hidden="true" />
+          {t('collaboration.kit.exportDir')}
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={onCopyPrompt}
+        >
+          {copiedKey === 'ai-prompt' ? <Check size={12} /> : <Sparkles size={12} aria-hidden="true" />}
+          {copiedKey === 'ai-prompt' ? t('collaboration.copied') : t('collaboration.kit.copyPrompt')}
+        </button>
+      </div>
+
+      {lastKitResult && (
+        <p className="collab-empty-hint">
+          {t('collaboration.kit.exportedMeta', {
+            count: lastKitResult.fileCount,
+            size: formatBytes(lastKitResult.totalBytes),
+            path: lastKitResult.outputPath,
+          })}
+        </p>
+      )}
+
+      <div className="collab-skill-block">
+        <div className="collab-subblock-header">
+          <span className="collab-meta-label">{t('collaboration.skill.title')}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={skillBusyTarget !== null}
+            onClick={onInstallSkillCustom}
+          >
+            <FolderPlus size={12} aria-hidden="true" />
+            {t('collaboration.skill.installCustom')}
+          </button>
+        </div>
+
+        {cliEnv && cliEnv.skillTargets.length > 0 && (
+          <div className="collab-skill-grid">
+            {cliEnv.skillTargets.map((target) => {
+              const busy = skillBusyTarget === target.path;
+              return (
+                <div key={target.id} className="collab-skill-card" title={target.path}>
+                  <div className="collab-skill-info">
+                    <div className="collab-skill-title-row">
+                      <code className="collab-code">{target.label}</code>
+                      {target.detected && (
+                        <span className="collab-badge">{t('collaboration.skill.detected')}</span>
+                      )}
+                      {target.installed && (
+                        <span className="collab-badge is-ok">{t('collaboration.skill.installed')}</span>
+                      )}
+                    </div>
+                    <span className="collab-skill-path">{target.path}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={skillBusyTarget !== null}
+                    onClick={() => onInstallSkillTarget(target.path)}
+                  >
+                    {busy ? '…' : target.installed ? t('collaboration.skill.update') : t('collaboration.skill.install')}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {lastSkillResult && (
+          <p className="collab-empty-hint">
+            {t('collaboration.skill.installedMeta', {
+              count: lastSkillResult.fileCount,
+              path: lastSkillResult.installedDir,
+            })}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface QuickstartWorkbenchSectionProps {
+  workbenchTab: WorkbenchTab;
+  mcpClient: McpClientId;
+  useAbsPath: boolean;
+  mcpConfigText: string;
+  mcpConfigLocation: string;
+  cliAvailable: boolean;
+  hasCliPath: boolean;
+  cliSnippets: Array<{ id: string; titleKey: string; command: string }>;
+  samplePort: string;
+  targetLabel: string;
+  exposedTools: PluginToolDescriptorDto[];
+  copiedKey: string | null;
+  onTabChange: (tab: WorkbenchTab) => void;
+  onMcpClientChange: (client: McpClientId) => void;
+  onUseAbsPathChange: (checked: boolean) => void;
+  onCopy: (key: string, text: string) => void;
+}
+
+const QuickstartWorkbenchSection: React.FC<QuickstartWorkbenchSectionProps> = ({
+  workbenchTab,
+  mcpClient,
+  useAbsPath,
+  mcpConfigText,
+  mcpConfigLocation,
+  cliAvailable,
+  hasCliPath,
+  cliSnippets,
+  samplePort,
+  targetLabel,
+  exposedTools,
+  copiedKey,
+  onTabChange,
+  onMcpClientChange,
+  onUseAbsPathChange,
+  onCopy,
+}) => {
+  const { t } = useTranslation();
+
+  const workbenchOptions: Array<{ value: WorkbenchTab; label: string }> = [
+    { value: 'mcp', label: t('collaboration.workbench.tab.mcp') },
+    { value: 'cli', label: t('collaboration.workbench.tab.cli') },
+    { value: 'tools', label: t('collaboration.workbench.tab.tools') },
+  ];
+
+  const clientOptions: Array<{ value: McpClientId; label: string }> = [
+    { value: 'generic', label: t('collaboration.workbench.client.generic') },
+    { value: 'cursor', label: t('collaboration.workbench.client.cursor') },
+    { value: 'claude', label: t('collaboration.workbench.client.claude') },
+    { value: 'codex', label: t('collaboration.workbench.client.codex') },
+    { value: 'antigravity', label: t('collaboration.workbench.client.antigravity') },
+  ];
+
+  const mappedTools = useMemo(() => buildUniqueMcpToolNames(exposedTools), [exposedTools]);
+
+  return (
+    <div className="collab-subblock">
+      <div className="collab-subblock-header">
+        <span className="collab-subblock-title">
+          <Wrench size={13} aria-hidden="true" />
+          {t('collaboration.workbench.title')}
+        </span>
+        <SegmentedControl<WorkbenchTab>
+          aria-label={t('collaboration.workbench.title')}
+          value={workbenchTab}
+          options={workbenchOptions}
+          onChange={onTabChange}
+        />
+      </div>
+
+      {workbenchTab === 'mcp' && (
+        <div className="collab-workbench-panel">
+          <div className="collab-workbench-controls">
+            <div className="collab-field collab-field-auto">
+              <span>{t('collaboration.workbench.clientLabel')}</span>
+              <SegmentedControl<McpClientId>
+                aria-label={t('collaboration.workbench.clientLabel')}
+                value={mcpClient}
+                options={clientOptions}
+                onChange={onMcpClientChange}
+              />
+            </div>
+            <label className="checkbox-wrapper collab-kit-check">
+              <input
+                type="checkbox"
+                disabled={!cliAvailable || !hasCliPath}
+                checked={useAbsPath && cliAvailable && hasCliPath}
+                onChange={(e) => onUseAbsPathChange(e.target.checked)}
+              />
+              {t('collaboration.workbench.useAbsPath')}
+            </label>
+          </div>
+
+          <div className="collab-snippet-block">
+            <div className="collab-snippet-header">
+              <span>
+                {t('collaboration.workbench.configLocationHint', { path: mcpConfigLocation })}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onCopy('mcp-config', mcpConfigText)}
+              >
+                {copiedKey === 'mcp-config' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedKey === 'mcp-config' ? t('collaboration.copied') : t('collaboration.copy')}
+              </button>
+            </div>
+            <pre className="collab-pre">{mcpConfigText}</pre>
+          </div>
+        </div>
+      )}
+
+      {workbenchTab === 'cli' && (
+        <div className="collab-workbench-panel">
+          <p className="collab-empty-hint">
+            {t('collaboration.workbench.cliTargetHint', { target: targetLabel, port: samplePort })}
+          </p>
+          <div className="collab-snippets-compact">
+            {cliSnippets.map((item) => {
+              const copyKey = `cli-${item.id}`;
+              return (
+                <div key={item.id} className="collab-snippet-block">
+                  <div className="collab-snippet-header">
+                    <span>{t(item.titleKey)}</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onCopy(copyKey, item.command)}
+                    >
+                      {copiedKey === copyKey ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedKey === copyKey ? t('collaboration.copied') : t('collaboration.copy')}
+                    </button>
+                  </div>
+                  <pre className="collab-pre">{item.command}</pre>
+                </div>
+              );
+            })}
+          </div>
+          <div className="collab-exit-legend">
+            <span className="collab-meta-label">{t('collaboration.workbench.exitCodesTitle')}</span>
+            <div className="collab-inline-badges">
+              {EXIT_CODE_KEYS.map((key) => (
+                <span key={key} className="collab-badge">{t(key)}</span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {workbenchTab === 'tools' && (
+        <div className="collab-workbench-panel">
+          <div className="collab-tools-section">
+            <span className="collab-meta-label">{t('collaboration.workbench.staticToolsTitle')}</span>
+            <div className="collab-static-groups">
+              {STATIC_MCP_GROUPS.map((group) => (
+                <div key={group.labelKey} className="collab-static-group">
+                  <span className="collab-static-group-title">{t(group.labelKey)}</span>
+                  <div className="collab-inline-badges">
+                    {group.items.map((name) => (
+                      <code key={name} className="collab-tool-chip">{name}</code>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="collab-tools-section">
+            <span className="collab-meta-label">
+              {t('collaboration.workbench.dynamicToolsTitle', { count: mappedTools.length })}
+            </span>
+            {mappedTools.length > 0 ? (
+              <div className="collab-list">
+                {mappedTools.map(({ descriptor, mcpName }) => (
+                  <div key={`${descriptor.host}:${descriptor.pluginId}:${descriptor.tool}`} className="collab-list-row">
+                    <div className="collab-list-main">
+                      <div className="collab-list-title">
+                        <code className="collab-code">{mcpName}</code>
+                        <span className="collab-badge">{descriptor.host || 'local'}</span>
+                        <span className="collab-badge">{descriptor.access}</span>
+                        <span className="collab-badge">{descriptor.mode}</span>
+                        {descriptor.acceptsArtifacts && (
+                          <span className="collab-badge is-ok">
+                            {t('collaboration.workbench.acceptsArtifacts')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="collab-list-meta">
+                        <span>{descriptor.pluginName}</span>
+                        <span>·</span>
+                        <code>{descriptor.pluginId}</code>
+                        {descriptor.description && (
+                          <>
+                            <span>·</span>
+                            <span>{descriptor.description}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="collab-empty-hint">{t('collaboration.workbench.dynamicToolsEmpty')}</p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 function formatExpiry(expiresAtMs: number | undefined, neverLabel: string, expiredLabel: string): string {
   if (!expiresAtMs) return neverLabel;
@@ -63,11 +813,25 @@ const CollaborationSettings: React.FC = () => {
   const [status, setStatus] = useState<CollaborationStatusDto | null>(null);
   const [clients, setClients] = useState<RemoteClientDto[]>([]);
   const [profiles, setProfiles] = useState<RemoteProfileSummaryDto[]>([]);
+  const [cliEnv, setCliEnv] = useState<CliMcpEnvironmentDto | null>(null);
+  const [exposedTools, setExposedTools] = useState<PluginToolDescriptorDto[]>([]);
   const [loading, setLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Card 1: leases
+  // Card 1: leases, CLI/PATH, Agent Kit, Skills, Workbench
   const [reclaimingPort, setReclaimingPort] = useState<string | null>(null);
+  const [pathBusy, setPathBusy] = useState(false);
+  const [pathFeedback, setPathFeedback] = useState<string | null>(null);
+  const [includeBinary, setIncludeBinary] = useState(true);
+  const [includeSnapshot, setIncludeSnapshot] = useState(true);
+  const [targetProfileId, setTargetProfileId] = useState('');
+  const [kitBusy, setKitBusy] = useState(false);
+  const [skillBusyTarget, setSkillBusyTarget] = useState<string | null>(null);
+  const [lastKitResult, setLastKitResult] = useState<ExportAgentKitResultDto | null>(null);
+  const [lastSkillResult, setLastSkillResult] = useState<InstallAgentSkillResultDto | null>(null);
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('mcp');
+  const [mcpClient, setMcpClient] = useState<McpClientId>('cursor');
+  const [useAbsPath, setUseAbsPath] = useState(false);
 
   // Card 2: remote host server + invite generator
   const [listenAddr, setListenAddr] = useState('127.0.0.1:7372');
@@ -101,10 +865,19 @@ const CollaborationSettings: React.FC = () => {
     const request = ++latestLoad.current;
     setLoading(true);
     try {
-      const [collabRes, clientsRes, profilesRes] = await Promise.allSettled([
+      const envPromise = typeof controlService.getCliMcpEnvironment === 'function'
+        ? controlService.getCliMcpEnvironment()
+        : Promise.resolve(null);
+      const toolsPromise = typeof controlService.listExposedPluginTools === 'function'
+        ? controlService.listExposedPluginTools()
+        : Promise.resolve([] as PluginToolDescriptorDto[]);
+
+      const [collabRes, clientsRes, profilesRes, envRes, toolsRes] = await Promise.allSettled([
         controlService.getCollaborationStatus(),
         controlService.remoteHostListClients(),
         controlService.remoteClientListProfiles(),
+        envPromise,
+        toolsPromise,
       ]);
       if (request !== latestLoad.current) return;
       if (collabRes.status === 'fulfilled') {
@@ -122,9 +895,21 @@ const CollaborationSettings: React.FC = () => {
         notifyError(clientsRes.reason);
       }
       if (profilesRes.status === 'fulfilled') {
-        setProfiles(Array.isArray(profilesRes.value) ? profilesRes.value : []);
+        const nextProfiles = Array.isArray(profilesRes.value) ? profilesRes.value : [];
+        setProfiles(nextProfiles);
+        setTargetProfileId((cur) => (cur && !nextProfiles.some((p) => p.id === cur) ? '' : cur));
       } else {
         notifyError(profilesRes.reason);
+      }
+      if (envRes.status === 'fulfilled') {
+        setCliEnv(envRes.value ?? null);
+      } else {
+        notifyError(envRes.reason);
+      }
+      if (toolsRes.status === 'fulfilled') {
+        setExposedTools(Array.isArray(toolsRes.value) ? toolsRes.value : []);
+      } else {
+        notifyError(toolsRes.reason);
       }
     } finally {
       if (request === latestLoad.current) setLoading(false);
@@ -166,6 +951,83 @@ const CollaborationSettings: React.FC = () => {
       setTimeout(() => {
         setCopiedKey((cur) => (cur === key ? null : cur));
       }, 1500);
+    } catch (err) {
+      notifyError(err);
+    }
+  };
+
+  const handleEnsurePath = async () => {
+    if (pathBusy) return;
+    setPathBusy(true);
+    try {
+      const res = await controlService.ensureCliInUserPath();
+      setPathFeedback(res.message || null);
+      if (res.inUserPath) {
+        notifySuccess('collaboration.env.pathAddedToast');
+      } else {
+        notifyInfo('collaboration.env.pathSymlinkToast');
+      }
+      await loadAll();
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setPathBusy(false);
+    }
+  };
+
+  const handleExportKit = async (format: 'zip' | 'directory') => {
+    if (kitBusy) return;
+    setKitBusy(true);
+    try {
+      const destinationPath = format === 'zip'
+        ? await save({
+          defaultPath: `hypercom-agent-kit-v${cliEnv?.appVersion || '1.0.0'}.zip`,
+          filters: [{ name: 'ZIP', extensions: ['zip'] }],
+        })
+        : normalizeDialogSinglePath(await open({ directory: true, multiple: false }));
+      if (!destinationPath) return;
+
+      const result = await controlService.exportAgentKit({
+        destinationPath,
+        format,
+        includeBinary,
+        includeSnapshot,
+        mcpCommandMode: 'auto',
+        profileId: targetProfileId || null,
+      });
+      setLastKitResult(result);
+      notifySuccess('collaboration.kit.exportedToast');
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setKitBusy(false);
+    }
+  };
+
+  const handleInstallSkill = async (targetDir: string) => {
+    if (skillBusyTarget !== null) return;
+    setSkillBusyTarget(targetDir);
+    try {
+      const result = await controlService.installAgentSkill({
+        targetDir,
+        includeSnapshot,
+      });
+      setLastSkillResult(result);
+      notifySuccess('collaboration.skill.installedToast');
+      await loadAll();
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setSkillBusyTarget(null);
+    }
+  };
+
+  const handleInstallSkillCustom = async () => {
+    if (skillBusyTarget !== null) return;
+    try {
+      const picked = normalizeDialogSinglePath(await open({ directory: true, multiple: false }));
+      if (!picked) return;
+      await handleInstallSkill(picked);
     } catch (err) {
       notifyError(err);
     }
@@ -344,6 +1206,57 @@ const CollaborationSettings: React.FC = () => {
     { value: 'control', label: t('collaboration.role.control') },
   ];
 
+  const localEndpoint = cliEnv?.localEndpoint ?? status?.localEndpoint;
+  const mcpCommand = useMemo(() => {
+    if (useAbsPath && cliEnv?.cliAvailable && cliEnv.cliPath) {
+      return cliEnv.cliPath;
+    }
+    return 'hypercomctl';
+  }, [cliEnv, useAbsPath]);
+  const mcpArgs = useMemo(
+    () => buildMcpArgs(localEndpoint, targetProfileId),
+    [localEndpoint, targetProfileId],
+  );
+  const mcpConfigText = useMemo(
+    () => renderMcpConfig(mcpClient, mcpCommand, mcpArgs),
+    [mcpClient, mcpCommand, mcpArgs],
+  );
+  const mcpConfigLocation = getMcpConfigLocationHint(mcpClient);
+
+  const selectedProfile = useMemo(
+    () => profiles.find((p) => p.id === targetProfileId) ?? null,
+    [profiles, targetProfileId],
+  );
+  const samplePort = useMemo(() => {
+    if (targetProfileId) {
+      const remotePrefix = `remote::${targetProfileId}::`;
+      const matched = ports.find((p) => p.id.startsWith(remotePrefix));
+      return matched ? matched.id : `${remotePrefix}COM9`;
+    }
+    return localPorts[0]?.id || 'COM9';
+  }, [localPorts, ports, targetProfileId]);
+
+  const cliSnippets = useMemo(
+    () => buildCliSnippets({ samplePort, profileId: targetProfileId, localEndpoint }),
+    [localEndpoint, samplePort, targetProfileId],
+  );
+
+  const installedSkillPaths = useMemo(
+    () => (cliEnv?.skillTargets ?? []).filter((item) => item.installed).map((item) => item.path),
+    [cliEnv],
+  );
+
+  const aiSetupPrompt = useMemo(
+    () => buildAiSetupPrompt({
+      client: mcpClient,
+      configSnippet: mcpConfigText,
+      configLocation: mcpConfigLocation,
+      cliCommand: buildCliPrefix(localEndpoint, targetProfileId).trim(),
+      installedSkillPaths,
+    }),
+    [installedSkillPaths, localEndpoint, mcpClient, mcpConfigLocation, mcpConfigText, targetProfileId],
+  );
+
   const inviteJsonText = generatedInvite ? JSON.stringify(generatedInvite, null, 2) : '';
 
   return (
@@ -383,6 +1296,56 @@ const CollaborationSettings: React.FC = () => {
             <span className="collab-meta-value">{status?.localClients ?? 0}</span>
           </div>
         </div>
+
+        <EnvironmentStatusSection
+          cliEnv={cliEnv}
+          pathBusy={pathBusy}
+          pathFeedback={pathFeedback}
+          copiedKey={copiedKey}
+          onCopy={(key, text) => { void copyText(key, text); }}
+          onEnsurePath={() => { void handleEnsurePath(); }}
+        />
+
+        <AgentKitAndSkillsSection
+          cliEnv={cliEnv}
+          profiles={profiles}
+          includeBinary={includeBinary}
+          includeSnapshot={includeSnapshot}
+          targetProfileId={targetProfileId}
+          kitBusy={kitBusy}
+          skillBusyTarget={skillBusyTarget}
+          lastKitResult={lastKitResult}
+          lastSkillResult={lastSkillResult}
+          copiedKey={copiedKey}
+          onIncludeBinaryChange={setIncludeBinary}
+          onIncludeSnapshotChange={setIncludeSnapshot}
+          onTargetProfileChange={setTargetProfileId}
+          onExportZip={() => { void handleExportKit('zip'); }}
+          onExportDir={() => { void handleExportKit('directory'); }}
+          onInstallSkillTarget={(dir) => { void handleInstallSkill(dir); }}
+          onInstallSkillCustom={() => { void handleInstallSkillCustom(); }}
+          onCopyPrompt={() => { void copyText('ai-prompt', aiSetupPrompt); }}
+          onOpenGuide={() => { void openHelpCenter({ articleId: 'collaboration' }); }}
+        />
+
+        <QuickstartWorkbenchSection
+          workbenchTab={workbenchTab}
+          mcpClient={mcpClient}
+          useAbsPath={useAbsPath}
+          mcpConfigText={mcpConfigText}
+          mcpConfigLocation={mcpConfigLocation}
+          cliAvailable={Boolean(cliEnv?.cliAvailable)}
+          hasCliPath={Boolean(cliEnv?.cliPath)}
+          cliSnippets={cliSnippets}
+          samplePort={samplePort}
+          targetLabel={selectedProfile ? `${selectedProfile.label} (${selectedProfile.id})` : t('collaboration.kit.targetLocal')}
+          exposedTools={exposedTools}
+          copiedKey={copiedKey}
+          onTabChange={setWorkbenchTab}
+          onMcpClientChange={setMcpClient}
+          onUseAbsPathChange={setUseAbsPath}
+          onCopy={(key, text) => { void copyText(key, text); }}
+        />
 
         <div className="collab-subblock">
           <div className="collab-subblock-header">
@@ -430,40 +1393,6 @@ const CollaborationSettings: React.FC = () => {
             <p className="collab-empty-hint">{t('collaboration.leases.empty')}</p>
           )}
         </div>
-
-        <details className="collab-details">
-          <summary className="collab-details-summary">{t('collaboration.snippets.title')}</summary>
-          <div className="collab-snippets">
-            <div className="collab-snippet-block">
-              <div className="collab-snippet-header">
-                <span>{t('collaboration.snippets.mcpTitle')}</span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => { void copyText('mcp', MCP_SNIPPET); }}
-                >
-                  {copiedKey === 'mcp' ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedKey === 'mcp' ? t('collaboration.copied') : t('collaboration.copy')}
-                </button>
-              </div>
-              <pre className="collab-pre">{MCP_SNIPPET}</pre>
-            </div>
-            <div className="collab-snippet-block">
-              <div className="collab-snippet-header">
-                <span>{t('collaboration.snippets.cliTitle')}</span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => { void copyText('cli', CLI_LOAN_SNIPPET); }}
-                >
-                  {copiedKey === 'cli' ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedKey === 'cli' ? t('collaboration.copied') : t('collaboration.copy')}
-                </button>
-              </div>
-              <pre className="collab-pre">{CLI_LOAN_SNIPPET}</pre>
-            </div>
-          </div>
-        </details>
       </section>
 
       {/* Card 2: Remote Host Server (Lab side) */}

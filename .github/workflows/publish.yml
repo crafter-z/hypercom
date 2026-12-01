@@ -95,14 +95,14 @@ jobs:
         run: |
           npx tsc --noEmit
           npm run test:run
-      - name: cargo test
-        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
       - name: Build standalone CLI/MCP
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
           DESKTOP_BUILD_ARGS: ${{ matrix.args }}
         run: node scripts/release.mjs build-cli stable "$RELEASE_TAG"
+      - name: cargo test
+        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

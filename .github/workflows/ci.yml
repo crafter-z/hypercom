@@ -106,6 +106,9 @@ jobs:
       - name: install frontend dependencies
         run: npm ci
 
+      - name: prepare CLI sidecar (debug)
+        run: node scripts/prepare-cli-sidecar.mjs --debug --locked
+
       # --lib 在 Linux 上会执行 #[cfg(not(target_os = "windows"))] 的串口/TTY 测试，
       # 与 Windows runner 的测试互补，覆盖平台专用分支。
       - name: cargo test
@@ -113,6 +116,9 @@ jobs:
 
       - name: clippy (deny warnings)
         run: cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+      - name: prepare CLI sidecar (release)
+        run: node scripts/prepare-cli-sidecar.mjs --locked
 
       # `cargo check` 默认只在 debug profile 编译，`cfg(not(debug_assertions))` 与
       # release 专属路径（如 updater 的真实 endpoint）平时永远不编译；发版前必须

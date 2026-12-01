@@ -806,6 +806,11 @@ pub fn run() {
             commands::remote_invoke_plugin_tool,
             commands::remote_poll_plugin_job,
             commands::remote_cancel_plugin_job,
+            commands::get_cli_mcp_environment,
+            commands::ensure_cli_in_user_path,
+            commands::list_exposed_plugin_tools,
+            commands::export_agent_kit,
+            commands::install_agent_skill,
              // ===== 插件市场命令 =====
              commands::fetch_plugin_marketplace,
              commands::check_plugin_updates,

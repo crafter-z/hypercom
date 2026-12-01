@@ -32,7 +32,7 @@ main window ─ openHelpCenter ─ popoutService.openHelp
 
 ## 内容管线
 
-`scripts/build-help.mjs` 的 `ARTICLE_SOURCES` 是稳定 ID 与源文件的唯一映射，当前 ID 为 `home`、`quick-start`、`ports`、`terminal`、`transmission`、`logging`、`timeline`、`rules`、`tools`、`settings`、`plugins`、`shortcuts`。编译器执行以下检查：
+`scripts/build-help.mjs` 的 `ARTICLE_SOURCES` 是稳定 ID 与源文件的唯一映射，当前 ID 为 `home`、`quick-start`、`ports`、`terminal`、`transmission`、`logging`、`timeline`、`rules`、`tools`、`settings`、`plugins`、`collaboration`、`shortcuts`。编译器执行以下检查：
 
 - 每篇文章必须以 H1 开始；标题 slug 稳定化并对重复标题追加后缀。
 - 内部 Markdown 链接必须解析到已登记文章及存在的 heading anchor；允许的作者/架构文档链接被转换为固定 GitHub URL；未知页面、错误编码、遍历和不安全协议被拒绝。

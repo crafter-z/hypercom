@@ -1,5 +1,5 @@
 /** Build-time Markdown is lowered to this closed, HTML-free document model. */
-export type HelpArticleId = 'home' | 'quick-start' | 'ports' | 'terminal' | 'transmission' | 'logging' | 'timeline' | 'rules' | 'tools' | 'settings' | 'plugins' | 'shortcuts';
+export type HelpArticleId = 'home' | 'quick-start' | 'ports' | 'terminal' | 'transmission' | 'logging' | 'timeline' | 'rules' | 'tools' | 'settings' | 'plugins' | 'collaboration' | 'shortcuts';
 export interface HelpLocation { articleId: string; anchor?: string }
 export type HelpLink =
   | { kind: 'internal'; articleId: string; anchor?: string }

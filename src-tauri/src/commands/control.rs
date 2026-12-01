@@ -504,3 +504,45 @@ pub async fn remote_cancel_plugin_job(
     serde_json::from_value(val)
         .map_err(|err| CommandError::Other(format!("Unexpected plugin job cancel reply: {err}")))
 }
+
+#[tauri::command]
+pub async fn get_cli_mcp_environment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<control::agent_kit::CliMcpEnvironmentDto, CommandError> {
+    control::agent_kit::get_cli_mcp_environment(&app, &state).await
+}
+
+#[tauri::command]
+pub async fn ensure_cli_in_user_path(
+    app: AppHandle,
+) -> Result<control::agent_kit::EnsureCliPathResultDto, CommandError> {
+    control::agent_kit::ensure_cli_in_user_path(&app).await
+}
+
+#[tauri::command]
+pub async fn list_exposed_plugin_tools(
+    state: State<'_, AppState>,
+) -> Result<Vec<PluginToolDescriptorDto>, CommandError> {
+    let mut tools = state.control_hub.plugin_bridge().list_local_tools();
+    tools.extend(state.remote_clients.list_connected_remote_plugin_tools().await);
+    Ok(tools)
+}
+
+#[tauri::command]
+pub async fn export_agent_kit(
+    request: control::agent_kit::ExportAgentKitRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<control::agent_kit::ExportAgentKitResultDto, CommandError> {
+    control::agent_kit::export_agent_kit(request, &app, &state).await
+}
+
+#[tauri::command]
+pub async fn install_agent_skill(
+    request: control::agent_kit::InstallAgentSkillRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<control::agent_kit::InstallAgentSkillResultDto, CommandError> {
+    control::agent_kit::install_agent_skill(request, &app, &state).await
+}

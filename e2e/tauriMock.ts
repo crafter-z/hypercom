@@ -258,6 +258,56 @@ export function createTauriMock({
       if (cmd === 'remote_cancel_plugin_job') {
         return { jobId: '', host: 'local', pluginId: '', tool: '', state: 'cancelled', latestSeq: 0, nextSeq: 0, events: [] };
       }
+      if (cmd === 'get_cli_mcp_environment') {
+        return {
+          appVersion: '1.0.0-e2e',
+          platform: 'windows',
+          arch: 'x86_64',
+          cliAvailable: true,
+          cliPath: 'C:/Program Files/HyperCom/hypercomctl.exe',
+          cliSource: 'bundled',
+          cliVersion: '1.0.0-e2e',
+          inUserPath: false,
+          pathEntryDir: 'C:/Program Files/HyperCom',
+          localEndpoint: 'default',
+          skillTargets: [
+            { id: 'agents', label: '~/.agents/skills', path: 'C:/Users/e2e/.agents/skills/hypercom-serial', detected: true, installed: false },
+            { id: 'claude', label: '~/.claude/skills', path: 'C:/Users/e2e/.claude/skills/hypercom-serial', detected: false, installed: false },
+            { id: 'codex', label: '~/.codex/skills', path: 'C:/Users/e2e/.codex/skills/hypercom-serial', detected: true, installed: true },
+            { id: 'cursor', label: '~/.cursor/skills', path: 'C:/Users/e2e/.cursor/skills/hypercom-serial', detected: false, installed: false },
+          ],
+        };
+      }
+      if (cmd === 'ensure_cli_in_user_path') {
+        return {
+          added: true,
+          alreadyPresent: false,
+          inUserPath: true,
+          targetDir: 'C:/Program Files/HyperCom',
+          message: 'Added C:/Program Files/HyperCom to user PATH.',
+        };
+      }
+      if (cmd === 'list_exposed_plugin_tools') return [];
+      if (cmd === 'export_agent_kit') {
+        const req = (args && args.request) || {};
+        return {
+          outputPath: req.destinationPath || 'hypercom-agent-kit.zip',
+          format: req.format || 'zip',
+          includedBinary: Boolean(req.includeBinary),
+          binaryName: req.includeBinary ? 'hypercomctl.exe' : null,
+          fileCount: req.includeBinary ? 13 : 12,
+          totalBytes: 4096,
+        };
+      }
+      if (cmd === 'install_agent_skill') {
+        const req = (args && args.request) || {};
+        const dir = req.targetDir || '~/.agents/skills/hypercom-serial';
+        return {
+          installedDir: dir,
+          skillFile: dir + '/SKILL.md',
+          fileCount: req.includeSnapshot ? 5 : 4,
+        };
+      }
       if (cmd === 'plugin_serial_loan_acquire' || cmd === 'plugin_serial_loan_heartbeat') {
         return {
           leaseId: (args && args.leaseId) || 'mock-lease',

@@ -114,3 +114,46 @@ test('remote writes use the host echo exactly once, not an optimistic local echo
   expect(reported).toEqual({ written: 2, beforeEcho: 0, afterEcho: 2 });
   await expect(page.locator(`[data-port-id="${portId}"] .terminal-content`)).toHaveText(['[gui] OK']);
 });
+
+
+test('collaboration settings exposes CLI PATH setup, Agent Kit export, Skill install, and interactive MCP/CLI/Tools workbench', async ({ page }) => {
+  await page.addInitScript({ content: createTauriMock({
+    config: { language: 'zh-CN' },
+    ports: [{ id: 'COM12', name: 'COM12', port_type: 'real' }],
+  }) });
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const ipc = window.__TAURI_INTERNALS__;
+    const original = ipc.invoke;
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+    (window as unknown as { __COLLAB_CALLS__?: Array<{ cmd: string; args: unknown }> }).__COLLAB_CALLS__ = calls;
+    ipc.invoke = (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === 'plugin:dialog|save') return Promise.resolve('C:/tmp/hypercom-agent-kit-v1.0.0-e2e.zip');
+      return original(cmd, args);
+    };
+    const path = '/src/stores/useSystemStore.ts';
+    const { useSystemStore } = await import(path);
+    useSystemStore.getState().setConfigActiveTab('collaboration');
+    useSystemStore.getState().toggleConfigModal(true);
+  });
+
+  await expect(page.getByText('C:/Program Files/HyperCom/hypercomctl.exe')).toBeVisible();
+  await page.getByRole('button', { name: '添加到用户 PATH' }).click();
+  await page.getByRole('button', { name: '打包导出 CLI & MCP Skill (.zip)' }).click();
+  await page.locator('.collab-skill-card').filter({ hasText: '~/.agents/skills' }).getByRole('button', { name: '安装', exact: true }).click();
+
+  await page.getByRole('radio', { name: 'Codex', exact: true }).click();
+  await expect(page.locator('.collab-pre')).toContainText('[mcp_servers.hypercom]');
+
+  await page.getByRole('radio', { name: 'CLI 常用命令', exact: true }).click();
+  await expect(page.locator('.collab-workbench-panel')).toContainText('hypercomctl loan COM12');
+
+  await page.getByRole('radio', { name: 'MCP 工具清单', exact: true }).click();
+  await expect(page.locator('.collab-workbench-panel')).toContainText('21');
+
+  const calls = await page.evaluate(() => (window as unknown as { __COLLAB_CALLS__: Array<{ cmd: string; args: unknown }> }).__COLLAB_CALLS__);
+  expect(calls.some(c => c.cmd === 'ensure_cli_in_user_path')).toBe(true);
+  expect(calls.some(c => c.cmd === 'export_agent_kit')).toBe(true);
+  expect(calls.some(c => c.cmd === 'install_agent_skill')).toBe(true);
+});

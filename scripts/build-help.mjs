@@ -12,7 +12,7 @@ export const ARTICLE_SOURCES = [
   ['home', 'README.md'], ['quick-start', '快速入门.md'], ['ports', '串口管理.md'],
   ['terminal', '终端显示.md'], ['transmission', '数据收发.md'], ['logging', '日志记录.md'],
   ['timeline', '时间联动.md'], ['rules', '规则与协议.md'], ['tools', '外部工具.md'],
-  ['settings', '设置.md'], ['plugins', '插件.md'], ['shortcuts', '快捷键.md'],
+  ['settings', '设置.md'], ['plugins', '插件.md'], ['collaboration', 'CLI与MCP协作.md'], ['shortcuts', '快捷键.md'],
 ];
 const EXTERNAL_DOCS = new Set(externalHelpDocuments);
 const WIKI = 'docs/userwiki/';

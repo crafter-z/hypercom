@@ -10,7 +10,7 @@ test('repository help is generated deterministically and has all stable article 
   assert.equal(manifest.locale, 'zh-CN');
   assert.equal(manifest.homeId, 'home');
   assert.deepEqual(manifest.articles.map(article => article.id), ARTICLE_SOURCES.map(([id]) => id));
-  assert.equal(manifest.articles.length, 12);
+  assert.equal(manifest.articles.length, 13);
   for (const article of manifest.articles) {
     assert.ok(article.title && article.description && article.searchText);
     assert.equal(new Set(article.headings.map(item => item.id)).size, article.headings.length);

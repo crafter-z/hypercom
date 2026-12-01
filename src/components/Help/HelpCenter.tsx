@@ -20,7 +20,7 @@ interface HistoryEntry extends HelpLocation {
 
 const ARTICLE_IDS = [
   'quick-start', 'ports', 'terminal', 'transmission', 'logging', 'timeline',
-  'rules', 'tools', 'settings', 'plugins', 'shortcuts',
+  'rules', 'tools', 'settings', 'plugins', 'collaboration', 'shortcuts',
 ] as const;
 
 type HistoryLocation = HistoryEntry;

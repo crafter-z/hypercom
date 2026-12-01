@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { syncCliSidecar } from './prepare-cli-sidecar.mjs';
 
 const targets = {
   'windows-x86_64': 'x86_64-pc-windows-msvc',
@@ -46,6 +47,7 @@ export function buildReleaseCli(root, platform) {
   if (platform === 'darwin-aarch64' ? process.arch === 'arm64' : process.arch === 'x64') {
     run(executable, ['--version'], root);
   }
+  syncCliSidecar(root, target, executable);
 }
 
 export async function signReleaseCli(root, directory, version, platform) {

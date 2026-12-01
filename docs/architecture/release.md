@@ -37,11 +37,14 @@ stable 的 `finalize` 不自动 Publish；preview 的 `finalize` 在门禁成功
 
 `RELEASE_NOTES.md` 的首个版本章节同时成为 GitHub release body 和 `latest.json.notes`；后续章节保留在文件中，但不进入当前发布描述。
 
-### 独立 CLI/MCP 产物
+### CLI/MCP Sidecar 与独立产物
 
-stable 和 preview 的桌面构建矩阵还分别为 Windows x64、Linux x64、macOS Apple Silicon 和 macOS Intel 构建 `hypercomctl`。`scripts/release-cli.mjs` 的 `buildReleaseCli` / `signReleaseCli` 使用锁定依赖并产出 `hypercomctl-<版本>-<平台>`（Windows 后缀 `.exe`）及同名 `.sig`；签名绑定文件名与发布版本。发版门禁在生成桌面清单前核验四个 CLI 文件及其签名。旧标签的只读复核和 preview 恢复依据标签源码判断是否要求这些资产，不追溯要求旧版本提供 CLI。
+`hypercomctl` 同时作为桌面应用内嵌 sidecar 和独立命令行产物分发：
 
-CLI 不嵌入桌面安装器，不写入 `latest.json`，也不由桌面自动更新；下载匹配系统与架构的独立产物，替换或移除客户端由使用者决定。
+- **桌面内嵌 Sidecar**：`src-tauri/tauri.conf.json` 通过 `bundle.externalBin`（`binaries/hypercomctl`）将对应目标三元组的 `hypercomctl` 一并打入各平台安装包；日常开发与 CI 由 `scripts/prepare-cli-sidecar.mjs` 与 `src-tauri/build.rs`（`ensure_hypercomctl_sidecar`）准备 `src-tauri/binaries/hypercomctl-<target>`，发版矩阵则由 `scripts/release-cli.mjs` 的 `buildReleaseCli` 使用 `--locked` 构建并经 `syncCliSidecar` 同步到 `src-tauri/binaries/`。
+  - **Windows**：NSIS（`src-tauri/windows/nsis-hooks.nsh`）在安装/卸载时调用 `hypercomctl.exe _install-env add/remove "$INSTDIR"`，WiX MSI（`src-tauri/windows/wix-path.wxs` 的 `HyperComUserPathEnv`）通过安装组件维护用户级 `HKCU\Environment\Path`。
+  - **Linux / macOS**：Linux `.deb` 会将 sidecar 一并安装到 `/usr/bin/hypercomctl`；macOS 与 AppImage 可通过设置页或 `hypercomctl env-path add` 注册 `~/.local/bin/hypercomctl` 软链接。
+- **独立签名产物**：stable 和 preview 的桌面构建矩阵还分别为 Windows x64、Linux x64、macOS Apple Silicon 和 macOS Intel 上传独立 `hypercomctl` 资产。`scripts/release-cli.mjs` 的 `buildReleaseCli` / `signReleaseCli` 使用锁定依赖并产出 `hypercomctl-<版本>-<平台>`（Windows 后缀 `.exe`）及同名 `.sig`；签名绑定文件名与发布版本，供无桌面端的远端或无头环境单独使用。发版门禁在生成桌面清单前核验四个 CLI 文件及其签名；旧标签的只读复核和 preview 恢复依据标签源码判断是否要求这些资产，不追溯要求旧版本提供 CLI。独立 CLI 资产不写入 `latest.json`，也不由桌面 updater 单独下载更新（随桌面应用整体升级而更新其内置 sidecar）。
 
 ## Preview 恢复
 
@@ -64,6 +67,8 @@ CLI 不嵌入桌面安装器，不写入 `latest.json`，也不由桌面自动�
 | `.github/workflows/publish-preview.yml` | preview draft、构建、签名清单和自动发布 |
 | `.github/workflows/recover-preview.yml` | 未发布 preview 的 finalize 恢复 |
 | `scripts/release.mjs` / `scripts/release.test.mjs` | 版本预检、发布事务、签名和清单验证 |
+| `scripts/prepare-cli-sidecar.mjs` / `scripts/release-cli.mjs` | `hypercomctl` sidecar 同步与独立签名产物构建 |
+| `src-tauri/windows/nsis-hooks.nsh` / `wix-path.wxs` | Windows 安装/卸载时用户级 `PATH` 注册与清理 |
 | `RELEASE_NOTES.md` | 当前 release body 与 updater notes 来源 |
 | `src-tauri/tauri.conf.json` | bundle 与 updater 公钥/endpoint/installMode |
 | `package.json` / `src-tauri/Cargo.toml` | 前端/Rust 版本来源 |

@@ -4,7 +4,7 @@ import type { HelpBlock, HelpInline } from '../../types/help';
 
 const EXPECTED_IDS = [
   'home', 'quick-start', 'ports', 'terminal', 'transmission', 'logging',
-  'timeline', 'rules', 'tools', 'settings', 'plugins', 'shortcuts',
+  'timeline', 'rules', 'tools', 'settings', 'plugins', 'collaboration', 'shortcuts',
 ];
 
 function walkInline(nodes: HelpInline[], visit: (node: HelpInline) => void): void {

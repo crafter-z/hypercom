@@ -17,9 +17,10 @@ function articleWith(blocks: HelpBlock[]): HelpArticle {
 
 describe('built-in help catalog', () => {
   it('loads all static articles without fetch or IPC', async () => {
-    expect(helpCatalog.articles).toHaveLength(12);
+    expect(helpCatalog.articles).toHaveLength(13);
     expect(helpCatalog.homeId).toBe('home');
     expect(await loadHelpArticle('quick-start')).toBe(getHelpArticle('quick-start'));
+    expect(getHelpArticle('collaboration')?.title).toBe('CLI 与 MCP 协作');
     expect(await loadHelpArticle('../../secret')).toBeUndefined();
     expect(getHelpImageUrl('images/overview.png')).toBeTypeOf('string');
     expect(getHelpImageUrl('https://example.com/image.png')).toBeUndefined();

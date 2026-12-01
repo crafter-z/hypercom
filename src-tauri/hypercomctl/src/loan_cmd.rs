@@ -1,6 +1,6 @@
 use crate::{
     args::{Format, LoanAction},
-    connect_target, write_json, Failure,
+    connect_target, target_label, write_json, Failure,
 };
 use hypercom_protocol::{ControlCommand, LoanInfoDto, SerialRecoveryDto};
 use serde_json::json;
@@ -135,6 +135,23 @@ pub async fn execute(
     }
 }
 
+pub fn resolve_loan_child_args(args: &[String], port: &str) -> Vec<String> {
+    args.iter().map(|arg| arg.replace("{port}", port)).collect()
+}
+
+pub fn apply_loan_child_env(
+    cmd: &mut Command,
+    port: &str,
+    lease_id: &str,
+    endpoint_or_target: &str,
+) {
+    cmd.env("HYPERCOM_PORT", port)
+        .env("HYPERCOM_LEASE_ID", lease_id);
+    if !endpoint_or_target.is_empty() {
+        cmd.env("HYPERCOM_TARGET", endpoint_or_target);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with_loan(
     target: &crate::args::Target,
@@ -171,11 +188,13 @@ async fn run_with_loan(
         .await?;
     let lease_id = loan.lease_id.clone();
 
+    let resolved_args = resolve_loan_child_args(&args, &port);
     let mut cmd = Command::new(&program);
-    cmd.args(&args)
+    cmd.args(&resolved_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    apply_loan_child_env(&mut cmd, &port, &lease_id, &target_label(target));
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -343,4 +362,50 @@ fn print_recovery(
     }
     writeln!(out)?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_port_placeholders_in_child_args() {
+        let input = vec![
+            "--port".to_owned(),
+            "{port}".to_owned(),
+            "--device={port}".to_owned(),
+            "--baud".to_owned(),
+            "921600".to_owned(),
+        ];
+        assert_eq!(
+            resolve_loan_child_args(&input, "COM9"),
+            vec![
+                "--port",
+                "COM9",
+                "--device=COM9",
+                "--baud",
+                "921600",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_loan_child_env_injects_port_lease_and_target() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo %HYPERCOM_PORT% %HYPERCOM_LEASE_ID% %HYPERCOM_TARGET%"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "printf '%s %s %s' \"$HYPERCOM_PORT\" \"$HYPERCOM_LEASE_ID\" \"$HYPERCOM_TARGET\""]);
+            c
+        };
+        apply_loan_child_env(&mut cmd, "COM7", "lease-abc", "default");
+        let output = cmd.output().await.unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("COM7"));
+        assert!(stdout.contains("lease-abc"));
+        assert!(stdout.contains("default"));
+    }
 }

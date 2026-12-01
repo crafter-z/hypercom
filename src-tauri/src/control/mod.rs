@@ -4,6 +4,7 @@
 //! TLS 1.3 remote host (`Authority` + `build_tls_acceptor`), and a 1-second TTL
 //! lease reaper over `PortLeaseRegistry` and `SerialEventHub`.
 
+pub mod agent_kit;
 pub mod artifacts;
 mod dispatch;
 pub mod plugin_bridge;

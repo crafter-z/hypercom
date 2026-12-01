@@ -15,6 +15,7 @@
     "test:rust": "node scripts/test-rust.mjs",
     "test:rust:runner": "node --test scripts/test-rust.test.mjs",
     "build:cli": "cargo build --manifest-path src-tauri/hypercomctl/Cargo.toml --release",
+    "prepare:cli": "node scripts/prepare-cli-sidecar.mjs",
     "test:cli": "cargo test --manifest-path src-tauri/hypercomctl/Cargo.toml",
     "test:protocol": "cargo test --manifest-path src-tauri/hypercom-protocol/Cargo.toml",
     "e2e": "playwright test",
