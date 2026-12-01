@@ -124,8 +124,14 @@ jobs:
       - name: protocol tests
         run: npm run test:protocol -- --locked
 
+      - name: protocol clippy (deny warnings)
+        run: cargo clippy --all-targets --locked --manifest-path src-tauri/hypercom-protocol/Cargo.toml -- -D warnings
+
       - name: CLI tests
         run: npm run test:cli -- --locked
+
+      - name: CLI clippy (deny warnings)
+        run: cargo clippy --all-targets --locked --manifest-path src-tauri/hypercomctl/Cargo.toml -- -D warnings
 
       - name: CLI release build
         run: npm run build:cli -- --locked
