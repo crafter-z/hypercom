@@ -1,4 +1,5 @@
-import { test, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { test, expect } from './browserTest';
 import { connectMockSerialPort, TAURI_MOCK } from './tauriMock';
 import { runAsciiNoiseBenchmark } from './asciiNoiseBenchmark';
 import { runTerminalWrapChecks, runMillionWrapChecks } from './terminalWrapChecks';
@@ -12,18 +13,8 @@ import { runTerminalWrapChecks, runMillionWrapChecks } from './terminalWrapCheck
  * `invoke` returns type-appropriate defaults per command so the app
  * initialises with empty state instead of crashing on `null.map()`.
  */
-const browserErrors = new WeakMap<Page, string[]>();
-
-
-
 test.describe('HyperCom smoke tests', () => {
   test.beforeEach(async ({ page }) => {
-    const errors: string[] = [];
-    browserErrors.set(page, errors);
-    page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
-    page.on('console', (message) => {
-      if (message.type() === 'error') errors.push(`console.error: ${message.text()}`);
-    });
     await page.addInitScript(TAURI_MOCK);
     await page.goto('/');
     // Wait for the React app root to mount
@@ -31,7 +22,6 @@ test.describe('HyperCom smoke tests', () => {
   });
 
   test.afterEach(async ({ page }) => {
-    expect(browserErrors.get(page) ?? []).toEqual([]);
     const unknown = await page.evaluate(() => window.__E2E_UNKNOWN_COMMANDS__ ?? []);
     expect(unknown, 'mocked unknown Tauri commands').toEqual([]);
   });
@@ -299,7 +289,7 @@ test.describe('HyperCom smoke tests', () => {
   });
 
   test('Update dialog never-remind persists none and reloads it (issue #12)', async ({ page }) => {
-    // Seed a complete config and revision, not the generic mock's null response.
+    // Use a localStorage-backed config so this test can verify persistence across reloads.
     // Browser-realm store cannot be statically imported into the Playwright Node process.
     await page.evaluate(async (modulePath) => {
       const { useAppStore } = await import(modulePath);
@@ -713,16 +703,6 @@ test.describe('HyperCom smoke tests', () => {
     await expect(page.locator('.tab-item', { hasText: portId })).toBeVisible();
   }
 
-  /** 收集页面错误（未捕获异常 + console.error），断言为空 */
-  function collectErrors(page: Page): string[] {
-    const errors: string[] = [];
-    page.on('pageerror', (e) => errors.push(String(e)));
-    page.on('console', (m) => {
-      if (m.type() === 'error') errors.push(m.text());
-    });
-    return errors;
-  }
-
   test('splitPane nested-branch move does not crash the renderer (issue #15)', async ({ page }) => {
     // 构造 issue #15 的嵌套分支场景：左右分屏后，左 Pane 持有两标签、右 Pane
     // 一标签；聚焦左 Pane 的标签再次 split → 左 Pane 的叶子节点在树中位移
@@ -730,8 +710,6 @@ test.describe('HyperCom smoke tests', () => {
     // 同一个 TerminalView DOM / renderer，而不是因 Pane 位移重挂载。
     // 旧实现 detach 不清 active，重挂载后相对孤儿节点 insertBefore 会崩溃；
     // 仍保留滚动、嵌套位移及连续接收场景，并额外验证 DOM 身份连续性。
-    const errors = collectErrors(page);
-
     // mock 后端：多返回两个端口（轮询 3s 后生效）
     await page.evaluate(() => {
       const original = window.__TAURI_INTERNALS__.invoke;
@@ -780,9 +758,6 @@ test.describe('HyperCom smoke tests', () => {
 
     // ⑤ 布局位移窗口期：不得抛 insertBefore DOMException；终端保持原实例
     await page.waitForTimeout(600);
-    // 只断言崩溃特征（insertBefore DOMException）——其余无关 console.error 噪音
-    // 不参与判定
-    expect(errors.filter((e) => e.includes('insertBefore'))).toEqual([]);
     await expect(
       page.locator('.serial-content-layer[data-port-id="COM1"] .terminal-line'),
     ).not.toHaveCount(0, { timeout: 5000 });
@@ -793,7 +768,6 @@ test.describe('HyperCom smoke tests', () => {
     await expect(
       page.locator('.serial-content-layer[data-port-id="COM3"] .terminal-line .terminal-content').first(),
     ).toContainText('after-split-com3', { timeout: 5000 });
-    expect(errors.filter((e) => e.includes('insertBefore'))).toEqual([]);
   });
 
   test('small maxDisplayLines: gradual eviction keeps the viewport stable and DOM bounded (issue #16 redesign)', async ({ page }) => {
@@ -802,16 +776,23 @@ test.describe('HyperCom smoke tests', () => {
     // 断言改版后的真实行为：小上限 + 高频 RX 持续覆盖最旧行时，① 视口内容
     // 不跳变（已解锁非 follow 的阅读位置在滚动窗口内稳定平移，无突发甩走），
     // ② DOM 行数有界（窗口 + overscan），③ 最新行始终可渲染。
-    // mock get_config：小行数上限（config 启动时加载，必须在 goto 前注入）
-    await page.addInitScript(() => {
-      const original = window.__TAURI_INTERNALS__.invoke;
-      window.__TAURI_INTERNALS__.invoke = async (cmd: string, args?: unknown) => {
-        if (cmd === 'get_config') return { maxDisplayLines: 4000 };
-        return original(cmd, args);
-      };
-    });
+    // Override only the row cap; keep the full backend config and CAS revision.
+    // Include the base mock in the same script so init script order is irrelevant.
+    await page.addInitScript(`${TAURI_MOCK}
+(() => {
+  const ipc = window.__TAURI_INTERNALS__;
+  const invoke = ipc.invoke;
+  ipc.invoke = async (cmd, args) => {
+    const result = await invoke(cmd, args);
+    return cmd === 'get_config' ? { ...result, maxDisplayLines: 4000 } : result;
+  };
+})();`);
     await page.goto('/');
     await expect(page.locator('.app-root')).toBeVisible();
+    await expect.poll(() => page.evaluate(async () => {
+      const { useAppStore } = await import('/src/stores/useAppStore.ts');
+      return useAppStore.getState().config.maxDisplayLines;
+    })).toBe(4000);
     await openPortTab(page, 'COM1');
     await connectMockSerialPort(page, 'COM1');
 

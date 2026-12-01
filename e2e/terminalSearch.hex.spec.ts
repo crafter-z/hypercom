@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './browserTest';
 import { TAURI_MOCK } from './tauriMock';
 
 test('global HEX search can reveal binary data hidden by the text-only noise filter', async ({ page }) => {

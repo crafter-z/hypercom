@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './browserTest';
 import { TAURI_MOCK } from './tauriMock';
 
 test.beforeEach(async ({ page }) => {
@@ -92,7 +93,6 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 900, height: 600 
 }
 
 test('real Worker: cross-batch multiline, fuzzy Unicode spans, HEX and cancellation', async ({ page }) => {
-  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   await page.evaluate(async () => {
     const { getViewportManager } = await import('/src/utils/terminal/viewportManager.ts');
     getViewportManager('COM1').appendLines(Array.from({ length: 140 }, (_, seq) => ({ timestamp: seq, direction: 'RX',
@@ -132,11 +132,9 @@ test('real Worker: cross-batch multiline, fuzzy Unicode spans, HEX and cancellat
   await expect(page.locator('.terminal-line[data-seq="127"] mark')).toHaveText('45 52 52 4F 52');
   await page.keyboard.press('Escape');
   await expect.poll(() => page.workers().length).toBe(0);
-  expect(errors).toEqual([]);
 });
 
 test('global multi-port Worker search selects sources and activates the correct retained buffer', async ({ page }) => {
-  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   await page.evaluate(async () => {
     const { useAppStore } = await import('/src/stores/useAppStore.ts');
     const state = useAppStore.getState();
@@ -171,5 +169,4 @@ test('global multi-port Worker search selects sources and activates the correct 
     return getActivePortId(useAppStore.getState());
   })).toBe('COM2');
   await expect.poll(() => page.workers().length).toBe(0);
-  expect(errors).toEqual([]);
 });

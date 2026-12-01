@@ -1,5 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
-import { connectMockSerialPort } from './tauriMock';
+import type { Page } from '@playwright/test';
+import { test, expect } from './browserTest';
+import { createConfigBackend, connectMockSerialPort } from './tauriMock';
 
 /**
  * 插件系统 e2e（issue #17，设计 §9）。
@@ -16,7 +17,6 @@ import { connectMockSerialPort } from './tauriMock';
  */
 
 const PLUGIN_ID = 'com.example.hypercom-e2e';
-const browserErrors = new WeakMap<Page, string[]>();
 
 /** demo worker：PING → PONG 旁注；断流通知写旁注。普通脚本（无 ESM）。 */
 const DEMO_WORKER = `
@@ -72,7 +72,7 @@ self.plugin.on('rx.detached', function (e) {
 });
 `;
 
-const MOCK = `
+const mock = (granted: string[]) => `
 (() => {
   if (window.__TAURI_INTERNALS__) return;
 
@@ -80,33 +80,12 @@ const MOCK = `
   let nextId = 1;
   const eventListeners = {};
 
-  // e2e 授权 seed（openApp 在 goto 前注入 __PLUGIN_E2E_SEED__——授予集是 mock
-  // 启动态，消除「boot 后再改 state」的竞态）。
-  const seed = (typeof window.__PLUGIN_E2E_SEED__ === 'object' && window.__PLUGIN_E2E_SEED__) || {};
-  const state = { enabled: true, granted: seed.granted || ['terminal:read', 'terminal:write'], reloads: 0 };
-  let revision = 1;
+  const state = { enabled: true, granted: ${JSON.stringify(granted)}, reloads: 0 };
   const PLUGIN_CONFIG = () => ({
     id: '${PLUGIN_ID}', installGeneration: 'e2e-install', enabled: state.enabled,
     grantedPermissions: [...state.granted], installedAt: 1, source: 'zip',
   });
-  const configFields = {
-    restoreSession: false, sendCommandSets: [], highlightRuleSets: [], protocolTemplates: [],
-    triggerRules: [], portToolConfigs: [], portPresets: [], portGroups: [], portMeta: [],
-  };
-  let configFixturePromise = null;
-  let configFixture = null;
-  const getConfigFixture = async () => {
-    if (!configFixturePromise) {
-      configFixturePromise = import('/src/stores/useAppStore.ts').then(({ useAppStore }) => {
-        configFixture = structuredClone(useAppStore.getState().config);
-        Object.assign(configFixture, configFields);
-      });
-    }
-    await configFixturePromise;
-    configFixture.revision = revision;
-    configFixture.pluginConfigs = [PLUGIN_CONFIG()];
-    return structuredClone(configFixture);
-  };
+  const configBackend = (${createConfigBackend.toString()})({ initialRevision: 1, getPluginConfigs: () => [PLUGIN_CONFIG()] });
   const PLUGIN_VIEW = () => ({
     id: '${PLUGIN_ID}',
     dir: 'C:/mock/plugins/${PLUGIN_ID}',
@@ -173,31 +152,18 @@ const MOCK = `
       ].includes(cmd)) {
         return null;
       }
-      if (cmd === 'get_config') return getConfigFixture();
+      if (cmd === 'get_config') return configBackend.getConfig();
       if (cmd === 'get_config_path') return 'C:/mock/config.json';
-      if (cmd === 'set_config') {
-        if (!args || args.expectedRevision !== revision) return false;
-        await getConfigFixture();
-        const nextConfig = { ...(args.newConfig || {}) };
-        delete nextConfig.revision;
-        delete nextConfig.pluginConfigs;
-        Object.assign(configFixture, nextConfig);
-        revision++;
-        configFixture.revision = revision;
-        return true;
-      }
+      if (cmd === 'set_config') return configBackend.setConfig(args);
       if (cmd === 'update_session_snapshot') return null;
-      if (cmd === 'list_plugins') {
-        const view = PLUGIN_VIEW();
-        return { revision, plugins: [view], pluginConfigs: [PLUGIN_CONFIG()] };
-      }
+      if (cmd === 'list_plugins') return { ...configBackend.pluginSnapshot(), plugins: [PLUGIN_VIEW()] };
       if (cmd === 'reload_plugin') {
         if (!args || args.id !== '${PLUGIN_ID}' || args.expectedGeneration !== 'e2e-install') {
           throw new Error('reload identity mismatch');
         }
         state.reloads++;
-        revision++;
-        return { revision, pluginConfigs: [PLUGIN_CONFIG()] };
+        configBackend.bumpRevision();
+        return configBackend.pluginSnapshot();
       }
       if (cmd === 'plugin_shell_execute') {
         state.shellRequest = structuredClone(args);
@@ -322,24 +288,14 @@ async function dispatchSerialData(page: Page, portId: string, text: string): Pro
 }
 
 test.describe('插件系统（issue #17）', () => {
-  /** 打开应用（seed 在 goto 前注入——授予集是 mock 启动态，消除 boot 竞态）。 */
+  /** 打开应用（授予集随 mock 一起在 goto 前注入，消除 boot 竞态）。 */
   async function openApp(page: Page, granted: string[]): Promise<void> {
-    await page.addInitScript((g) => {
-      window.__PLUGIN_E2E_SEED__ = { granted: g };
-    }, granted);
-    await page.addInitScript(MOCK);
-    const errors: string[] = [];
-    browserErrors.set(page, errors);
-    page.on('console', (message) => {
-      if (message.type() === 'error') errors.push(`console.error: ${message.text()}`);
-    });
-    page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
+    await page.addInitScript(mock(granted));
     await page.goto('/');
     await expect(page.locator('.app-root')).toBeVisible();
   }
 
   test.afterEach(async ({ page }) => {
-    expect(browserErrors.get(page) ?? []).toEqual([]);
     const unknown = await page.evaluate(() => window.__E2E_UNKNOWN_COMMANDS__ ?? []);
     expect(unknown, 'mocked unknown Tauri commands').toEqual([]);
   });

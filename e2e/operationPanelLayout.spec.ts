@@ -1,4 +1,5 @@
-import { test, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { test, expect } from './browserTest';
 import { TAURI_MOCK } from './tauriMock';
 import type { SerialPort } from '../src/types';
 

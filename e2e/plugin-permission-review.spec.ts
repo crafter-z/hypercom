@@ -1,6 +1,7 @@
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './browserTest';
 import type { PluginConfigEntry, PluginManifestView, PluginView } from '../src/types';
-import { TAURI_MOCK } from './tauriMock';
+import { createConfigBackend, TAURI_MOCK } from './tauriMock';
 
 const GENERATION = 'reviewed-installation';
 const WORKER_ID = 'com.example.review-worker';
@@ -22,7 +23,7 @@ interface Mutation {
 
 // Runs before the app scripts. Only IPC is substituted; these tests exercise
 // the real settings page, locale resources, snapshot handling, and dialog.
-function installReviewIpc(seed: ReviewSeed) {
+function installReviewIpc(seed: ReviewSeed, createBackend: typeof createConfigBackend) {
   const internals = window.__TAURI_INTERNALS__;
   const invoke = internals.invoke.bind(internals);
   const permissions = seed.trustedWeb ? [] : ['terminal:read', 'shell:execute'];
@@ -35,9 +36,8 @@ function installReviewIpc(seed: ReviewSeed) {
     }] } : null,
   };
   const calls: Mutation[] = [];
-  let revision = 0;
   let entry: PluginConfigEntry | null = null;
-  const snapshot = () => ({ revision, pluginConfigs: entry ? [entry] : [] });
+  const configBackend = createBackend({ overrides: { language: seed.language }, getPluginConfigs: () => entry ? [entry] : [] });
   const view = (): PluginView | null => entry && ({
     ...entry, dir: 'C:/mock/plugins/' + seed.id, manifest, manifestError: null, installedAt: 1,
     declaredPermissions: permissions, knownPermissions: permissions,
@@ -48,7 +48,7 @@ function installReviewIpc(seed: ReviewSeed) {
       replaceInstallation(generation: string) {
         if (!entry) throw new Error('Cannot replace an uninstalled fixture');
         entry = { ...entry, installGeneration: generation, enabled: false, trustedWebGranted: false, grantedPermissions: [] };
-        revision++;
+        configBackend.bumpRevision();
       },
     },
   });
@@ -56,18 +56,20 @@ function installReviewIpc(seed: ReviewSeed) {
     const args = (rawArgs ?? {}) as Record<string, unknown>;
     switch (command) {
       case 'get_config':
-        return { ...(await invoke(command, rawArgs) as object), ...snapshot(), language: seed.language };
+        return configBackend.getConfig();
+      case 'set_config':
+        return configBackend.setConfig(rawArgs as Parameters<typeof configBackend.setConfig>[0]);
       case 'list_plugins': {
         const installed = view();
-        return { ...snapshot(), plugins: installed ? [installed] : [] };
+        return { ...configBackend.pluginSnapshot(), plugins: installed ? [installed] : [] };
       }
       case 'plugin:dialog|open':
         return seed.sourcePath;
       case 'install_plugin':
         if (entry || args.sourcePath !== seed.sourcePath) throw new Error('Unexpected installation request');
         entry = { id: seed.id, installGeneration: seed.generation, enabled: false, grantedPermissions: [], trustedWebGranted: false, source: 'zip' };
-        revision++;
-        return snapshot();
+        configBackend.bumpRevision();
+        return configBackend.pluginSnapshot();
       case 'set_plugin_permissions':
       case 'set_plugin_enabled':
       case 'set_plugin_trusted_web':
@@ -83,8 +85,8 @@ function installReviewIpc(seed: ReviewSeed) {
           if (args.enabled !== true || (seed.trustedWeb && !entry.trustedWebGranted)) throw new Error('Enable requested without trust');
           entry = { ...entry, enabled: true };
         }
-        revision++;
-        return snapshot();
+        configBackend.bumpRevision();
+        return configBackend.pluginSnapshot();
       case 'read_plugin_asset':
         if (args.id === seed.id && args.relPath === 'manifest.json') return JSON.stringify(manifest);
         if (args.id === seed.id && args.relPath === 'main.js' && entry?.enabled && !seed.trustedWeb) return '// Worker fixture has no startup side effects.';
@@ -97,7 +99,7 @@ function installReviewIpc(seed: ReviewSeed) {
 async function openPluginSettings(page: Page, trustedWeb = false) {
   const language = trustedWeb ? 'zh-CN' : 'en-US';
   const seed: ReviewSeed = { id: trustedWeb ? WEB_ID : WORKER_ID, generation: GENERATION, sourcePath: ZIP_PATH, language, trustedWeb };
-  await page.addInitScript({ content: `${TAURI_MOCK}\n(${installReviewIpc.toString()})(${JSON.stringify(seed)});` });
+  await page.addInitScript({ content: `${TAURI_MOCK}\n(${installReviewIpc.toString()})(${JSON.stringify(seed)}, (${createConfigBackend.toString()}));` });
   await page.goto('/');
   await expect(page.locator('html')).toHaveAttribute('lang', language);
   await page.locator(`.titlebar-right button[aria-label="${trustedWeb ? '设置' : 'Settings'}"]`).click();
@@ -161,7 +163,8 @@ test('pure trusted-web install remains disabled without explicit webpage trust',
   ]);
 });
 
-test('does not apply the open review after the installation is replaced', async ({ page }) => {
+test('does not apply the open review after the installation is replaced', async ({ page, expectConsoleError }) => {
+  expectConsoleError('[usePluginList] permission review failed: Error: Plugin installation or permissions changed; review the current state again');
   await openPluginSettings(page);
   const review = page.getByRole('dialog', { name: 'Review permissions for “Review Worker”' });
   await expect(review).toBeVisible();

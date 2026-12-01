@@ -21,7 +21,7 @@ export default defineConfig(async () => ({
     watch: {
       // DSH and tooling may atomically write hidden temporary directories; do not
       // let Vite treat their transient rename/delete as a source invalidation.
-      ignored: ["**/src-tauri/**", "**/.*.tmpdir/**"],
+      ignored: ["**/src-tauri/**", "**/.*.tmpdir/**", "**/.npm-cache/**", "**/.tmp/**"],
     },
   },
   test: {

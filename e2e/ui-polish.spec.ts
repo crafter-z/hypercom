@@ -1,10 +1,10 @@
-import { test, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { test, expect } from './browserTest';
 import { connectMockSerialPort, TAURI_MOCK } from './tauriMock';
 import type { SerialPort, SendCommandSet, HighlightRuleSet, ProtocolTemplate, TriggerRule, TabItem } from '../src/types';
 
 // Playwright creates parent directories for screenshots automatically.
 const output = '.npm-cache/ui-polish/final';
-const errors = new WeakMap<Page, string[]>();
 
 const ports: SerialPort[] = [
   { id: 'COM1', name: 'COM1', alias: 'STM32 调试口', status: 'connected', type: 'real', isHidden: false, baudRate: 115200, dataBits: 8, parity: 'None', stopBits: 'One', handshake: 'None' },
@@ -106,9 +106,6 @@ async function expectWithinViewport(page: Page, selector: string) {
 }
 
 test.beforeEach(async ({ page }) => {
-  errors.set(page, []);
-  page.on('pageerror', error => errors.get(page)!.push(error.message));
-  page.on('console', message => { if (message.type() === 'error') errors.get(page)!.push(message.text()); });
   await page.addInitScript(TAURI_MOCK);
   await page.goto('/');
   await expect(page.locator('.app-root')).toBeVisible();
@@ -120,7 +117,6 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.afterEach(async ({ page }) => {
-  expect(errors.get(page) ?? []).toEqual([]);
   expect(await page.evaluate(() => window.__E2E_UNKNOWN_COMMANDS__ ?? [])).toEqual([]);
 });
 

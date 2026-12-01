@@ -1,5 +1,7 @@
 import { expect, type Page } from '@playwright/test';
-import type { SerialPort } from '../src/types';
+import type { AppConfig, PluginConfigEntry, SerialPort } from '../src/types';
+import type { AvailablePortInfo } from '../src/services/serial';
+import type { RemoteClientDto, RemoteProfileSummaryDto } from '../src/services/control';
 
 /** Establish a receive session through the real status handler, not a store patch.
  * Polling also waits for the app-root status listener to finish registering. */
@@ -13,31 +15,69 @@ export async function connectMockSerialPort(page: Page, portId: string, generati
   }, { portId, generation }), { message: `connected receive session for ${portId}` }).toBe(true);
 }
 
+type ConfigOverrides = Partial<Omit<AppConfig, 'revision' | 'pluginConfigs'>>;
+
+interface MockConfigOptions {
+  overrides?: ConfigOverrides;
+  initialRevision?: number;
+  getPluginConfigs?: () => PluginConfigEntry[];
+}
+
+interface ConfigWrite {
+  expectedRevision?: number;
+  newConfig: AppConfig;
+}
+
+/** Serialized into the browser so fixtures use immutable app defaults, not live drafts. */
+export function createConfigBackend({ overrides = {}, initialRevision = 0, getPluginConfigs = () => [] }: MockConfigOptions = {}) {
+  let revision = initialRevision;
+  let persisted: Promise<AppConfig> | undefined;
+  const loadConfig = () => {
+    const path = '/src/stores/useAppStore.ts';
+    return persisted ??= import(path).then(({ useAppStore }) => ({
+      ...structuredClone(useAppStore.getInitialState().config),
+      restoreSession: false,
+      ...overrides,
+    }));
+  };
+  const pluginSnapshot = () => ({ revision, pluginConfigs: structuredClone(getPluginConfigs()) });
+  const bumpRevision = () => ++revision;
+  return {
+    getConfig: async () => ({ ...structuredClone(await loadConfig()), ...pluginSnapshot() }),
+    setConfig: async (args?: ConfigWrite) => {
+      const config = await loadConfig();
+      if (args?.expectedRevision !== revision) return false;
+      const { revision: _revision, pluginConfigs: _pluginConfigs, ...next } = args.newConfig;
+      Object.assign(config, structuredClone(next));
+      bumpRevision();
+      return true;
+    },
+    pluginSnapshot,
+    bumpRevision,
+  };
+}
+
+interface MockOptions {
+  config?: ConfigOverrides;
+  ports?: AvailablePortInfo[];
+  remoteClients?: RemoteClientDto[];
+  remoteProfiles?: RemoteProfileSummaryDto[];
+}
+
 /** Shared browser-only Tauri IPC fixture. Never used by production code. */
-export const TAURI_MOCK = `
+export function createTauriMock({
+  config = {}, ports = [{ id: 'COM1', name: 'COM1', port_type: 'real' }],
+  remoteClients = [], remoteProfiles = [],
+}: MockOptions = {}): string {
+  return `
 (() => {
   if (window.__TAURI_INTERNALS__) return;
 
   const callbacks = new Map();
   let nextId = 1;
-  let configRevision = 0;
-  const configFields = {
-    restoreSession: false, sendCommandSets: [], highlightRuleSets: [], protocolTemplates: [],
-    triggerRules: [], portToolConfigs: [], portPresets: [], portGroups: [], portMeta: [], pluginConfigs: [],
-  };
-  let configFixturePromise = null;
-  let configFixture = null;
-  const getConfigFixture = async () => {
-    if (!configFixturePromise) {
-      configFixturePromise = import('/src/stores/useAppStore.ts').then(({ useAppStore }) => {
-        configFixture = structuredClone(useAppStore.getState().config);
-        Object.assign(configFixture, configFields);
-      });
-    }
-    await configFixturePromise;
-    configFixture.revision = configRevision;
-    return structuredClone(configFixture);
-  };
+  let clients = ${JSON.stringify(remoteClients)};
+  let profiles = ${JSON.stringify(remoteProfiles)};
+  const configBackend = (${createConfigBackend.toString()})({ overrides: ${JSON.stringify(config)} });
 
   // Commands that return arrays — must NOT return null or .map() crashes.
   const ARRAY_COMMANDS = new Set([
@@ -52,8 +92,6 @@ export const TAURI_MOCK = `
     // result keeps E2E free of an unknown-command failure.
     'check_plugin_updates',
     'list_port_leases',
-    'remote_host_list_clients',
-    'remote_client_list_profiles',
     'remote_list_plugin_views',
   ]);
 
@@ -81,7 +119,6 @@ export const TAURI_MOCK = `
     'acknowledge_editor_close',
     'remote_host_stop',
     'remote_client_disconnect',
-    'remote_client_remove_profile',
     'control_sync_plugin_tools',
     'control_plugin_reply',
     'control_plugin_job_event',
@@ -99,24 +136,21 @@ export const TAURI_MOCK = `
     invoke: async (cmd, args) => {
       if (ARRAY_COMMANDS.has(cmd)) return [];
       if (NULL_COMMANDS.has(cmd)) return null;
-      if (cmd === 'list_available_ports') {
-        // 给 e2e 一个可打开标签页的端口（issue #6-10 RX 显示路径测试）
-        return [{ id: 'COM1', name: 'COM1', port_type: 'real', manufacturer: null, product: null }];
+      if (cmd === 'remote_host_list_clients') return structuredClone(clients);
+      if (cmd === 'remote_client_list_profiles') return structuredClone(profiles);
+      if (cmd === 'remote_host_forget_client') {
+        clients = clients.filter(client => client.clientId !== args.clientId);
+        return null;
       }
-      if (cmd === 'get_config') return getConfigFixture();
+      if (cmd === 'remote_client_remove_profile') {
+        profiles = profiles.filter(profile => profile.id !== args.profileId);
+        return null;
+      }
+      if (cmd === 'list_available_ports') return ${JSON.stringify(ports)};
+      if (cmd === 'get_config') return configBackend.getConfig();
       if (cmd === 'get_config_path') return 'C:/mock/config.json';
-      if (cmd === 'set_config') {
-        if (!args || args.expectedRevision !== configRevision) return false;
-        await getConfigFixture();
-        const nextConfig = { ...(args.newConfig || {}) };
-        delete nextConfig.revision;
-        delete nextConfig.pluginConfigs;
-        Object.assign(configFixture, nextConfig);
-        configRevision++;
-        configFixture.revision = configRevision;
-        return true;
-      }
-      if (cmd === 'list_plugins') return { revision: configRevision, plugins: [], pluginConfigs: [] };
+      if (cmd === 'set_config') return configBackend.setConfig(args);
+      if (cmd === 'list_plugins') return { ...configBackend.pluginSnapshot(), plugins: [] };
       if (cmd === 'plugin:event|listen') {
         const id = nextId++;
         if (args && args.event) eventListeners[args.event] = args.handler;
@@ -158,6 +192,8 @@ export const TAURI_MOCK = `
         };
       }
       if (cmd === 'remote_host_revoke_client') {
+        const client = clients.find(client => client.clientId === args.clientId);
+        if (client) { client.revoked = true; return structuredClone(client); }
         return {
           clientId: (args && args.clientId) || '',
           label: 'revoked',
@@ -271,3 +307,6 @@ export const TAURI_MOCK = `
   };
 })();
 `;
+}
+
+export const TAURI_MOCK = createTauriMock();

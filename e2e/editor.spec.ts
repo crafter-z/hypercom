@@ -1,9 +1,8 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './browserTest';
 import type { Page } from '@playwright/test';
 import type { CommandEditorSnapshot, CommandEditorSyncRequest } from '../src/services/popout';
 
 const BACKEND_KEY = 'editor-regression.config';
-const browserErrors = new WeakMap<Page, string[]>();
 
 /** Persistence and event boundaries only; all editing is exercised through the real UI. */
 async function installBackend(page: Page) {
@@ -126,44 +125,30 @@ async function persisted(page: Page) {
   return page.evaluate(key => JSON.parse(localStorage.getItem(key)!), BACKEND_KEY);
 }
 
-function consumeExpectedDiskError(page: Page): void {
-  const errors = browserErrors.get(page) ?? [];
-  const expected = errors.filter((error) =>
-    error.startsWith('console.error: [useConfigPersistence] Failed to save config: Error: Disk unavailable')
-  );
-  expect(expected).toHaveLength(1);
-  errors.splice(errors.indexOf(expected[0]), 1);
-}
-
 test.beforeEach(async ({ page }) => {
-  const errors: string[] = [];
-  browserErrors.set(page, errors);
-  page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
-  page.on('console', (message) => {
-    if (message.type() === 'error') errors.push(`console.error: ${message.text()}`);
-  });
-  await installBackend(page);
-  await page.goto('/');
-  await expect(page.locator('.app-root')).toBeVisible();
+  // Seed the persisted config on the app origin without booting an app that
+  // would see a missing config (the same storage is shared with the popout).
+  await page.route('**/__editor-fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><html></html>' }));
+  await page.goto('/__editor-fixture');
   await page.evaluate(async key => {
     // Static Node imports cannot initialize the browser realm's store.
     const path = '/src/stores/useAppStore.ts';
     const { useAppStore } = await import(path);
     const command = (id: string, order: number) => ({ id, name: id, content: id, order, delay: 25, type: 'string', appendLineEnding: 'None' });
     const config = {
-      ...useAppStore.getState().config, revision: 0, language: 'zh-CN', updateCheckMode: 'none',
+      ...useAppStore.getInitialState().config, revision: 0, language: 'zh-CN', updateCheckMode: 'none',
       sendCommandSets: [{ id: 'commands', name: 'Fixture commands', commands: [command('A', 0), command('B', 1)], isLoop: false, loopDelay: 0, repeatCount: 1 }],
       triggerRules: [{ id: 'trigger', name: 'Fixture trigger', pattern: 'ready', matchType: 'contains', isRegex: false, actionType: 'alert', actionContent: 'old alert', actionIsHex: false, isEnabled: true }],
       highlightRuleSets: [{ id: 'highlight', name: 'Fixture highlight', isEnabled: true, rules: [{ id: 'red', name: 'red', pattern: 'warning', isRegex: false, color: '#ff0000' }] }],
     };
     localStorage.setItem(key, JSON.stringify(config));
   }, BACKEND_KEY);
-  await page.reload();
+  await installBackend(page);
+  await page.goto('/');
   await expect(page.locator('.app-root')).toBeVisible();
 });
 
 test.afterEach(async ({ page }) => {
-  expect(browserErrors.get(page) ?? []).toEqual([]);
   const unknown = await page.evaluate(() => window.__E2E_UNKNOWN_COMMANDS__ ?? []);
   expect(unknown, 'mocked unknown Tauri commands').toEqual([]);
 });
@@ -305,8 +290,6 @@ test('baud steps execute from capsules and the separate command panel without se
   });
   const panel = await context.newPage();
   await installBackend(panel);
-  const panelErrors: string[] = [];
-  panel.on('pageerror', error => panelErrors.push(error.message));
   await panel.goto('/?popout=quick-send');
   const row = panel.getByRole('group', { name: '切换 230400', exact: true });
   await expect(row).toBeVisible();
@@ -338,12 +321,11 @@ test('baud steps execute from capsules and the separate command panel without se
   await expect(panel.locator('.quicksend-format-toggle')).toBeVisible();
   await expect(panel.locator('.quicksend-params select').nth(1)).toBeVisible();
   await panel.screenshot({ path: '.npm-cache/ui-polish/final/quick-send-text-dark.png', animations: 'disabled' });
-  expect(panelErrors).toEqual([]);
   expect(await panel.evaluate(() => window.__E2E_UNKNOWN_COMMANDS__ ?? [])).toEqual([]);
   await panel.close();
 });
 
-test('insertion survives navigation; discard restores the saved set and failed save retains the draft', async ({ page }) => {
+test('insertion survives navigation; discard restores the saved set and failed save retains the draft', async ({ page, expectConsoleError }) => {
   await openCommands(page);
   await page.locator('.editor-accordion-body').getByRole('button', { name: '在下方插入', exact: true }).first().click();
   await expect(page.getByPlaceholder('命令内容...').nth(1)).toBeFocused();
@@ -358,7 +340,7 @@ test('insertion survives navigation; discard restores the saved set and failed s
   await page.evaluate(() => localStorage.setItem('editor-regression.fail-save', '1'));
   await page.locator('.modal-content-footer .btn-primary').click();
   await expect(page.locator('.modal-dialog')).toBeVisible();
-  consumeExpectedDiskError(page);
+  expectConsoleError('[useConfigPersistence] Failed to save config: Error: Disk unavailable');
   await expect(page.getByPlaceholder('命令内容...').nth(1)).toHaveValue('INSERTED');
   await page.locator('.modal-content-header').getByRole('button', { name: '关闭', exact: true }).click();
   await page.getByRole('button', { name: '放弃并关闭', exact: true }).click();
@@ -420,11 +402,6 @@ test('reminder and highlight drafts do not apply or save until explicit save; hi
 test('command panel shares unsaved drafts with settings and retains them after a failed host save', async ({ page, context }) => {
   const panel = await context.newPage();
   await installBackend(panel);
-  const panelErrors: string[] = [];
-  panel.on('pageerror', (error) => panelErrors.push(`pageerror: ${error.message}`));
-  panel.on('console', (message) => {
-    if (message.type() === 'error') panelErrors.push(`console.error: ${message.text()}`);
-  });
   await panel.goto('/?popout=quick-send');
   await expect(panel.locator('.quicksend-row')).toHaveCount(2);
   await panel.getByRole('button', { name: '修改', exact: true }).first().click();
@@ -467,7 +444,6 @@ test('command panel shares unsaved drafts with settings and retains them after a
   await panel.locator('.quicksend-draft-actions').getByRole('button', { name: '保存', exact: true }).click();
   await expect(panel.locator('.quicksend-draft-actions')).toHaveCount(0);
   expect((await persisted(page)).sendCommandSets[0].commands[0].content).toBe('AFTER HOST RELOAD');
-  expect(panelErrors).toEqual([]);
   expect(await panel.evaluate(() => window.__E2E_UNKNOWN_COMMANDS__ ?? [])).toEqual([]);
   await panel.close();
 });

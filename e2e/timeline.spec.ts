@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './browserTest';
+import { createTauriMock } from './tauriMock';
 
 // Keep Node globals local so browser-side timer types stay unchanged.
 declare const process: { env: Record<string, string | undefined> };
@@ -6,30 +7,9 @@ declare const process: { env: Record<string, string | undefined> };
 // Keep native scrollbars visible: headless Chromium normally hides the gutter.
 test.use({ channel: process.env.HYPERCOM_E2E_CHANNEL, launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } });
 
-const mock = `(() => {
-  const callbacks = new Map(); let next = 1;
-  window.__TAURI_INTERNALS__ = {
-    metadata: {currentWindow:{label:'main'},currentWebview:{windowLabel:'main',label:'main'}},
-    transformCallback: cb => {const id=next++;callbacks.set(id,cb);return id;},
-    unregisterCallback: id => callbacks.delete(id), runCallback: (id,data) => callbacks.get(id)?.(data),
-    convertFileSrc: path => path,
-    invoke: async cmd => {
-      if(cmd==='get_config') {const {useAppStore}=await import('/src/stores/useAppStore.ts');return {...structuredClone(useAppStore.getState().config),restoreSession:false,autoSaveLog:false};}
-      if(cmd==='list_available_ports'||cmd.startsWith('load_')||cmd==='get_log_files'||cmd==='list_port_leases'||cmd==='remote_host_list_clients'||cmd==='remote_client_list_profiles'||cmd==='remote_list_plugin_views') return [];
-      if(cmd==='list_plugins') return {revision:0,plugins:[],pluginConfigs:[]};
-      if(cmd==='get_system_status') return {status:'normal',memoryUsedMb:0,cpuUsage:0};
-      if(cmd==='plugin:app|version') return 'e2e';
-      if(cmd==='plugin:window|is_maximized'||cmd==='plugin:window|is_always_on_top') return false;
-      if(cmd==='plugin:event|listen') return next++;
-      return null;
-    }
-  };
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
-})();`;
+const mock = createTauriMock({ config: { autoSaveLog: false }, ports: [] });
 
 test('time linking uses existing Pin and stable chrome, with opaque accessible settings', async ({ page }) => {
-  const errors: string[] = [];
-  page.on('pageerror', error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.addInitScript(mock);
   await page.goto('/');
@@ -124,7 +104,6 @@ test('time linking uses existing Pin and stable chrome, with opaque accessible s
   expect(size.scrollWidth).toBe(size.width); expect(size.right).toBeLessThanOrEqual(620);
   await page.screenshot({path:'.npm-cache/timeline-settings-light.png'});
   await page.keyboard.press('Escape');
-  expect(errors).toEqual([]);
 });
 
 test('a linked view dissolves its group from the panel body without opening advanced settings', async ({ page }) => {

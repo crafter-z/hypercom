@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './browserTest';
 import type { TerminalLine } from '../src/types';
 import { TAURI_MOCK } from './tauriMock';
 
