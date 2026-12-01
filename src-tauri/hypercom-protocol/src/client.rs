@@ -327,6 +327,7 @@ mod tests {
         auth::{Authority, RemotePermissions, RemoteRole},
         ipc::LocalListener,
         protocol::{read_json_frame, write_json_frame},
+        test_support::PrivateScratch,
     };
     use tokio::net::TcpListener;
 
@@ -367,10 +368,10 @@ mod tests {
 
     #[tokio::test]
     async fn async_client_pairs_and_connects_remote_over_tls() {
-        let dir = std::env::temp_dir().join(format!("hc-cli-tls-{}", uuid::Uuid::new_v4()));
+        let dir = PrivateScratch::new();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let authority = std::sync::Arc::new(Authority::open(&dir, addr.to_string()).unwrap());
+        let authority = std::sync::Arc::new(Authority::open(dir.path(), addr.to_string()).unwrap());
         let invite = authority
             .invite(
                 "cli-test".into(),
@@ -443,6 +444,5 @@ mod tests {
         assert_eq!(loans, json!([]));
 
         tls_server.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

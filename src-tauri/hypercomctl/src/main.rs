@@ -4,6 +4,9 @@ mod mcp;
 mod plugin_cmd;
 mod remote_cmd;
 
+#[cfg(test)]
+mod test_support;
+
 use args::{Action, Cli, ExpectInput, Format, Target, USAGE};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hypercom_protocol::{

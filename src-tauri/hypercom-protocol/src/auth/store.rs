@@ -346,12 +346,13 @@ fn dpapi(bytes: &[u8], protecting: bool) -> io::Result<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::{read_secret, write_secret};
+    use crate::test_support::PrivateScratch;
     use std::fs;
 
     #[test]
     fn owner_secret_roundtrips_and_replaces() {
-        let dir = std::env::temp_dir().join(format!("hc-secret-{}", uuid::Uuid::new_v4()));
-        let path = dir.join("record");
+        let dir = PrivateScratch::new();
+        let path = dir.path().join("credentials").join("record");
         write_secret(&path, b"original-private-value").unwrap();
         #[cfg(windows)]
         assert!(!fs::read(&path)
@@ -373,17 +374,14 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn shared_and_linked_ancestors_are_rejected_even_under_private_leaf() {
         use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let dir = base.join(format!("hc-ancestor-{}", uuid::Uuid::new_v4()));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let writable = dir.join("shared");
+        let dir = PrivateScratch::new();
+        let writable = dir.path().join("shared");
         fs::create_dir(&writable).unwrap();
         fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
         let leaf = writable.join("private");
@@ -392,7 +390,7 @@ mod tests {
             super::secure_directory(&leaf, false).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
-        let linked = dir.join("link");
+        let linked = dir.path().join("link");
         symlink(&leaf, &linked).unwrap();
         assert_eq!(
             super::secure_directory(&linked.join("credentials"), true)
@@ -401,6 +399,5 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
         assert!(!leaf.join("credentials").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2,30 +2,14 @@ use super::{
     digest, load_profile, save_profile, Access, Authority, Credential, Peer, ProfileStore,
     RemoteInvite, RemotePermissions, RemoteRole,
 };
-use crate::protocol::HostError;
+use crate::{protocol::HostError, test_support::PrivateScratch};
 use std::{
     fs,
-    path::PathBuf,
     time::{Duration, Instant},
 };
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("hc-auth-{}", uuid::Uuid::new_v4()));
-        Self(path)
-    }
-
-    fn authority(&self) -> Authority {
-        Authority::open(&self.0.join("authority"), "127.0.0.1:24680".into()).unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn open_authority(scratch: &PrivateScratch) -> Authority {
+    Authority::open(&scratch.path().join("authority"), "127.0.0.1:24680".into()).unwrap()
 }
 
 fn permission(role: RemoteRole, allow_loan: bool) -> RemotePermissions {
@@ -45,8 +29,8 @@ fn err_code<T>(result: Result<T, HostError>) -> String {
 
 #[test]
 fn expired_guessed_and_reused_invites_are_indistinguishable_and_not_disclosed_in_debug() {
-    let scratch = Scratch::new();
-    let auth = scratch.authority();
+    let scratch = PrivateScratch::new();
+    let auth = open_authority(&scratch);
     let expired = auth
         .invite(
             "expired".into(),
@@ -90,9 +74,9 @@ fn expired_guessed_and_reused_invites_are_indistinguishable_and_not_disclosed_in
 
 #[test]
 fn durable_profile_uses_same_stable_pin_after_restart_and_revocation_persists() {
-    let scratch = Scratch::new();
-    let auth = scratch.authority();
-    assert!(Authority::open(&scratch.0.join("authority"), "127.0.0.1:24681".into()).is_err());
+    let scratch = PrivateScratch::new();
+    let auth = open_authority(&scratch);
+    assert!(Authority::open(&scratch.path().join("authority"), "127.0.0.1:24681".into()).is_err());
 
     let profile = auth
         .pair(
@@ -109,14 +93,14 @@ fn durable_profile_uses_same_stable_pin_after_restart_and_revocation_persists() 
     assert_ne!(profile.token.len(), 0);
     assert!(profile.permissions.allow_loan);
 
-    let path = scratch.0.join("profiles").join("workstation");
+    let path = scratch.path().join("profiles").join("workstation");
     save_profile(&path, &profile).unwrap();
     let restored = load_profile(&path).unwrap();
     assert_eq!(restored.token, profile.token);
     assert!(restored.permissions.allow_loan);
     drop(auth);
 
-    let auth = scratch.authority();
+    let auth = open_authority(&scratch);
     assert_eq!(auth.server_id(), restored.server_id);
     assert_eq!(
         auth.status().certificate_sha256,
@@ -132,7 +116,7 @@ fn durable_profile_uses_same_stable_pin_after_restart_and_revocation_persists() 
     assert_eq!(err_code(peer.require_active()), "revoked");
     drop(auth);
 
-    let auth = scratch.authority();
+    let auth = open_authority(&scratch);
     assert_eq!(
         err_code(auth.authenticate(&restored.client_id, &restored.token)),
         "revoked"
@@ -141,17 +125,17 @@ fn durable_profile_uses_same_stable_pin_after_restart_and_revocation_persists() 
     drop(auth);
 
     fs::write(
-        scratch.0.join("authority/grants.protected"),
+        scratch.path().join("authority/grants.protected"),
         b"not a trust roster",
     )
     .unwrap();
-    assert!(Authority::open(&scratch.0.join("authority"), "127.0.0.1:24680".into()).is_err());
+    assert!(Authority::open(&scratch.path().join("authority"), "127.0.0.1:24680".into()).is_err());
 }
 
 #[test]
 fn acl_and_allow_loan_enforced_per_port_and_role() {
-    let scratch = Scratch::new();
-    let auth = scratch.authority();
+    let scratch = PrivateScratch::new();
+    let auth = open_authority(&scratch);
     let write = auth
         .pair(
             &auth
@@ -262,9 +246,9 @@ fn acl_and_allow_loan_enforced_per_port_and_role() {
 
 #[test]
 fn profile_store_saves_lists_loads_and_removes_profiles() {
-    let scratch = Scratch::new();
-    let auth = scratch.authority();
-    let store = ProfileStore::new(scratch.0.join("store"));
+    let scratch = PrivateScratch::new();
+    let auth = open_authority(&scratch);
+    let store = ProfileStore::new(scratch.path().join("store"));
     assert!(store.list().unwrap().is_empty());
 
     let p1 = auth
@@ -323,8 +307,8 @@ fn remote_permissions_defaults_allow_loan_when_omitted() {
 
 #[test]
 fn device_plugins_allowed_on_all_roles_and_invite_roundtrips() {
-    let scratch = Scratch::new();
-    let auth = scratch.authority();
+    let scratch = PrivateScratch::new();
+    let auth = open_authority(&scratch);
 
     for role in [RemoteRole::Observe, RemoteRole::Write, RemoteRole::Control] {
         let mut perms = permission(role, false);

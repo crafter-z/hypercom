@@ -8,6 +8,9 @@ pub mod ipc;
 pub mod protocol;
 pub mod tls;
 
+#[cfg(test)]
+mod test_support;
+
 pub use auth::{
     load_profile, preflight_profile, reserve_profile_name, save_profile, Access, Authority, Peer,
     ProfileReservation, ProfileStore, RemoteClientDto, RemoteInvite, RemotePermissions,

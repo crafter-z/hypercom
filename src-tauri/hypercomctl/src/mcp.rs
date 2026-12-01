@@ -1697,6 +1697,7 @@ pub fn tool_definitions() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
@@ -2027,10 +2028,8 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_plugin_static_dynamic_job_and_artifact_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("hypercomctl-mcp-art-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fw_path = dir.join("app.bin");
+        let dir = Scratch::new();
+        let fw_path = dir.path().join("app.bin");
         let fw_bytes = b"HYPERCOM_FIRMWARE_IMAGE_V1";
         std::fs::write(&fw_path, fw_bytes).unwrap();
 
@@ -2286,7 +2285,5 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("cancelled"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -614,6 +614,7 @@ fn print_plugin_tools_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -630,9 +631,8 @@ mod tests {
 
     #[tokio::test]
     async fn upload_artifact_streaming_chunks_hashes_and_commits() {
-        let dir = std::env::temp_dir().join(format!("hypercomctl-art-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_path = dir.join("firmware.bin");
+        let dir = Scratch::new();
+        let file_path = dir.path().join("firmware.bin");
 
         // Create payload spanning 2+ chunks (> 512 KiB)
         let payload_len = MAX_ARTIFACT_CHUNK_BYTES + 1234;
@@ -713,15 +713,12 @@ mod tests {
         assert_eq!(info.size_bytes, payload_len as u64);
         assert_eq!(*received_chunks.lock().unwrap(), payload);
         assert_eq!(commands.len(), 4); // Begin + 2 Chunks + Commit
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn upload_artifact_streaming_aborts_on_chunk_error() {
-        let dir = std::env::temp_dir().join(format!("hypercomctl-art-err-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_path = dir.join("bad.bin");
+        let dir = Scratch::new();
+        let file_path = dir.path().join("bad.bin");
         std::fs::write(&file_path, b"hello").unwrap();
 
         let aborted = Arc::new(Mutex::new(false));
@@ -745,8 +742,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "quota_exceeded");
         assert!(*aborted.lock().unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
