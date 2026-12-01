@@ -3417,9 +3417,11 @@ mod tests {
         let log_dir = root.join("logs");
         std::fs::create_dir_all(&log_dir).unwrap();
         let log_mgr = Arc::new(crate::logger::LogManager::new());
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.log_directory = log_dir.to_string_lossy().into_owned();
-        cfg.auto_save_log = true;
+        let cfg = crate::config::AppConfig {
+            log_directory: log_dir.to_string_lossy().into_owned(),
+            auto_save_log: true,
+            ..Default::default()
+        };
         log_mgr.apply_settings(&crate::logger::LogSettings::from_config(&cfg));
         log_mgr.create_writer_with_encoding("COM3", "string", "UTF-8").unwrap();
         log_mgr.write("COM3", "2026-12-01 00:00:00.000", "RX", b"secret\n").unwrap();

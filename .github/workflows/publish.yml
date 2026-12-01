@@ -102,7 +102,7 @@ jobs:
           DESKTOP_BUILD_ARGS: ${{ matrix.args }}
         run: node scripts/release.mjs build-cli stable "$RELEASE_TAG"
       - name: cargo test
-        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+        run: npm run test:rust -- --locked
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

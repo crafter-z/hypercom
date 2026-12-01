@@ -110,9 +110,10 @@ jobs:
         run: node scripts/prepare-cli-sidecar.mjs --debug --locked
 
       # --lib 在 Linux 上会执行 #[cfg(not(target_os = "windows"))] 的串口/TTY 测试，
-      # 与 Windows runner 的测试互补，覆盖平台专用分支。
+      # 与 Windows runner 的测试互补，覆盖平台专用分支；Windows 通过 test:rust
+      # 为测试二进制补充 Common Controls v6 manifest。
       - name: cargo test
-        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+        run: npm run test:rust -- --locked
 
       - name: clippy (deny warnings)
         run: cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
