@@ -12,7 +12,7 @@
 | Artifact 暂存与插件桥 | `src-tauri/src/control/artifacts.rs`、`plugin_bridge.rs` | `ArtifactStore` 磁盘流式暂存与 SHA-256 校验；`PluginControlBridge` 工具注册表、同步/异步 job 派发与远端视图宿主代理 |
 | 远端客户端管理 | `src-tauri/src/remote_client/mod.rs` | `RemoteClientManager`：解析/预览邀请、配对与持久化配置、双向连接远端宿主、2s 状态轮询、事件桥接、远端插件工具/视图转发与 Artifact 流式上传 |
 | 串口事件总线与租约 | `src-tauri/src/serial/{event_hub,lease,managed_loan}.rs` | `SerialEventHub` 有界事件环形缓冲与广播、`PortLeaseRegistry` 租约注册表、`ManagedPortLoan` 关闭/重开屏障 |
-| Tauri 命令桥 | `src-tauri/src/commands/control.rs`、`serial.rs`、`plugin_serial.rs` | 前端协作管理命令、`PortRef` 透明转发、插件工具/视图投影回调、`remote_pick_and_upload_artifact`、`create_projected_plugin_view` 与 `plugin_serial_*` 命令 |
+| Tauri 命令桥 | `src-tauri/src/commands/control.rs`、`serial.rs`、`plugin_serial.rs` | 前端协作管理命令、`PortRef` 透明转发、插件工具/视图投影回调、`plugin_pick_local_artifact`、`remote_pick_and_upload_artifact`、`create_projected_plugin_view` 与 `plugin_serial_*` 命令 |
 | 前端能力与控制桥 | `src/services/control.ts`、`src/utils/portCapabilities.ts`、`src/utils/pluginControlBridge.ts` | 协作服务封装、端口能力门控、主窗口插件工具目录同步与远端视图代理转发 |
 | 前端界面 | `CollaborationSettings.tsx`、`RemoteHostsSection.tsx`、`SortablePortItem.tsx` | 协作设置页、侧边栏远程主机与可投影插件视图分区、借用状态/归还交互 |
 
@@ -42,7 +42,7 @@
 - **本地端口**：原始标识（如 `COM3`、`/dev/ttyUSB0`、`SIM:Loopback`）。
 - **远端端口**：`remote::<profileId>::<portId>`。前端 `src/utils/portCapabilities.ts` 提供对称的 `isRemotePortId` / `parseRemotePortId` / `formatSerialTabTitle` / `getPortCapabilities`。
 
-`commands/serial.rs` 中的 `open_serial_port`、`close_serial_port`、`send_serial_data`、`send_file`、`set_serial_params`、`set_flow_control` 均先经 `PortRef::parse` 解析：`Local` 走本机 `SerialManager`，`Remote` 转发到 `RemoteClientManager` 对应的远端会话（远程客户端侧不支持本地文件路径 `send_file` 与外部工具 `run_port_tool`）。
+`commands/serial.rs` 中的 `open_serial_port`、`close_serial_port`、`send_serial_data`、`send_file`、`set_serial_params`、`set_flow_control`、`attempt_reconnect`、`run_port_tool` 均先经 `PortRef::parse` 解析：`Local` 走本机 `SerialManager`，`Remote` 转发到 `RemoteClientManager` 对应的远端会话（远程客户端侧显式拒绝本地文件路径 `send_file` 与外部工具 `run_port_tool`）。
 
 ### 角色与权限矩阵
 
@@ -54,7 +54,7 @@
 | `write` | 在 `observe` 基础上增加 `send`、`request`、`add_note` | 拒绝 `open` / `close` / `set_params` / `set_flow_control` / 借用与回收 |
 | `control` | 在 `write` 基础上增加 `open`、`close`、`set_params`、`set_flow_control`、`reclaim_loan`；当 `allow_loan = true` 时允许 `acquire_loan` / `heartbeat_loan` / `release_loan` | 不得调用远程管理命令；不得通过已连接的远程节点再向第三跳远端代理 |
 
-- `ports` 为空表示允许访问该宿主全部端口，非空时精确匹配白名单端口。
+- `ports` 必须显式指定 1–64 个允许访问的端口并精确匹配；空列表 fail-closed（拒绝所有端口）。
 - `device_plugins` 可在任意 `RemoteRole`（`observe` / `write` / `control`）上独立授予，用于开放设备端插件互操作：
   - `ListPluginTools`、`InvokePluginTool`、`PollPluginJob`、`CancelPluginJob` 与远端视图投影命令（`ListRemotePluginViews`、`OpenRemotePluginView`、`SendRemotePluginViewInput`、`PollRemotePluginViewEvents`、`CloseRemotePluginView`）均要求 `Access::DevicePlugins`（`device_plugins = true`）。
   - 工具发现、调用与取消额外通过 `RemoteRole::allows_tool_access(&desc.access)` 校验工具声明的访问级别（`observe` 仅允许 `observe` 工具，`write` 允许 `observe`/`write`，`control` 允许 `observe`/`write`/`control`）；当工具声明 `port_scoped = true` 且 `args.portId` 存在时，按工具 `access` 级别复核 `ports` 白名单。
@@ -95,7 +95,7 @@
 
 ## 流式 Artifact 暂存（`ArtifactStore`）
 
-`src-tauri/src/control/artifacts.rs` 的 `ArtifactStore` 在控制面状态目录 `artifacts/` 下提供基于磁盘的流式文件暂存，供本地 CLI/MCP（`artifact upload` / `upload_artifact`）及远端工作台在调用插件工具前上传固件或镜像：
+`src-tauri/src/control/artifacts.rs` 的 `ArtifactStore` 在与 `control-authority/` 同级的私有目录 `control-artifacts/` 下提供基于磁盘的流式文件暂存，供本地插件视图（`plugin_pick_local_artifact`）、本地 CLI/MCP（`artifact upload` / `upload_artifact`）及远端工作台在调用插件工具前上传固件或镜像：
 
 - **流式分块与校验**：通过 `ArtifactBegin`（经 `sanitize_artifact_name` 清洗文件名，支持可选 `total_bytes` 与 `ttl_ms`）打开 `<uploadId>.part` 临时文件；`ArtifactChunk` 每次写入不超过 `MAX_ARTIFACT_CHUNK_BYTES`（512 KiB），严格校验顺序 `offset` 并增量更新 SHA-256；`ArtifactCommit` 校验 `total_bytes` 与可选 `expected_sha256` 后原子重命名为 `<artifactId>-<name>` 并返回 `ArtifactInfoDto`；中途失败或取消可调用 `ArtifactAbort` 删除 `.part`。
 - **无小体积业务配额**：载荷直接流式写入磁盘 `.part` 文件，不对待上传 Artifact 施加额外小文件业务大小上限。
@@ -121,7 +121,7 @@
 
 ## 前端协作与远端端口集成
 
-- **命令与事件**：`src/services/control.ts` 封装协作管理、插件工具、Artifact 上传与远程视图投影 Tauri 命令；`src/services/event.ts` 订阅 `serial:tool-loan`、`serial:note`、`serial:external-tx`、`remote:hosts-changed` 以及 `control:plugin-invoke`、`control:plugin-job-cancel`、`control:remote-view-open`/`input`/`close`。
+- **命令与事件**：`src/services/control.ts` 封装协作管理、插件工具、Artifact 上传与远程视图投影 Tauri 命令；`src/services/event.ts` 订阅 `serial:tool-loan`、`serial:note`、`serial:external-tx`、`remote:serial-gap`、`remote:hosts-changed` 以及 `control:plugin-invoke`、`control:plugin-job-cancel`、`control:remote-view-open`/`input`/`close`。
 - **远端客户端状态同步**（`src-tauri/src/remote_client/mod.rs`）：连接已配对配置后建立两条 PIN 校验的 TLS 1.3 连接（一条 RPC 转发，一条 `run_sync_loop` 每 2s 刷新端口快照并用 `PollEvents` 长轮询增量事件），将远端 `rx`、`tx`、`status`、`loan`、`note` 映射为带 `remote::<profileId>::<portId>` 前缀的本地事件推送给主窗口。断网后可手动重连；同一运行中的宿主、同一串口代次使用上次序号恢复尚保留的 RX/TX/备注，不重放旧连接和租约状态。宿主重启或串口换代时从新会话起点开始。历史被淘汰会显示缺口提示，不承诺无损补播或自动重发设备写入。
 - **能力门控与界面**（`src/utils/portCapabilities.ts`）：
   - `Sidebar/RemoteHostsSection.tsx` 展示已配对远程主机、连接控制、所属远程端口及可投影的远端插件视图；`SortablePortItem.tsx` 显示角色徽标与「已借出」状态，并为支持回收的端口提供归还菜单。
