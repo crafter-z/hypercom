@@ -617,6 +617,11 @@ impl SerialManager {
             out.push(ports_tty::virtual_port_info());
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_sim_port(&mut self, port_id: &str) {
+        ports_sim::attach_test_port(self, port_id);
+    }
 }
 
 /// 枚举可用端口（真实 + 已启用的虚拟端口），供命令层调用。

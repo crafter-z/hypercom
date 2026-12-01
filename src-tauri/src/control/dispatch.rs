@@ -628,6 +628,111 @@ impl ControlHub {
                     .close_remote_view(app.as_ref(), actor.conn_owner(), &remote_instance_id)?;
                 Ok(json!({ "closed": true }))
             }
+            ControlCommand::GetConfig => self.handle_get_config(&actor),
+            ControlCommand::PatchConfig {
+                patch,
+                expected_revision,
+                replace_all,
+            } => self.handle_patch_config(patch, expected_revision, replace_all, &actor),
+            ControlCommand::UpsertConfigEntity {
+                kind,
+                item,
+                expected_revision,
+            } => self.handle_upsert_config_entity(&kind, item, expected_revision, &actor),
+            ControlCommand::DeleteConfigEntity {
+                kind,
+                id,
+                expected_revision,
+            } => self.handle_delete_config_entity(&kind, &id, expected_revision, &actor),
+            ControlCommand::ListLogFiles { port_id } => {
+                self.handle_list_log_files(port_id, &actor).await
+            }
+            ControlCommand::ReadLogFile {
+                target,
+                path,
+                offset,
+                tail_bytes,
+                max_bytes,
+            } => {
+                self.handle_read_log_file(target, path, offset, tail_bytes, max_bytes, &actor)
+                    .await
+            }
+            ControlCommand::StartLogging { port_id } => {
+                self.handle_start_logging(&port_id, &actor).await
+            }
+            ControlCommand::StopLogging { port_id } => {
+                self.handle_stop_logging(&port_id, &actor).await
+            }
+            ControlCommand::ReadDiagLog { limit } => self.handle_read_diag_log(limit, &actor),
+            ControlCommand::ClearDiagLog => self.handle_clear_diag_log(&actor),
+            ControlCommand::StartSerialFileSend {
+                port_id,
+                file_path,
+                artifact_id,
+                chunk_size,
+                delay_ms,
+                expected_generation,
+            } => {
+                self.handle_start_serial_file_send(
+                    port_id,
+                    file_path,
+                    artifact_id,
+                    chunk_size,
+                    delay_ms,
+                    expected_generation,
+                    &actor,
+                )
+                .await
+            }
+            ControlCommand::PollSerialFileSend {
+                port_id,
+                transfer_id,
+                wait_ms,
+            } => {
+                self.handle_poll_serial_file_send(&port_id, &transfer_id, wait_ms, &actor)
+                    .await
+            }
+            ControlCommand::CancelSerialFileSend {
+                port_id,
+                transfer_id,
+            } => {
+                self.handle_cancel_serial_file_send(&port_id, &transfer_id, &actor)
+                    .await
+            }
+            ControlCommand::SetSimulation { enabled } => {
+                self.handle_set_simulation(enabled, &actor).await
+            }
+            ControlCommand::GetWorkspaceState => {
+                self.handle_host_ui_action("get_workspace_state", Value::Null, &actor)
+                    .await
+            }
+            ControlCommand::FocusPortTab {
+                port_id,
+                open_if_missing,
+            } => {
+                self.handle_host_ui_action(
+                    "focus_port_tab",
+                    json!({ "portId": port_id, "openIfMissing": open_if_missing }),
+                    &actor,
+                )
+                .await
+            }
+            ControlCommand::StartCommandSet { set_id, port_id } => {
+                self.handle_host_ui_action(
+                    "start_command_set",
+                    json!({ "setId": set_id, "portId": port_id }),
+                    &actor,
+                )
+                .await
+            }
+            ControlCommand::StopCyclicSend { port_id } => {
+                self.handle_host_ui_action(
+                    "stop_cyclic_send",
+                    json!({ "portId": port_id }),
+                    &actor,
+                )
+                .await
+            }
             ControlCommand::RemoteStatus
             | ControlCommand::RemoteStart { .. }
             | ControlCommand::RemoteStop
@@ -1308,7 +1413,7 @@ impl ControlHub {
         ))
     }
 
-    async fn forward_to_remote(
+    pub(crate) async fn forward_to_remote(
         &self,
         profile_id: &str,
         cmd: ControlCommand,
@@ -1835,12 +1940,12 @@ impl ControlHub {
 }
 
 #[derive(Debug)]
-enum TargetHost<'a> {
+pub(crate) enum TargetHost<'a> {
     Local,
     Remote(&'a str),
 }
 
-fn resolve_target_host<'a>(
+pub(crate) fn resolve_target_host<'a>(
     target: Option<&'a str>,
     actor: &Actor,
 ) -> Result<TargetHost<'a>, HostError> {
@@ -1906,7 +2011,7 @@ fn enrich_remote_view_input_payload(
     }
 }
 
-enum TargetPort<'a> {
+pub(crate) enum TargetPort<'a> {
     Local(&'a str),
     Remote {
         profile_id: &'a str,
@@ -1915,7 +2020,7 @@ enum TargetPort<'a> {
     },
 }
 
-fn resolve_target_port<'a>(port_id: &'a str, actor: &Actor) -> Result<TargetPort<'a>, HostError> {
+pub(crate) fn resolve_target_port<'a>(port_id: &'a str, actor: &Actor) -> Result<TargetPort<'a>, HostError> {
     validate_port_id(port_id)?;
     match PortRef::parse(port_id)? {
         PortRef::Local(local_id) => Ok(TargetPort::Local(local_id)),
@@ -2019,7 +2124,7 @@ pub(crate) fn rewrite_namespaced_event_page(
     page
 }
 
-fn require_local(actor: &Actor) -> Result<(), HostError> {
+pub(crate) fn require_local(actor: &Actor) -> Result<(), HostError> {
     if actor.is_local() {
         Ok(())
     } else {
@@ -2560,6 +2665,265 @@ mod pure_tests {
         store.cleanup_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn host_config_log_diag_and_streamed_file_send_work() {
+        let root = std::env::temp_dir().join(format!("hc-host-ops-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.json");
+        let log_dir = root.join("logs");
+        let diag_dir = root.join("diag");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let mut cfg_mgr = crate::config::ConfigManager::new(Some(cfg_path.clone())).unwrap();
+        let mut init_cfg = cfg_mgr.get_config().clone();
+        init_cfg.log_directory = log_dir.to_string_lossy().into_owned();
+        init_cfg.auto_save_log = true;
+        cfg_mgr.set_config(init_cfg).unwrap();
+        let cfg_arc = Arc::new(Mutex::new(cfg_mgr));
+
+        let log_mgr = Arc::new(crate::logger::LogManager::new());
+        log_mgr.apply_settings(&crate::logger::LogSettings::from_config(
+            cfg_arc.lock().unwrap().get_config(),
+        ));
+        let diag_logger = Arc::new(crate::diaglog::DiagLogger::new(diag_dir).unwrap());
+        let serial_work = Arc::new(crate::commands::SerialWorkState::new());
+        let file_send_cancel = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+        let mut serial_mgr = crate::serial::SerialManager::new();
+        serial_mgr.set_simulate(true);
+        let event_hub = Arc::new(crate::serial::SerialEventHub::new());
+        serial_mgr.set_event_hub(Arc::clone(&event_hub));
+        let serial_mgr = Arc::new(Mutex::new(serial_mgr));
+
+        let hub = Arc::new(ControlHub::new(
+            Arc::clone(&serial_mgr),
+            Arc::clone(&event_hub),
+            Arc::new(crate::serial::PortLeaseRegistry::new()),
+            Arc::clone(&log_mgr),
+            root.join("control-state"),
+        ));
+        hub.set_host_services(
+            Arc::clone(&cfg_arc),
+            Arc::clone(&diag_logger),
+            Arc::clone(&serial_work),
+            Arc::clone(&file_send_cancel),
+        );
+
+        let local = Actor::Local {
+            conn_owner: "ipc:test".into(),
+        };
+
+        // 1. Config get / patch / entity upsert / delete / pluginConfigs guard
+        let snap = hub.dispatch_command(ControlCommand::GetConfig, local.clone()).await.unwrap();
+        let rev0 = snap["config"]["revision"].as_u64().unwrap();
+        assert_eq!(snap["configPath"].as_str().unwrap(), cfg_path.to_string_lossy());
+
+        let patched = hub
+            .dispatch_command(
+                ControlCommand::PatchConfig {
+                    patch: json!({ "language": "en-US", "terminalFontSize": 999 }),
+                    expected_revision: Some(rev0),
+                    replace_all: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched["config"]["language"], "en-US");
+        assert_eq!(patched["config"]["terminalFontSize"], 48);
+        let rev1 = patched["config"]["revision"].as_u64().unwrap();
+        assert!(rev1 > rev0);
+
+        let stale = hub
+            .dispatch_command(
+                ControlCommand::PatchConfig {
+                    patch: json!({ "language": "zh-CN" }),
+                    expected_revision: Some(rev0),
+                    replace_all: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "stale_revision");
+
+        let forbidden_plugin_patch = hub
+            .dispatch_command(
+                ControlCommand::PatchConfig {
+                    patch: json!({ "pluginConfigs": [{ "id": "evil", "enabled": true }] }),
+                    expected_revision: None,
+                    replace_all: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(forbidden_plugin_patch.code, "forbidden");
+
+        let upserted = hub
+            .dispatch_command(
+                ControlCommand::UpsertConfigEntity {
+                    kind: "triggerRules".into(),
+                    item: json!({
+                        "id": "",
+                        "name": "Boot prompt",
+                        "pattern": "READY",
+                        "isRegex": false,
+                        "matchType": "regex",
+                        "actionType": "respond",
+                        "actionContent": "AT",
+                        "actionIsHex": false,
+                        "isEnabled": true
+                    }),
+                    expected_revision: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap();
+        let rule_id = upserted["id"].as_str().unwrap().to_string();
+        assert!(!rule_id.is_empty());
+        assert_eq!(upserted["item"]["isRegex"], true);
+
+        let deleted = hub
+            .dispatch_command(
+                ControlCommand::DeleteConfigEntity {
+                    kind: "triggerRules".into(),
+                    id: rule_id,
+                    expected_revision: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted["deleted"], true);
+
+        // 2. Logging start/write/list/read/stop + diag log
+        hub.dispatch_command(
+            ControlCommand::StartLogging {
+                port_id: "COM3".into(),
+            },
+            local.clone(),
+        )
+        .await
+        .unwrap();
+        log_mgr.write("COM3", "2026-12-01 00:00:00.000", "RX", b"hello-log-line\n").unwrap();
+        let listed = hub
+            .dispatch_command(
+                ControlCommand::ListLogFiles {
+                    port_id: Some("COM3".into()),
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap();
+        let files = listed.as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        let rel = files[0]["relPath"].as_str().unwrap().to_string();
+        let read_page = hub
+            .dispatch_command(
+                ControlCommand::ReadLogFile {
+                    target: None,
+                    path: rel,
+                    offset: Some(0),
+                    tail_bytes: None,
+                    max_bytes: Some(1024),
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(read_page["text"].as_str().unwrap().contains("hello-log-line"));
+        assert_eq!(read_page["eof"], true);
+
+        let traversal = hub
+            .dispatch_command(
+                ControlCommand::ReadLogFile {
+                    target: None,
+                    path: "../config.json".into(),
+                    offset: None,
+                    tail_bytes: None,
+                    max_bytes: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(traversal.code, "forbidden");
+
+        hub.dispatch_command(
+            ControlCommand::StopLogging {
+                port_id: "COM3".into(),
+            },
+            local.clone(),
+        )
+        .await
+        .unwrap();
+
+        diag_logger.append_external("2026-12-01", "INFO", "diag-check");
+        let diag = hub
+            .dispatch_command(ControlCommand::ReadDiagLog { limit: Some(100) }, local.clone())
+            .await
+            .unwrap();
+        assert!(diag["content"].as_str().unwrap().contains("diag-check"));
+        hub.dispatch_command(ControlCommand::ClearDiagLog, local.clone())
+            .await
+            .unwrap();
+
+        // 3. Streamed serial file send on SIM:Loopback
+        serial_mgr.lock().unwrap().attach_test_sim_port("SIM:Loopback");
+        let payload_file = root.join("firmware.bin");
+        let payload_bytes = vec![0x55u8; 70 * 1024]; // > 64 KiB MAX_WRITE_BYTES
+        std::fs::write(&payload_file, &payload_bytes).unwrap();
+        let started = hub
+            .dispatch_command(
+                ControlCommand::StartSerialFileSend {
+                    port_id: "SIM:Loopback".into(),
+                    file_path: Some(payload_file.to_string_lossy().into_owned()),
+                    artifact_id: None,
+                    chunk_size: Some(16 * 1024),
+                    delay_ms: Some(0),
+                    expected_generation: None,
+                },
+                local.clone(),
+            )
+            .await
+            .unwrap();
+        let tid = started["transferId"].as_str().unwrap().to_string();
+        let mut final_status = started;
+        for _ in 0..30 {
+            if final_status["state"] != "running" {
+                break;
+            }
+            final_status = hub
+                .dispatch_command(
+                    ControlCommand::PollSerialFileSend {
+                        port_id: "SIM:Loopback".into(),
+                        transfer_id: tid.clone(),
+                        wait_ms: 100,
+                    },
+                    local.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(final_status["state"], "completed");
+        assert_eq!(final_status["sentBytes"], payload_bytes.len() as u64);
+
+        let _ = hub
+            .dispatch_command(
+                ControlCommand::Close {
+                    port_id: "SIM:Loopback".into(),
+                    host_id: None,
+                    expected_generation: None,
+                },
+                local.clone(),
+            )
+            .await;
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -3044,5 +3408,83 @@ mod tests {
                 .unwrap(),
             b"READY\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_actor_cannot_access_host_config_diag_or_unauthorized_logs() {
+        let root = std::env::temp_dir().join(format!("hc-remote-acl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let log_dir = root.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_mgr = Arc::new(crate::logger::LogManager::new());
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.log_directory = log_dir.to_string_lossy().into_owned();
+        cfg.auto_save_log = true;
+        log_mgr.apply_settings(&crate::logger::LogSettings::from_config(&cfg));
+        log_mgr.create_writer_with_encoding("COM3", "string", "UTF-8").unwrap();
+        log_mgr.write("COM3", "2026-12-01 00:00:00.000", "RX", b"secret\n").unwrap();
+        let files = log_mgr.list_files().unwrap();
+        let path = files[0].path.clone();
+
+        let hub = Arc::new(ControlHub::new(
+            Arc::new(Mutex::new(SerialManager::new())),
+            Arc::new(SerialEventHub::new()),
+            Arc::new(PortLeaseRegistry::new()),
+            log_mgr,
+            root.join("control-state"),
+        ));
+        let auth = Authority::open(&root.join("auth"), "127.0.0.1:0".into()).unwrap();
+        let invite = auth
+            .invite(
+                "observer".into(),
+                RemotePermissions {
+                    role: RemoteRole::Observe,
+                    ports: vec!["COM9".into()],
+                    allow_loan: false,
+                    automation: false,
+                    device_plugins: false,
+                    device_tools: false,
+                },
+                None,
+            )
+            .unwrap();
+        let prof = auth.pair(&invite.code).unwrap();
+        let peer = auth.authenticate(&prof.client_id, &prof.token).unwrap();
+        let remote = Actor::Remote {
+            peer,
+            conn_owner: format!("remote:{}:1", prof.client_id),
+        };
+        assert_eq!(
+            hub.dispatch_command(ControlCommand::GetConfig, remote.clone())
+                .await
+                .unwrap_err()
+                .code,
+            "forbidden"
+        );
+        assert_eq!(
+            hub.dispatch_command(ControlCommand::ReadDiagLog { limit: None }, remote.clone())
+                .await
+                .unwrap_err()
+                .code,
+            "forbidden"
+        );
+        assert_eq!(
+            hub.dispatch_command(
+                ControlCommand::ReadLogFile {
+                    target: None,
+                    path,
+                    offset: None,
+                    tail_bytes: None,
+                    max_bytes: None,
+                },
+                remote,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "forbidden"
+        );
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

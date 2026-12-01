@@ -506,6 +506,23 @@ pub async fn remote_cancel_plugin_job(
 }
 
 #[tauri::command]
+pub fn control_host_ui_reply(
+    request_id: String,
+    ok: bool,
+    result: Option<serde_json::Value>,
+    error: Option<String>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    super::plugin::require_main_window(&window)?;
+    let _ = state
+        .control_hub
+        .host_ui_bridge()
+        .complete(&request_id, ok, result, error);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_cli_mcp_environment(
     app: AppHandle,
     state: State<'_, AppState>,

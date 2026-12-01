@@ -568,55 +568,57 @@ fn unregister_file_send(
     Ok(())
 }
 
-/// 发送文件内容到串口（分块发送 + 进度事件 + 间隔延时）
-#[tauri::command]
-pub async fn send_file(
-    args: SendFileArgs,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<usize, CommandError> {
-    let _work = state
+pub(crate) struct StreamedFileSendRequest<'a> {
+    pub app: Option<&'a AppHandle>,
+    pub serial_work: &'a Arc<SerialWorkState>,
+    pub file_send_cancel: &'a std::sync::Mutex<std::collections::HashMap<String, FileSendRegistration>>,
+    pub serial_manager: &'a Arc<std::sync::Mutex<serial::SerialManager>>,
+    pub log_manager: &'a Arc<crate::logger::LogManager>,
+    pub port_id: &'a str,
+    pub path: &'a str,
+    pub chunk_size: usize,
+    pub delay_ms: u64,
+    pub transfer_id: &'a str,
+    pub expected_generation: Option<u64>,
+    pub on_progress: Option<FileSendProgressCallback>,
+}
+
+pub(crate) type FileSendProgressCallback = Arc<dyn Fn(usize, usize, u64) + Send + Sync>;
+
+/// Shared chunked file-send runner used by both the desktop `send_file` command
+/// and `ControlHub` streamed file transfers.
+pub(crate) async fn run_streamed_file_send(
+    req: StreamedFileSendRequest<'_>,
+) -> Result<(usize, u64, bool), CommandError> {
+    let _work = req
         .serial_work
         .admit()
         .ok_or_else(|| CommandError::Serial("Serial work is shutting down".into()))?;
-    if matches!(
-        hypercom_protocol::PortRef::parse(&args.port_id)
-            .map_err(|err| CommandError::Serial(err.to_string()))?,
-        hypercom_protocol::PortRef::Remote { .. }
-    ) {
-        return Err(CommandError::Serial(
-            "Local file sending is not supported on remote ports".into(),
-        ));
-    }
     let cancel = Arc::new(AtomicBool::new(false));
-    register_file_send(
-        &state.file_send_cancel,
-        &args.port_id,
-        &args.transfer_id,
-        &cancel,
-    )?;
+    register_file_send(req.file_send_cancel, req.port_id, req.transfer_id, &cancel)?;
     let _registration = FileSendGuard {
-        sends: &state.file_send_cancel,
-        port_id: args.port_id.clone(),
-        transfer_id: args.transfer_id.clone(),
+        sends: req.file_send_cancel,
+        port_id: req.port_id.to_owned(),
+        transfer_id: req.transfer_id.to_owned(),
         cancel: Arc::clone(&cancel),
     };
     const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
     let mut sent = 0usize;
     let mut total = 0usize;
+    let mut generation = 0u64;
     // Keep all validation inside the transfer future so every exit path reaches
     // the common cleanup/final-progress section below. In particular, a missing,
     // non-regular, or oversized file must not leave the UI's progress indicator
     // waiting forever for the terminal `done` event.
     let result = async {
-        let _tx_reservation = state.serial_work.tx.legacy(&args.port_id)?;
-        let metadata = tokio::fs::metadata(&args.path)
+        let _tx_reservation = req.serial_work.tx.legacy(req.port_id)?;
+        let metadata = tokio::fs::metadata(req.path)
             .await
-            .map_err(|e| CommandError::Io(format!("Failed to stat file '{}': {}", args.path, e)))?;
+            .map_err(|e| CommandError::Io(format!("Failed to stat file '{}': {}", req.path, e)))?;
         if !metadata.is_file() {
             return Err(CommandError::Io(format!(
                 "Not a regular file: '{}'",
-                args.path
+                req.path
             )));
         }
         if metadata.len() > MAX_FILE_SIZE {
@@ -626,15 +628,15 @@ pub async fn send_file(
                 MAX_FILE_SIZE
             )));
         }
-        let generation = {
-            let manager = state
+        generation = {
+            let manager = req
                 .serial_manager
                 .lock()
                 .map_err(|e| CommandError::Lock(e.to_string()))?;
             let generation = manager
-                .connection_generation(&args.port_id)
-                .ok_or_else(|| CommandError::Serial(format!("Port not found: {}", args.port_id)))?;
-            if args
+                .connection_generation(req.port_id)
+                .ok_or_else(|| CommandError::Serial(format!("Port not found: {}", req.port_id)))?;
+            if req
                 .expected_generation
                 .is_some_and(|expected| generation != expected)
             {
@@ -644,9 +646,9 @@ pub async fn send_file(
             }
             generation
         };
-        let mut file = tokio::fs::File::open(&args.path)
+        let mut file = tokio::fs::File::open(req.path)
             .await
-            .map_err(|e| CommandError::Io(format!("Failed to open file '{}': {}", args.path, e)))?;
+            .map_err(|e| CommandError::Io(format!("Failed to open file '{}': {}", req.path, e)))?;
         // Recheck the actual opened handle, not just the earlier path lookup.
         let metadata = file
             .metadata()
@@ -655,17 +657,20 @@ pub async fn send_file(
         if !metadata.is_file() || metadata.len() > MAX_FILE_SIZE {
             return Err(CommandError::Io(format!(
                 "File must remain regular and within the {} byte limit: '{}'",
-                MAX_FILE_SIZE, args.path
+                MAX_FILE_SIZE, req.path
             )));
         }
         total = metadata.len() as usize;
-        let chunk_size = args.chunk_size.clamp(1, 1024 * 1024);
+        if let Some(cb) = req.on_progress.as_ref() {
+            cb(0, total, generation);
+        }
+        let chunk_size = req.chunk_size.clamp(1, 1024 * 1024);
         // Only the current chunk remains resident during slow writes/delays,
         // rather than retaining the entire (up to 100 MiB) file for the transfer.
         let mut buffer = vec![0u8; chunk_size.min(total)];
         let mut read = 0usize;
         let mut chunk_index = 0usize;
-        let is_real_port = serial::PortKind::of(&args.port_id) == serial::PortKind::Real;
+        let is_real_port = serial::PortKind::of(req.port_id) == serial::PortKind::Real;
         loop {
             if cancel.load(Ordering::Acquire) {
                 break;
@@ -673,7 +678,7 @@ pub async fn send_file(
             let len = read_file_send_chunk(&mut file, &mut buffer, total - read)
                 .await
                 .map_err(|e| {
-                    CommandError::Io(format!("Failed to read file '{}': {}", args.path, e))
+                    CommandError::Io(format!("Failed to read file '{}': {}", req.path, e))
                 })?;
             if len == 0 {
                 break;
@@ -684,18 +689,18 @@ pub async fn send_file(
             }
             let chunk = &buffer[..len];
             let write_result = {
-                let manager = state
+                let manager = req
                     .serial_manager
                     .lock()
                     .map_err(|e| CommandError::Lock(e.to_string()))?;
-                if !manager.connection_matches(&args.port_id, generation) {
+                if !manager.connection_matches(req.port_id, generation) {
                     return Err(CommandError::Serial(
                         "Port connection changed during file send".into(),
                     ));
                 }
                 if is_real_port {
                     let write_port = manager
-                        .get_write_handle(&args.port_id)
+                        .get_write_handle(req.port_id)
                         .map_err(|e| CommandError::Serial(e.to_string()))?;
                     drop(manager);
                     let mut port = write_port
@@ -703,7 +708,7 @@ pub async fn send_file(
                         .map_err(|e| CommandError::Lock(e.to_string()))?;
                     let mut written = 0;
                     let outcome = serial::write_with_deadline_progress(
-                        &args.port_id,
+                        req.port_id,
                         &mut **port,
                         chunk,
                         serial::WRITE_TOTAL_DEADLINE,
@@ -713,9 +718,9 @@ pub async fn send_file(
                     outcome
                         .map(|_| 0)
                         .map_err(|e| CommandError::Serial(e.to_string()))
-                } else if serial::PortKind::of(&args.port_id) == serial::PortKind::Tty {
+                } else if serial::PortKind::of(req.port_id) == serial::PortKind::Tty {
                     let writer = manager
-                        .get_tty_write_handle(&args.port_id)
+                        .get_tty_write_handle(req.port_id)
                         .map_err(|e| CommandError::Serial(e.to_string()))?;
                     drop(manager);
                     writer
@@ -723,7 +728,7 @@ pub async fn send_file(
                         .map_err(|e| CommandError::Serial(e.to_string()))
                 } else {
                     manager
-                        .write_raw(&args.port_id, chunk)
+                        .write_raw(req.port_id, chunk)
                         .map_err(|e| CommandError::Serial(e.to_string()))
                 }
             };
@@ -734,24 +739,28 @@ pub async fn send_file(
             let log_data = format!("[FILE] chunk {} ({} bytes)", chunk_index, chunk.len());
             chunk_index += 1;
             if let Err(e) =
-                state
-                    .log_manager
-                    .write(&args.port_id, &timestamp, "TX", log_data.as_bytes())
+                req.log_manager
+                    .write(req.port_id, &timestamp, "TX", log_data.as_bytes())
             {
-                log::warn!("Failed to write file-send log for {}: {}", args.port_id, e);
+                log::warn!("Failed to write file-send log for {}: {}", req.port_id, e);
             }
-            let _ = app.emit(
-                "serial:file_progress",
-                FileProgressPayload {
-                    port_id: args.port_id.clone(),
-                    transfer_id: args.transfer_id.clone(),
-                    sent_bytes: sent,
-                    total_bytes: total,
-                    done: false,
-                },
-            );
-            if args.delay_ms > 0 {
-                wait_file_send_delay(&cancel, args.delay_ms).await;
+            if let Some(cb) = req.on_progress.as_ref() {
+                cb(sent, total, generation);
+            }
+            if let Some(app) = req.app {
+                let _ = app.emit(
+                    "serial:file_progress",
+                    FileProgressPayload {
+                        port_id: req.port_id.to_owned(),
+                        transfer_id: req.transfer_id.to_owned(),
+                        sent_bytes: sent,
+                        total_bytes: total,
+                        done: false,
+                    },
+                );
+            }
+            if req.delay_ms > 0 {
+                wait_file_send_delay(&cancel, req.delay_ms).await;
             } else {
                 tokio::task::yield_now().await;
             }
@@ -759,35 +768,70 @@ pub async fn send_file(
                 break;
             }
         }
-        Ok(sent)
+        Ok((sent, generation, cancel.load(Ordering::Acquire)))
     }
     .await;
-    let cleanup = unregister_file_send(
-        &state.file_send_cancel,
-        &args.port_id,
-        &args.transfer_id,
-        &cancel,
-    );
-    let _ = app.emit(
-        "serial:file_progress",
-        FileProgressPayload {
-            port_id: args.port_id.clone(),
-            transfer_id: args.transfer_id.clone(),
-            sent_bytes: sent,
-            total_bytes: total,
-            done: true,
-        },
-    );
+    let cleanup = unregister_file_send(req.file_send_cancel, req.port_id, req.transfer_id, &cancel);
+    if let Some(app) = req.app {
+        let _ = app.emit(
+            "serial:file_progress",
+            FileProgressPayload {
+                port_id: req.port_id.to_owned(),
+                transfer_id: req.transfer_id.to_owned(),
+                sent_bytes: sent,
+                total_bytes: total,
+                done: true,
+            },
+        );
+    }
     if let Err(e) = &result {
         log::warn!(
             "File send failed for {} (sent {} of {} bytes): {}",
-            args.port_id,
+            req.port_id,
             sent,
             total,
             e
         );
     }
-    result.and(cleanup.map(|_| sent))
+    match (result, cleanup) {
+        (Ok(tuple), Ok(())) => Ok(tuple),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+    }
+}
+
+/// 发送文件内容到串口（分块发送 + 进度事件 + 间隔延时）
+#[tauri::command]
+pub async fn send_file(
+    args: SendFileArgs,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, CommandError> {
+    if matches!(
+        hypercom_protocol::PortRef::parse(&args.port_id)
+            .map_err(|err| CommandError::Serial(err.to_string()))?,
+        hypercom_protocol::PortRef::Remote { .. }
+    ) {
+        return Err(CommandError::Serial(
+            "Local file sending is not supported on remote ports".into(),
+        ));
+    }
+    let (sent, _, _) = run_streamed_file_send(StreamedFileSendRequest {
+        app: Some(&app),
+        serial_work: &state.serial_work,
+        file_send_cancel: &state.file_send_cancel,
+        serial_manager: &state.serial_manager,
+        log_manager: &state.log_manager,
+        port_id: &args.port_id,
+        path: &args.path,
+        chunk_size: args.chunk_size,
+        delay_ms: args.delay_ms,
+        transfer_id: &args.transfer_id,
+        expected_generation: args.expected_generation,
+        on_progress: None,
+    })
+    .await?;
+    Ok(sent)
 }
 
 /// 设置串口参数（波特率、数据位等）

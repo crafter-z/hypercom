@@ -13,7 +13,7 @@ pub fn get_config(state: State<AppState>) -> Result<config::AppConfig, CommandEr
     Ok(manager.get_config().clone())
 }
 
-fn preserve_plugin_configs(
+pub(crate) fn preserve_plugin_configs(
     new_config: &mut config::AppConfig,
     current: &config::AppConfig,
     restore_plugin_configs: bool,

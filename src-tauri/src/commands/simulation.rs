@@ -10,6 +10,47 @@ use super::system_cmds::dev_only;
 use super::CommandError;
 use crate::AppState;
 
+pub(crate) async fn set_simulation_enabled(
+    serial_manager: &std::sync::Arc<std::sync::Mutex<crate::serial::SerialManager>>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    dev_only("Simulation")?;
+    if enabled {
+        let mut manager = serial_manager
+            .lock()
+            .map_err(|e| CommandError::Lock(e.to_string()))?;
+        manager.set_simulate(true);
+        log::info!("Simulation mode enabled");
+        return Ok(());
+    }
+    let sim_ids: Vec<String> = {
+        let mut manager = serial_manager
+            .lock()
+            .map_err(|e| CommandError::Lock(e.to_string()))?;
+        manager.set_simulate(false);
+        manager.sim_ports.keys().cloned().collect()
+    };
+    for id in &sim_ids {
+        let join_handle = {
+            let mut manager = serial_manager
+                .lock()
+                .map_err(|e| CommandError::Lock(e.to_string()))?;
+            manager
+                .close_port(id)
+                .map_err(|e| CommandError::Serial(e.to_string()))?
+        };
+        if let Some(thread) = join_handle {
+            tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await
+            .map_err(|e| CommandError::Other(format!("simulation close join task failed: {e}")))?;
+        }
+    }
+    log::info!("Simulation mode disabled");
+    Ok(())
+}
+
 /// 启用模拟模式（在串口列表中添加 SIM:Loopback 与 SIM:Loopback2）
 #[tauri::command]
 pub fn enable_simulation(state: State<AppState>) -> Result<(), CommandError> {
@@ -27,34 +68,5 @@ pub fn enable_simulation(state: State<AppState>) -> Result<(), CommandError> {
 /// 禁用模拟模式（关闭所有模拟串口并从列表中移除）
 #[tauri::command]
 pub async fn disable_simulation(state: State<'_, AppState>) -> Result<(), CommandError> {
-    dev_only("Simulation")?;
-
-    let sim_ids: Vec<String> = {
-        let mut manager = state
-            .serial_manager
-            .lock()
-            .map_err(|e| CommandError::Lock(e.to_string()))?;
-        manager.set_simulate(false);
-        manager.sim_ports.keys().cloned().collect()
-    };
-    for id in &sim_ids {
-        let join_handle = {
-            let mut manager = state
-                .serial_manager
-                .lock()
-                .map_err(|e| CommandError::Lock(e.to_string()))?;
-            manager
-                .close_port(id)
-                .map_err(|e| CommandError::Serial(e.to_string()))?
-        };
-        if let Some(thread) = join_handle {
-            tokio::task::spawn_blocking(move || {
-                let _ = thread.join();
-            })
-            .await
-            .map_err(|e| CommandError::Other(format!("simulation close join task failed: {e}")))?;
-        }
-    }
-    log::info!("Simulation mode disabled");
-    Ok(())
+    set_simulation_enabled(&state.serial_manager, false).await
 }

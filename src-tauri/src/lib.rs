@@ -151,7 +151,7 @@ pub struct AppState {
     /// `Deref<Target=Mutex<..>>` 使既有 `.lock()` 调用点零改动。
     pub serial_manager: std::sync::Arc<std::sync::Mutex<serial::SerialManager>>,
     /// 配置管理器：负责读写应用配置（含全部设置实体）
-    pub config_manager: std::sync::Mutex<config::ConfigManager>,
+    pub config_manager: std::sync::Arc<std::sync::Mutex<config::ConfigManager>>,
     /// 插件安装、卸载及私有资产写入共享的异步闸门；覆盖 fs 与状态提交整个事务。
     pub plugin_io: tokio::sync::Mutex<()>,
     /// 插件 HTTP 流式请求注册表（按 requestId 绑定插件/安装版本，可取消）。
@@ -181,7 +181,7 @@ pub struct AppState {
     pub tool_processes: std::sync::Mutex<std::collections::HashMap<String, tokio::process::Child>>,
     /// File-send ownership and cancellation state, keyed by port.
     pub file_send_cancel:
-        std::sync::Mutex<std::collections::HashMap<String, commands::FileSendRegistration>>,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, commands::FileSendRegistration>>>,
     /// 弹出窗注册表：key 为窗口 label，value 记录 {kind, target_id}（Phase 1 柔性工作区）
     pub popouts: std::sync::Mutex<std::collections::HashMap<String, commands::PopoutMeta>>,
     /// 关闭审批的待决请求：主窗确认保存/放弃前，原生关闭、托盘退出与 ExitRequested
@@ -321,10 +321,21 @@ impl AppState {
         ));
         control_hub.set_remote_clients(std::sync::Arc::clone(&remote_clients));
 
+        let config_manager = std::sync::Arc::new(std::sync::Mutex::new(config_manager));
+        let serial_work = std::sync::Arc::new(commands::SerialWorkState::new());
+        let file_send_cancel =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        control_hub.set_host_services(
+            std::sync::Arc::clone(&config_manager),
+            std::sync::Arc::clone(&diag_logger),
+            std::sync::Arc::clone(&serial_work),
+            std::sync::Arc::clone(&file_send_cancel),
+        );
+
         let state = Self {
             _instance_lock: instance_lock,
             serial_manager,
-            config_manager: std::sync::Mutex::new(config_manager),
+            config_manager,
             plugin_io: tokio::sync::Mutex::new(()),
             plugin_http: commands::PluginHttpRegistry::new(),
             plugin_fs: std::sync::Arc::new(commands::PluginFsRegistry::new()),
@@ -332,9 +343,9 @@ impl AppState {
             log_manager,
             diag_logger,
             system_info: std::sync::Arc::new(std::sync::Mutex::new(system_info)),
-            serial_work: std::sync::Arc::new(commands::SerialWorkState::new()),
+            serial_work,
             tool_processes: std::sync::Mutex::new(std::collections::HashMap::new()),
-            file_send_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
+            file_send_cancel,
             shutdown_started: std::sync::atomic::AtomicBool::new(false),
             shutdown_complete: std::sync::atomic::AtomicBool::new(false),
             popouts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -795,6 +806,7 @@ pub fn run() {
             commands::control_plugin_reply,
             commands::control_plugin_job_event,
             commands::control_remote_view_event,
+            commands::control_host_ui_reply,
             commands::remote_list_plugin_views,
             commands::remote_open_plugin_view,
             commands::remote_send_plugin_view_input,

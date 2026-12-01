@@ -7,13 +7,15 @@
 pub mod agent_kit;
 pub mod artifacts;
 mod dispatch;
+pub mod host_ops;
+pub mod host_ui_bridge;
 pub mod plugin_bridge;
 mod server;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -126,6 +128,12 @@ pub struct ControlHub {
     remote_leases: Mutex<HashMap<String, RemoteLeaseTrack>>,
     artifact_store: Arc<artifacts::ArtifactStore>,
     plugin_bridge: Arc<plugin_bridge::PluginControlBridge>,
+    host_ui_bridge: Arc<host_ui_bridge::HostUiBridge>,
+    file_transfers: Arc<host_ops::SerialFileSendRegistry>,
+    config_manager: OnceLock<Arc<Mutex<crate::config::ConfigManager>>>,
+    diag_logger: OnceLock<Arc<crate::diaglog::DiagLogger>>,
+    serial_work: OnceLock<Arc<crate::commands::SerialWorkState>>,
+    file_send_cancel: OnceLock<Arc<Mutex<HashMap<String, crate::commands::FileSendRegistration>>>>,
     local_running: AtomicBool,
     local_clients: AtomicUsize,
     remote_state: tokio::sync::Mutex<Option<RemoteServerHandle>>,
@@ -154,6 +162,8 @@ impl ControlHub {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let artifact_store = Arc::new(artifacts::ArtifactStore::new(resolve_artifacts_dir(&state_dir)));
         let plugin_bridge = Arc::new(plugin_bridge::PluginControlBridge::new());
+        let host_ui_bridge = Arc::new(host_ui_bridge::HostUiBridge::new());
+        let file_transfers = Arc::new(host_ops::SerialFileSendRegistry::new());
         Self {
             host_id: Uuid::new_v4().to_string(),
             endpoint_name,
@@ -167,6 +177,12 @@ impl ControlHub {
             remote_leases: Mutex::new(HashMap::new()),
             artifact_store,
             plugin_bridge,
+            host_ui_bridge,
+            file_transfers,
+            config_manager: OnceLock::new(),
+            diag_logger: OnceLock::new(),
+            serial_work: OnceLock::new(),
+            file_send_cancel: OnceLock::new(),
             local_running: AtomicBool::new(false),
             local_clients: AtomicUsize::new(0),
             remote_state: tokio::sync::Mutex::new(None),
@@ -207,6 +223,23 @@ impl ControlHub {
 
     pub fn plugin_bridge(&self) -> &Arc<plugin_bridge::PluginControlBridge> {
         &self.plugin_bridge
+    }
+
+    pub fn host_ui_bridge(&self) -> &Arc<host_ui_bridge::HostUiBridge> {
+        &self.host_ui_bridge
+    }
+
+    pub fn set_host_services(
+        &self,
+        config_manager: Arc<Mutex<crate::config::ConfigManager>>,
+        diag_logger: Arc<crate::diaglog::DiagLogger>,
+        serial_work: Arc<crate::commands::SerialWorkState>,
+        file_send_cancel: Arc<Mutex<HashMap<String, crate::commands::FileSendRegistration>>>,
+    ) {
+        let _ = self.config_manager.set(config_manager);
+        let _ = self.diag_logger.set(diag_logger);
+        let _ = self.serial_work.set(serial_work);
+        let _ = self.file_send_cancel.set(file_send_cancel);
     }
 
     pub fn set_remote_clients(&self, clients: Arc<crate::remote_client::RemoteClientManager>) {
@@ -276,6 +309,7 @@ impl ControlHub {
         if let Ok(mut leases) = self.remote_leases.lock() {
             leases.clear();
         }
+        self.host_ui_bridge.cancel_all();
         self.artifact_store.cleanup_all();
     }
 

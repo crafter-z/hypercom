@@ -702,6 +702,29 @@ impl LogManager {
         Ok(())
     }
 
+    /// Flush an active writer if its current output file matches `target`,
+    /// returning the owning `port_id` when found.
+    pub fn flush_active_file(&self, target: &Path) -> anyhow::Result<Option<String>> {
+        let _operation = read_lock(&self.operations);
+        let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+        for (port_id, handle) in self.writer_snapshot() {
+            let mut writer = lock_mutex(&handle);
+            let writer_canon = writer
+                .file_path()
+                .canonicalize()
+                .unwrap_or_else(|_| writer.file_path().to_path_buf());
+            if writer_canon == target_canon {
+                let now = chrono::Local::now()
+                    .format("%Y-%m-%d %H:%M:%S%.3f")
+                    .to_string();
+                writer.flush_rx_tail(&now)?;
+                writer.flush_and_sync()?;
+                return Ok(Some(port_id));
+            }
+        }
+        Ok(None)
+    }
+
     /// 列出日志根目录（递归子目录）下的日志文件。port_id 解析优先级：
     /// 1) 会话登记表（writer 创建 / 分片 / 换目录时登记，关闭后仍有效，S-B6）
     /// 2) 文件名按 '-' 切首段（只对默认模板 [com]-[datetime] 可靠）

@@ -966,7 +966,7 @@ impl ConfigManager {
 
     /// 将配置值收敛到合法范围。每次 set_config 时调用。
     /// 数值边界来自 `CONFIG_BOUNDS`（与前端 bounds.ts 同一张表），此处不写字面量。
-    fn validate_and_clamp(config: &mut AppConfig) {
+    pub(crate) fn validate_and_clamp(config: &mut AppConfig) {
         config.terminal_font_size =
             clamp_bound("terminalFontSize", config.terminal_font_size as i64) as u32;
         config.ui_font_size = clamp_bound("uiFontSize", config.ui_font_size as i64) as u32;

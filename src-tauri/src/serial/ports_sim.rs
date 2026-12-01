@@ -133,6 +133,39 @@ pub(super) fn close(manager: &mut SerialManager, port_id: &str) -> Option<thread
     handle.read_thread.take()
 }
 
+/// 测试专用：在不依赖 `AppHandle` 的情况下挂接一个可接收 TX / `write_raw` 的虚拟模拟口。
+#[cfg(test)]
+pub(super) fn attach_test_port(manager: &mut SerialManager, port_id: &str) {
+    manager.set_simulate(true);
+    let gen = manager
+        .connection_generations
+        .get(port_id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    manager.connection_generations.insert(port_id.to_string(), gen);
+    let (tx, rx) = mpsc::sync_channel::<SimMessage>(1024);
+    let running = Arc::new(AtomicBool::new(true));
+    let running_clone = Arc::clone(&running);
+    let drain = thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if matches!(msg, SimMessage::Stop) {
+                break;
+            }
+        }
+        running_clone.store(false, Ordering::Release);
+    });
+    manager.sim_ports.insert(
+        port_id.to_string(),
+        SimPortHandle {
+            running,
+            tx,
+            read_thread: Some(drain),
+        },
+    );
+}
+
 /// 向模拟串口发送数据。
 ///
 /// 返回的 `TxOutcome` 只包含**真正上线**的字节：文本模式且 trim 后为纯数字的 TX
