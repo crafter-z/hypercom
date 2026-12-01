@@ -125,6 +125,7 @@ export function createTauriMock({
     'control_remote_view_event',
     'remote_open_plugin_view',
     'remote_close_plugin_view',
+    'plugin_pick_local_artifact',
     'remote_pick_and_upload_artifact',
     'create_projected_plugin_view',
   ]);

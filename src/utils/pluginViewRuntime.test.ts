@@ -5,6 +5,7 @@ import { resetStoresForTests } from '../stores/resetStores';
 import { resetPluginSnapshotForTest, syncPluginListSnapshot } from './pluginConfigSnapshot';
 import type { PluginView } from '../types';
 import { pluginViewService } from '../services/pluginView';
+import { controlService } from '../services/tauri';
 import { pluginHost, type PluginSession } from './pluginHost';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { PluginNativeMessage } from '../types/pluginViews';
@@ -898,6 +899,40 @@ describe('remembered plugin pages survive a plugin reinstall', () => {
       expect(writes).toBe(0);
       expect(vi.mocked(pluginViewService.create)).toHaveBeenCalledTimes(1);
       expect(vi.mocked(pluginViewService.destroy)).not.toHaveBeenCalled();
+    } finally { stop(); }
+  });
+
+  it('routes local view.pickClientArtifact through pluginPickLocalArtifact without requiring fs:open', async () => {
+    armNative([installed('install-a')], [entry('install-a')]);
+    const tabId = useAppStore.getState().addPluginTab({
+      kind: 'plugin', title: 'Tool', pluginId: plugin.id, installGeneration: 'install-a',
+      viewId: 'tool', boundPortId: null, instanceKey: 'pick-artifact-test', restoreOnStartup: true,
+    });
+    const staged = {
+      artifactId: 'art-local-1',
+      name: 'fw.bin',
+      path: 'C:/staged/art-local-1-fw.bin',
+      sizeBytes: 4096,
+      sha256: 'a'.repeat(64),
+    };
+    const pickSpy = vi.spyOn(controlService, 'pluginPickLocalArtifact').mockResolvedValue(staged);
+    const stop = startPluginViewRuntime();
+    try {
+      await settle(60);
+      const instanceId = getPluginViewState(tabId).instanceId!;
+      expect(instanceId).toBeTruthy();
+      const result = await executePluginViewApi(
+        plugin.id,
+        'view.pickClientArtifact',
+        { instanceId, options: { title: 'Pick firmware', filters: [{ name: 'Bin', extensions: ['bin'] }] } },
+        plugin.manifest,
+      );
+      expect(pickSpy).toHaveBeenCalledWith({
+        pluginId: plugin.id,
+        title: 'Pick firmware',
+        filters: [{ name: 'Bin', extensions: ['bin'] }],
+      });
+      expect(result).toEqual(staged);
     } finally { stop(); }
   });
 });

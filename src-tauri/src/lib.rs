@@ -800,6 +800,7 @@ pub fn run() {
             commands::remote_send_plugin_view_input,
             commands::remote_poll_plugin_view_events,
             commands::remote_close_plugin_view,
+            commands::plugin_pick_local_artifact,
             commands::remote_pick_and_upload_artifact,
             commands::create_projected_plugin_view,
             commands::remote_invoke_plugin_tool,

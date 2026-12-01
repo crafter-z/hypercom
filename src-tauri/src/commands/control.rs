@@ -343,6 +343,53 @@ pub async fn remote_close_plugin_view(
 }
 
 #[tauri::command]
+pub async fn plugin_pick_local_artifact(
+    plugin_id: String,
+    title: Option<String>,
+    filters: Option<Vec<super::file::PluginFileFilter>>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<control::plugin_bridge::ResolvedArtifactDto>, CommandError> {
+    super::plugin::require_main_window(&window)?;
+    let generation = super::file::plugin_permission_generation(&state, &plugin_id, "ui:view")?;
+    let options = super::file::TextFileDialogOptions {
+        title,
+        default_file_name: None,
+        filters,
+    };
+    let win = window.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        super::file::pick_text_file_path(&win, &options, false)
+    })
+    .await
+    .map_err(|err| CommandError::Other(format!("Artifact file picker failed: {err}")))?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let current_generation =
+        super::file::plugin_permission_generation(&state, &plugin_id, "ui:view")?;
+    if current_generation != generation {
+        return Err(CommandError::Other(
+            "插件在文件选择期间已重载或撤权".into(),
+        ));
+    }
+    let store = state.control_hub.artifact_store().clone();
+    let (staged_path, info) = tokio::task::spawn_blocking(move || {
+        store.stage_local_file(control::ControlPrincipal::Local, &path, None)
+    })
+    .await
+    .map_err(|err| CommandError::Other(format!("Stage local artifact panicked: {err}")))?
+    .map_err(map_host_error)?;
+    Ok(Some(control::plugin_bridge::ResolvedArtifactDto {
+        artifact_id: info.artifact_id,
+        name: info.name,
+        path: staged_path.to_string_lossy().into_owned(),
+        size_bytes: info.size_bytes,
+        sha256: info.sha256,
+    }))
+}
+
+#[tauri::command]
 pub async fn remote_pick_and_upload_artifact(
     profile_id: String,
     title: Option<String>,

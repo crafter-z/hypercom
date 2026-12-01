@@ -194,6 +194,14 @@ export interface RemoteViewEventDto {
   payload: unknown;
 }
 
+export interface ResolvedArtifactDto {
+  artifactId: string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface RemoteViewEventPageDto {
   remoteInstanceId: string;
   latestSeq: number;
@@ -319,6 +327,13 @@ export const controlService = {
 
   remoteClosePluginView: (profileId: string, remoteInstanceId: string): Promise<void> =>
     invoke<void>('remote_close_plugin_view', { profileId, remoteInstanceId }),
+
+  pluginPickLocalArtifact: (params: {
+    pluginId: string;
+    title?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }): Promise<ResolvedArtifactDto | null> =>
+    invoke<ResolvedArtifactDto | null>('plugin_pick_local_artifact', params),
 
   remotePickAndUploadArtifact: (params: {
     profileId: string;

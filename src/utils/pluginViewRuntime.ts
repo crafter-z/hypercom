@@ -8,7 +8,7 @@ import { pluginHost, subscribePluginSessions, subscribePluginWorkerViewLifecycle
 import { PluginTimeline } from './pluginTimeline';
 import { ViewBinaryReceiver, ViewBinarySender, viewBinaryBudget, type ViewBinaryAbort } from './pluginViewBinary';
 import { pluginViewService } from '../services/pluginView';
-import { controlService, fileService } from '../services/tauri';
+import { controlService } from '../services/tauri';
 import { acquirePluginDialog } from './pluginDialogBudget';
 import { subscribePluginViewInput } from './pluginViewInput';
 import { collectLeaves, findLeafById } from './paneTree';
@@ -1192,24 +1192,9 @@ export async function executePluginViewApi(pluginId: string, op: string, args: u
       : undefined;
     const releaseDialog = acquirePluginDialog(pluginId);
     try {
-      const selected = await fileService.pickPluginFiles(pluginId, { multiple: false, title, filters });
+      const staged = await controlService.pluginPickLocalArtifact({ pluginId, title, filters });
       beforeSend?.();
-      const first = selected.files[0];
-      if (!first) return null;
-      const decoded = atob(first.base64);
-      const bytes = new Uint8Array(decoded.length);
-      for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
-      const digest = await crypto.subtle.digest('SHA-256', bytes);
-      const sha256 = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
-      const parts = first.path.split(/[\\/]/);
-      const name = parts[parts.length - 1] || first.path;
-      return {
-        artifactId: crypto.randomUUID(),
-        name,
-        path: first.path,
-        sizeBytes: bytes.byteLength,
-        sha256,
-      };
+      return staged;
     } finally {
       releaseDialog();
     }
