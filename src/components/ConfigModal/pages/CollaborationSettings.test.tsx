@@ -268,4 +268,80 @@ describe('CollaborationSettings devicePlugins integration', () => {
     expect(container.textContent).toContain('collaboration.pair.previewPlugins');
     expect(container.textContent).toContain('collaboration.pair.previewPluginsAllowed');
   });
+
+  it('surfaces list errors, clears consumed invite when initial connect fails, and allows cancelling connecting profiles', async () => {
+    mocks.remoteHostListClients.mockRejectedValueOnce(new Error('authority read failed'));
+    mocks.remoteClientListProfiles.mockResolvedValue([
+      {
+        id: 'prof-connecting',
+        label: 'Stuck Bench',
+        endpoint: '10.0.0.9:7372',
+        serverId: 'srv-9',
+        certificateSha256: 'fp-9',
+        clientId: 'cli-9',
+        role: 'observe',
+        ports: ['COM1'],
+        allowLoan: false,
+        devicePlugins: false,
+        status: 'connecting',
+        portCount: 0,
+      },
+    ]);
+    mocks.remoteClientInspectInvite.mockResolvedValue({
+      endpoint: '10.0.0.5:7372',
+      serverId: 'srv-5',
+      certificateSha256: 'fp-5',
+      expired: false,
+      label: 'New Bench',
+      ports: ['COM1'],
+      role: 'observe',
+      allowLoan: false,
+      devicePlugins: false,
+    });
+    mocks.remoteClientPair.mockResolvedValue({
+      id: 'new-bench',
+      label: 'New Bench',
+      endpoint: '10.0.0.5:7372',
+      serverId: 'srv-5',
+      certificateSha256: 'fp-5',
+      clientId: 'cli-new',
+      role: 'observe',
+      ports: ['COM1'],
+      allowLoan: false,
+      devicePlugins: false,
+      status: 'disconnected',
+      portCount: 0,
+    });
+    mocks.remoteClientConnect.mockRejectedValueOnce(new Error('network unreachable'));
+    mocks.remoteClientDisconnect.mockResolvedValue(undefined);
+
+    await render();
+    expect(mocks.notifyError).toHaveBeenCalledWith(expect.any(Error));
+
+    // Connecting profile still allows clicking disconnect
+    const disconnectBtn = [...container.querySelectorAll('button')].find(
+      btn => btn.textContent?.includes('sidebar.remoteHosts.disconnect'),
+    ) as HTMLButtonElement | undefined;
+    expect(disconnectBtn).toBeDefined();
+    expect(disconnectBtn!.disabled).toBe(false);
+    await act(async () => { disconnectBtn!.click(); });
+    expect(mocks.remoteClientDisconnect).toHaveBeenCalledWith('prof-connecting');
+
+    // Pair succeeds then connect fails -> invite textarea is cleared because invite was consumed
+    const textarea = container.querySelector('.collab-invite-textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, '{"code":"one-shot"}');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const inspectBtn = [...container.querySelectorAll('button')].find(
+      btn => btn.textContent?.trim() === 'collaboration.pair.inspect',
+    )!;
+    await act(async () => { inspectBtn.click(); });
+    const pairBtn = [...container.querySelectorAll('button')].find(
+      btn => btn.textContent?.trim() === 'collaboration.pair.confirmAndConnect',
+    )!;
+    await act(async () => { pairBtn.click(); });
+    expect(textarea.value).toBe('');
+  });
 });

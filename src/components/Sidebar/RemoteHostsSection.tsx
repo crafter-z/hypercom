@@ -16,6 +16,8 @@ interface RemoteHostsSectionProps {
   remotePorts: SerialPort[];
   activePortId: string | null;
   searchActive: boolean;
+  searchQuery?: string;
+  onMatchedViewsChange?: (count: number) => void;
   onOpenManage: () => void;
   onRefreshPorts: () => Promise<boolean>;
 }
@@ -24,6 +26,8 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
   remotePorts,
   activePortId,
   searchActive,
+  searchQuery,
+  onMatchedViewsChange,
   onOpenManage,
   onRefreshPorts,
 }) => {
@@ -63,23 +67,32 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
     };
   }, [loadProfiles]);
 
+  const eligiblePluginHostKey = useMemo(
+    () => profiles
+      .filter((p) => p.status === 'connected' && p.devicePlugins)
+      .map((p) => p.id)
+      .sort()
+      .join('\0'),
+    [profiles],
+  );
+
   useEffect(() => {
     let cancelled = false;
-    const eligibleProfiles = profiles.filter((p) => p.status === 'connected' && p.devicePlugins);
-    if (eligibleProfiles.length === 0 || typeof controlService?.remoteListPluginViews !== 'function') {
+    const eligibleIds = eligiblePluginHostKey ? eligiblePluginHostKey.split('\0') : [];
+    if (eligibleIds.length === 0 || typeof controlService?.remoteListPluginViews !== 'function') {
       setPluginViewsByHost({});
       return;
     }
     void Promise.all(
-      eligibleProfiles.map(async (p) => {
+      eligibleIds.map(async (profileId) => {
         try {
-          const views = await controlService.remoteListPluginViews(p.id);
+          const views = await controlService.remoteListPluginViews(profileId);
           const workspaceViews = Array.isArray(views)
             ? views.filter((view) => !view.placements?.length || view.placements.includes('workspace-tab'))
             : [];
-          return [p.id, workspaceViews] as const;
+          return [profileId, workspaceViews] as const;
         } catch {
-          return [p.id, [] as RemotePluginViewEntryDto[]] as const;
+          return [profileId, [] as RemotePluginViewEntryDto[]] as const;
         }
       }),
     ).then((entries) => {
@@ -93,7 +106,9 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [profiles]);
+  }, [eligiblePluginHostKey]);
+
+  const normalizedQuery = (searchQuery ?? '').trim().toLowerCase();
 
   const hostEntries = useMemo(() => {
     const byHostId = new Map<string, SerialPort[]>();
@@ -103,10 +118,19 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
       list.push(port);
       byHostId.set(key, list);
     }
+    const filterViews = (profile: RemoteProfileSummaryDto, views: RemotePluginViewEntryDto[]) => {
+      if (!normalizedQuery) return views;
+      return views.filter((view) =>
+        view.label.toLowerCase().includes(normalizedQuery)
+        || view.pluginName?.toLowerCase().includes(normalizedQuery)
+        || view.pluginId.toLowerCase().includes(normalizedQuery)
+        || profile.label.toLowerCase().includes(normalizedQuery),
+      );
+    };
     const entries = profiles.map((profile) => ({
       profile,
       ports: byHostId.get(profile.id) ?? [],
-      pluginViews: pluginViewsByHost[profile.id] ?? [],
+      pluginViews: filterViews(profile, pluginViewsByHost[profile.id] ?? []),
     }));
     const knownIds = new Set(profiles.map((p) => p.id));
     for (const [hostId, ports] of byHostId) {
@@ -134,7 +158,13 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
       return entries.filter((entry) => entry.ports.length > 0 || entry.pluginViews.length > 0);
     }
     return entries;
-  }, [profiles, remotePorts, pluginViewsByHost, searchActive]);
+  }, [profiles, remotePorts, pluginViewsByHost, searchActive, normalizedQuery]);
+
+  useEffect(() => {
+    if (!onMatchedViewsChange) return;
+    const total = hostEntries.reduce((sum, entry) => sum + entry.pluginViews.length, 0);
+    onMatchedViewsChange(total);
+  }, [hostEntries, onMatchedViewsChange]);
 
   if (profiles.length === 0 && remotePorts.length === 0) {
     return null;
@@ -187,10 +217,30 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
     }
   };
 
+  const resolveBoundPortForView = (
+    hostPorts: SerialPort[],
+    view: RemotePluginViewEntryDto,
+  ): string | null => {
+    if (view.portBinding === 'none') return null;
+    if (activePortId && hostPorts.some((p) => p.id === activePortId)) {
+      return activePortId;
+    }
+    if (view.portBinding === 'required') {
+      return hostPorts[0]?.id ?? null;
+    }
+    return null;
+  };
+
   const handleOpenRemotePluginView = (
     profile: RemoteProfileSummaryDto,
+    hostPorts: SerialPort[],
     view: RemotePluginViewEntryDto,
   ) => {
+    const boundPortId = resolveBoundPortForView(hostPorts, view);
+    if (view.portBinding === 'required' && !boundPortId) {
+      notifyError(t('sidebar.remoteHosts.noPorts'));
+      return;
+    }
     try {
       openRemotePluginViewTab({
         profileId: profile.id,
@@ -200,6 +250,7 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
         installGeneration: view.installGeneration,
         viewId: view.viewId,
         label: view.label,
+        ...(boundPortId ? { boundPortId } : {}),
       });
     } catch (err) {
       notifyError(err);
@@ -272,9 +323,9 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
                 <button
                   type="button"
                   className={`icon-btn${isConnected ? ' active' : ''}`}
-                  disabled={isConnecting}
-                  title={isConnected ? t('sidebar.remoteHosts.disconnect') : t('sidebar.remoteHosts.connect')}
-                  aria-label={isConnected ? t('sidebar.remoteHosts.disconnect') : t('sidebar.remoteHosts.connect')}
+                  disabled={busyProfileId === profile.id}
+                  title={(isConnected || profile.status === 'connecting') ? t('sidebar.remoteHosts.disconnect') : t('sidebar.remoteHosts.connect')}
+                  aria-label={(isConnected || profile.status === 'connecting') ? t('sidebar.remoteHosts.disconnect') : t('sidebar.remoteHosts.connect')}
                   onClick={() => { void handleToggleHostConnection(profile); }}
                 >
                   {isConnecting
@@ -308,22 +359,28 @@ const RemoteHostsSection: React.FC<RemoteHostsSectionProps> = ({
                 ) : null}
                 {pluginViews.length > 0 && (
                   <div className="remote-host-plugins" role="group" aria-label={t('sidebar.remoteHosts.pluginsSection')}>
-                    {pluginViews.map((view) => (
-                      <button
-                        key={`${view.pluginId}:${view.viewId}`}
-                        type="button"
-                        className="remote-host-plugin-item"
-                        title={t('sidebar.remoteHosts.openPluginView', {
-                          plugin: view.pluginName || view.pluginId,
-                          label: view.label,
-                        })}
-                        onClick={() => handleOpenRemotePluginView(profile, view)}
-                      >
-                        <Plug size={12} className="remote-host-plugin-icon" aria-hidden="true" />
-                        <span className="remote-host-plugin-label">{view.label}</span>
-                        <span className="remote-host-plugin-name">{view.pluginName || view.pluginId}</span>
-                      </button>
-                    ))}
+                    {pluginViews.map((view) => {
+                      const missingRequiredPort = view.portBinding === 'required' && ports.length === 0;
+                      return (
+                        <button
+                          key={`${view.pluginId}:${view.viewId}`}
+                          type="button"
+                          className="remote-host-plugin-item"
+                          disabled={missingRequiredPort}
+                          title={missingRequiredPort
+                            ? t('sidebar.remoteHosts.noPorts')
+                            : t('sidebar.remoteHosts.openPluginView', {
+                              plugin: view.pluginName || view.pluginId,
+                              label: view.label,
+                            })}
+                          onClick={() => handleOpenRemotePluginView(profile, ports, view)}
+                        >
+                          <Plug size={12} className="remote-host-plugin-icon" aria-hidden="true" />
+                          <span className="remote-host-plugin-label">{view.label}</span>
+                          <span className="remote-host-plugin-name">{view.pluginName || view.pluginId}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>

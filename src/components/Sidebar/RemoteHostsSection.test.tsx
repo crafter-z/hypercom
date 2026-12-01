@@ -211,4 +211,94 @@ describe('RemoteHostsSection remote plugin views', () => {
     expect(mocks.notifyError).not.toHaveBeenCalled();
     expect(container.querySelectorAll('.remote-host-plugin-item')).toHaveLength(0);
   });
+
+  it('filters remote plugin views by searchQuery, binds required ports, and allows cancelling connecting hosts', async () => {
+    const profile = makeProfile({ status: 'connected' });
+    const connectingProfile = makeProfile({ id: 'lab-2', label: 'Lab Two', status: 'connecting', devicePlugins: false });
+    mocks.remoteClientListProfiles.mockResolvedValue([profile, connectingProfile]);
+    mocks.remoteListPluginViews.mockResolvedValue([
+      {
+        pluginId: 'com.example.scope',
+        pluginName: 'Scope Plugin',
+        installGeneration: 'gen-1',
+        viewId: 'req-view',
+        label: 'Required Scope',
+        mode: 'isolated',
+        placements: ['workspace-tab'],
+        portBinding: 'required',
+      },
+      {
+        pluginId: 'com.example.flasher',
+        pluginName: 'Flasher',
+        installGeneration: 'gen-2',
+        viewId: 'flash',
+        label: 'Firmware Flasher',
+        mode: 'isolated',
+        placements: ['workspace-tab'],
+        portBinding: 'none',
+      },
+    ]);
+    const onMatchedViewsChange = vi.fn();
+
+    // Without ports, portBinding='required' is disabled; searchQuery filters views accurately.
+    await act(async () => {
+      root.render(createElement(RemoteHostsSection, {
+        remotePorts: [],
+        activePortId: null,
+        searchActive: true,
+        searchQuery: 'Scope',
+        onMatchedViewsChange,
+        onOpenManage: () => {},
+        onRefreshPorts: async () => true,
+      }));
+    });
+    await flushPromises();
+
+    const filteredItems = [...container.querySelectorAll('.remote-host-plugin-item')] as HTMLButtonElement[];
+    expect(filteredItems).toHaveLength(1);
+    expect(filteredItems[0].textContent).toContain('Required Scope');
+    expect(filteredItems[0].disabled).toBe(true);
+    expect(onMatchedViewsChange).toHaveBeenLastCalledWith(1);
+
+    // With host port available, clicking passes boundPortId.
+    await act(async () => {
+      root.render(createElement(RemoteHostsSection, {
+        remotePorts: [{
+          id: 'remote::lab-1::COM4',
+          name: 'COM4 (Lab Bench)',
+          status: 'connected',
+          type: 'remote',
+          hostId: 'lab-1',
+          hostLabel: 'Lab Bench',
+          remotePortId: 'COM4',
+          remoteRole: 'control',
+          isHidden: false,
+        }],
+        activePortId: 'remote::lab-1::COM4',
+        searchActive: false,
+        searchQuery: '',
+        onMatchedViewsChange,
+        onOpenManage: () => {},
+        onRefreshPorts: async () => true,
+      }));
+    });
+    await flushPromises();
+
+    const allItems = [...container.querySelectorAll('.remote-host-plugin-item')] as HTMLButtonElement[];
+    expect(allItems[0].disabled).toBe(false);
+    await act(async () => { allItems[0].click(); });
+    expect(mocks.openRemotePluginViewTab).toHaveBeenCalledWith(expect.objectContaining({
+      profileId: 'lab-1',
+      viewId: 'req-view',
+      boundPortId: 'remote::lab-1::COM4',
+    }));
+
+    // Connecting profile can be disconnected/cancelled from sidebar.
+    const disconnectButtons = [...container.querySelectorAll('button[aria-label="sidebar.remoteHosts.disconnect"]')] as HTMLButtonElement[];
+    expect(disconnectButtons).toHaveLength(2);
+    expect(disconnectButtons[1].disabled).toBe(false);
+    await act(async () => { disconnectButtons[1].click(); });
+    await flushPromises();
+    expect(mocks.remoteClientDisconnect).toHaveBeenCalledWith('lab-2');
+  });
 });

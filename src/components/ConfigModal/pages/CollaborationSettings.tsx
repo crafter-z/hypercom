@@ -71,6 +71,7 @@ const CollaborationSettings: React.FC = () => {
 
   // Card 2: remote host server + invite generator
   const [listenAddr, setListenAddr] = useState('127.0.0.1:7372');
+  const [listenAddrTouched, setListenAddrTouched] = useState(false);
   const [advertiseAddr, setAdvertiseAddr] = useState('');
   const [hostActionBusy, setHostActionBusy] = useState(false);
   const [inviteLabel, setInviteLabel] = useState('');
@@ -100,21 +101,35 @@ const CollaborationSettings: React.FC = () => {
     const request = ++latestLoad.current;
     setLoading(true);
     try {
-      const [collab, remoteClients, remoteProfiles] = await Promise.all([
+      const [collabRes, clientsRes, profilesRes] = await Promise.allSettled([
         controlService.getCollaborationStatus(),
-        controlService.remoteHostListClients().catch(() => [] as RemoteClientDto[]),
-        controlService.remoteClientListProfiles().catch(() => [] as RemoteProfileSummaryDto[]),
+        controlService.remoteHostListClients(),
+        controlService.remoteClientListProfiles(),
       ]);
       if (request !== latestLoad.current) return;
-      setStatus(collab ?? null);
-      setClients(Array.isArray(remoteClients) ? remoteClients : []);
-      setProfiles(Array.isArray(remoteProfiles) ? remoteProfiles : []);
-    } catch (err) {
-      if (request === latestLoad.current) notifyError(err);
+      if (collabRes.status === 'fulfilled') {
+        const collab = collabRes.value ?? null;
+        setStatus(collab);
+        if (collab?.remote.enabled && collab.remote.endpoint && !listenAddrTouched) {
+          setListenAddr(collab.remote.endpoint);
+        }
+      } else {
+        notifyError(collabRes.reason);
+      }
+      if (clientsRes.status === 'fulfilled') {
+        setClients(Array.isArray(clientsRes.value) ? clientsRes.value : []);
+      } else {
+        notifyError(clientsRes.reason);
+      }
+      if (profilesRes.status === 'fulfilled') {
+        setProfiles(Array.isArray(profilesRes.value) ? profilesRes.value : []);
+      } else {
+        notifyError(profilesRes.reason);
+      }
     } finally {
       if (request === latestLoad.current) setLoading(false);
     }
-  }, []);
+  }, [listenAddrTouched]);
 
   useEffect(() => {
     let cancelled = false;
@@ -263,23 +278,28 @@ const CollaborationSettings: React.FC = () => {
   const handlePairAndConnect = async () => {
     if (!inviteInput.trim() || !profileId.trim() || pairBusy) return;
     setPairBusy(true);
+    let paired = false;
     try {
       const summary = await controlService.remoteClientPair({
         profileId: profileId.trim(),
         labelOverride: labelOverride.trim() || undefined,
         inviteJson: inviteInput.trim(),
       });
+      paired = true;
       await controlService.remoteClientConnect(summary.id);
       notifySuccess('collaboration.client.pairedToast');
-      setInviteInput('');
-      setPreview(null);
-      setProfileId('');
-      setLabelOverride('');
       await loadAll();
     } catch (err) {
       notifyError(err);
       await loadAll();
     } finally {
+      if (paired) {
+        // Single-use invite is already consumed; clear the form even if initial connect failed.
+        setInviteInput('');
+        setPreview(null);
+        setProfileId('');
+        setLabelOverride('');
+      }
       setPairBusy(false);
     }
   };
@@ -467,7 +487,10 @@ const CollaborationSettings: React.FC = () => {
               value={listenAddr}
               disabled={Boolean(status?.remote.enabled)}
               placeholder="127.0.0.1:7372 (LAN: 0.0.0.0:7372)"
-              onChange={(e) => setListenAddr(e.target.value)}
+              onChange={(e) => {
+                setListenAddrTouched(true);
+                setListenAddr(e.target.value);
+              }}
             />
           </label>
           <label className="collab-field">
@@ -820,7 +843,8 @@ const CollaborationSettings: React.FC = () => {
             <div className="collab-list">
               {profiles.map((profile) => {
                 const connected = profile.status === 'connected';
-                const busy = profileBusyId === profile.id || profile.status === 'connecting';
+                const connecting = profile.status === 'connecting';
+                const actionBusy = profileBusyId === profile.id;
                 return (
                   <div key={profile.id} className="collab-list-row">
                     <div className="collab-list-main">
@@ -850,16 +874,16 @@ const CollaborationSettings: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busy}
+                        disabled={actionBusy}
                         onClick={() => { void handleProfileConnectToggle(profile); }}
                       >
-                        {connected ? <Unplug size={12} /> : <PlugZap size={12} />}
-                        {connected ? t('sidebar.remoteHosts.disconnect') : t('sidebar.remoteHosts.connect')}
+                        {(connected || connecting) ? <Unplug size={12} /> : <PlugZap size={12} />}
+                        {(connected || connecting) ? t('sidebar.remoteHosts.disconnect') : t('sidebar.remoteHosts.connect')}
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
-                        disabled={busy}
+                        disabled={actionBusy || connecting}
                         onClick={() => setConfirmRemoveProfile(profile)}
                       >
                         <Trash2 size={12} />

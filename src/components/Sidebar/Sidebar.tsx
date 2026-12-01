@@ -252,7 +252,9 @@ const Sidebar: React.FC = () => {
   }, [toggleConnection, t]);
 
   const handleOpenAll = useCallback(() => {
-    const pending = visiblePorts.filter(p => p.status !== 'connected' && p.status !== 'connecting');
+    const pending = visiblePorts.filter(
+      p => p.status !== 'connected' && p.status !== 'connecting' && !p.loan && !p.pluginToolRunning && !p.toolRunning,
+    );
     if (pending.length === 0) return;
     setBulkConfirm({ mode: 'open', portIds: pending.map(p => p.id) });
   }, [visiblePorts]);
@@ -280,6 +282,7 @@ const Sidebar: React.FC = () => {
     setDraggingGroupedPort(false);
   }, []);
 
+  const [remoteViewMatchCount, setRemoteViewMatchCount] = useState(0);
   const hiddenMatchedCount = search ? filteredHiddenPorts.length : 0;
 
   return (
@@ -299,7 +302,7 @@ const Sidebar: React.FC = () => {
           onToggleGitBash={toggleGitBashSim}
           onOpenAll={handleOpenAll}
           onCloseAll={handleCloseAll}
-          canOpenAll={visiblePorts.some(port => port.status !== 'connected' && port.status !== 'connecting')}
+          canOpenAll={visiblePorts.some(port => port.status !== 'connected' && port.status !== 'connecting' && !port.loan && !port.pluginToolRunning && !port.toolRunning)}
           canCloseAll={visiblePorts.some(port => port.status === 'connected')}
           onSortByPort={handleSortByPort}
           onSortByAdded={handleSortByAdded}
@@ -367,11 +370,13 @@ const Sidebar: React.FC = () => {
             remotePorts={filteredRemotePorts}
             activePortId={activePortId}
             searchActive={Boolean(search.trim())}
+            searchQuery={search}
+            onMatchedViewsChange={setRemoteViewMatchCount}
             onOpenManage={handleOpenCollaboration}
             onRefreshPorts={refreshPorts}
           />
 
-          {search && visiblePorts.length === 0 && filteredRemotePorts.length === 0 && (!showHidden || hiddenMatchedCount === 0) && (
+          {search && visiblePorts.length === 0 && filteredRemotePorts.length === 0 && remoteViewMatchCount === 0 && (!showHidden || hiddenMatchedCount === 0) && (
             <div className="sidebar-no-results" role="status">
               <span>
                 {!showHidden && hiddenMatchedCount > 0
