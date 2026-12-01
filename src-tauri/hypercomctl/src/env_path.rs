@@ -74,6 +74,7 @@ pub fn contains_path_entry(raw: &str, entry: &str, sep: char, case_insensitive: 
         .any(|existing| normalize_path_entry(&existing, case_insensitive) == target)
 }
 
+#[cfg(any(windows, test))]
 pub fn add_path_entry(raw: &str, entry: &str, sep: char, case_insensitive: bool) -> (String, bool) {
     let cleaned_entry = entry.trim().trim_matches('"').trim();
     let target = normalize_path_entry(cleaned_entry, case_insensitive);
@@ -111,6 +112,7 @@ pub fn add_path_entry(raw: &str, entry: &str, sep: char, case_insensitive: bool)
     (deduped.join(&sep_str), true)
 }
 
+#[cfg(any(windows, test))]
 pub fn remove_path_entry(
     raw: &str,
     entry: &str,
