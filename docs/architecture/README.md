@@ -20,6 +20,7 @@ Tauri 应用壳
 |---|---|
 | [`serial.md`](serial.md) | 端口枚举、连接生命周期、参数/流控、读写句柄、SIM/GIT:BASH 虚拟端口、外部工具和排序分组 |
 | [`collaboration.md`](collaboration.md) | `hypercom-protocol`、`hypercomctl` CLI/MCP、本地 IPC 与 TLS 1.3 远端宿主/客户端、`PortLeaseRegistry` 与远端能力门控 |
+| [`collaboration-acceptance.md`](collaboration-acceptance.md) | 双机、真实串口和发布候选的验收步骤 |
 | [`terminal.md`](terminal.md) | TRX 的 `TerminalBuffer`、`TerminalRenderer`、`viewportManager`、滚动/搜索/编码/高亮与协议字段显示 |
 | [`timeline.md`](timeline.md) | `timelineCoordinator`、preview/commit 定位、调度预算、TRX/插件适配器及只读多轨回放 |
 | [`tty.md`](tty.md) | xterm.js TTY、`ttyService`、TRX/TTY 切换和 GIT:BASH 调试终端 |

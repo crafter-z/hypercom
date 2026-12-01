@@ -7,7 +7,7 @@
 `.github/workflows/ci.yml` 是分支 CI 和 stable/preview 发布流共用的 reusable workflow：
 
 - `frontend` 使用 Node 22，执行 `npm ci`、低级别依赖审计、应用/Node 工具/e2e 三套 TypeScript 检查、`npm run test:run`、`node --test scripts/release.test.mjs` 和 `npm run build`。
-- `rust` 在 Linux/Windows 矩阵执行 `cargo test --lib`、Clippy（`-D warnings`）和 release-profile 的 `cargo check --release --lib`；Linux 安装 Tauri 所需系统依赖。
+- `rust` 在 Linux/Windows 矩阵执行 `cargo test --lib`、Clippy（`-D warnings`）和 release-profile 的 `cargo check --release --lib`；Linux 安装 Tauri 所需系统依赖；两平台还独立运行 `test:protocol`、`test:cli` 和 `build:cli`，并用 `--locked` 验证两份独立锁文件。
 - `e2e` 安装 Chromium 并运行 Playwright。测试注入 mock Tauri IPC，不证明真实串口、原生 WebView/CSP 或安装包行为。
 
 发布流在创建 draft 前调用同一质量门。质量门失败时不会进入可发布状态。
@@ -37,6 +37,12 @@ stable 的 `finalize` 不自动 Publish；preview 的 `finalize` 在门禁成功
 
 `RELEASE_NOTES.md` 的首个版本章节同时成为 GitHub release body 和 `latest.json.notes`；后续章节保留在文件中，但不进入当前发布描述。
 
+### 独立 CLI/MCP 产物
+
+stable 和 preview 的桌面构建矩阵还分别为 Windows x64、Linux x64、macOS Apple Silicon 和 macOS Intel 构建 `hypercomctl`。`scripts/release-cli.mjs` 的 `buildReleaseCli` / `signReleaseCli` 使用锁定依赖并产出 `hypercomctl-<版本>-<平台>`（Windows 后缀 `.exe`）及同名 `.sig`；签名绑定文件名与发布版本。发版门禁在生成桌面清单前核验四个 CLI 文件及其签名。旧标签的只读复核和 preview 恢复依据标签源码判断是否要求这些资产，不追溯要求旧版本提供 CLI。
+
+CLI 不嵌入桌面安装器，不写入 `latest.json`，也不由桌面自动更新；下载匹配系统与架构的独立产物，替换或移除客户端由使用者决定。
+
 ## Preview 恢复
 
 `.github/workflows/recover-preview.yml` 只接受同仓库、tag 未移动、原 `publish-preview.yml` 已完成且仅 finalize 失败的运行。`scripts/release.mjs` 的 recovery 校验原构建结果、重新验签并发布完整清单；已发布 release 不复用或移动 tag。
@@ -47,7 +53,7 @@ stable 的 `finalize` 不自动 Publish；preview 的 `finalize` 在门禁成功
 - macOS 当前未启用自动更新，`verify-release` 仍可检查其清单资产完整性。
 - updater 安装前必须验证签名；公钥变更需要兼容旧客户端的过渡版本，否则旧客户端无法原地更新。
 - 自动化质量门、签名清单和 Windows 原生 smoke 不等于最终安装包验收。插件 Worker/CSP、原生隔离视图、文件选择器、权限和跨平台行为需在目标平台安装包上单独确认，边界见 [`plugins.md`](plugins.md) 与 [`plugin-views.md`](plugin-views.md)。
-- 协作控制面使用的独立 CLI/MCP 二进制 `hypercomctl`（`src-tauri/hypercomctl/`）与共享协议 crate `hypercom-protocol`（`src-tauri/hypercom-protocol/`）当前通过 `npm run build:cli`、`npm run test:cli` 与 `npm run test:protocol` 构建和验证，尚未并入 `publish.yml` / `publish-preview.yml` 的桌面安装包资产清单。
+- 协作控制面的双机、真实串口和目标平台安装包验证见[协作发布验收](collaboration-acceptance.md)。
 
 ## 相关文件
 

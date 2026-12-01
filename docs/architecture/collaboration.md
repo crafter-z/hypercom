@@ -60,13 +60,13 @@
   - 工具发现、调用与取消额外通过 `RemoteRole::allows_tool_access(&desc.access)` 校验工具声明的访问级别（`observe` 仅允许 `observe` 工具，`write` 允许 `observe`/`write`，`control` 允许 `observe`/`write`/`control`）；当工具声明 `port_scoped = true` 且 `args.portId` 存在时，按工具 `access` 级别复核 `ports` 白名单。
   - Artifact 流式上传（`ArtifactBegin` / `ArtifactChunk` / `ArtifactCommit` / `ArtifactAbort`）由 `check_artifact_access` 校验：要求 `device_plugins = true` 且角色 ≥ `write`（`Access::Write`）。`OpenRemotePluginView` 绑定端口时还需具备该端口 `Access::Observe`。
 - 远程管理命令（`RemoteStatus` / `RemoteStart` / `RemoteStop` / `RemoteCreateInvite` / `RemoteListClients` / `RemoteRevokeClient`）由 `require_local` 限定只能由本地 IPC 调用（或由宿主 GUI 通过 Tauri 命令直接调用），远端连接一律返回 `forbidden`。
-- 吊销远端客户端（`ControlHub::revoke_client`）会立即终止其后续请求并释放其持有的 `connection_bound` 租约（前缀 `remote:<clientId>:`）。
+- 吊销远端客户端（`ControlHub::revoke_client`）会阻止后续请求并释放其持有的 `connection_bound` 租约（前缀 `remote:<clientId>:`）。设置页的 `ControlHub::forget_client` 同时删除宿主端持久化配对记录；工作台侧 `RemoteClientManager::remove_profile` 只删除本机凭据，不能替代宿主吊销。
 
 ## 实时事件总线与期望匹配（`SerialEventHub`）
 
 `src-tauri/src/serial/event_hub.rs` 维护按端口隔离的内存环形缓冲与广播通道，供本地 IPC、远端 TLS 与 `request` 命令共享（不依赖 Tauri WebView）：
 
-- **每端口上限**：`MAX_HISTORY_EVENTS = 4096` 条、估算载荷上限 `MAX_HISTORY_BYTES = 2 MiB`，超限淘汰最旧事件并通过 `gap: true` 告知拉取方；全局广播容量 `BROADCAST_CAPACITY = 4096`。
+- **每端口上限**：`MAX_HISTORY_EVENTS = 4096` 条、估算载荷上限 `MAX_HISTORY_BYTES = 2 MiB`，超限淘汰最旧事件并通过 `gap: true` 告知拉取方；全局广播容量 `BROADCAST_CAPACITY = 4096`。`fit_event_reply` 另限制序列化后的应答大小；正常分页只推进已送达的游标。
 - **事件类型（`HubEventKind`）**：`rx`、`tx`、`status`、`loan`、`note`，统一携带单调 `seq`、`port_id`、`generation` 与 `timestamp_ms`。
 - **写操作镜像与日志**：外部通过 `ControlHub` 执行 `Send` / `Request` 成功写入后，会同时写入宿主 `LogManager`（TX）、发布到 `SerialEventHub`，并通过 `serial:external-tx` 推送到宿主前端；`AddNote` 发布 `note` 并通过 `serial:note` 推送到终端。
 - **原子 `request` 语义**（`dispatch.rs::handle_request` + `hypercom-protocol/src/expect.rs`）：先订阅 `event_hub` 并记录当前 `last_seq`，再执行写入，最后在 `timeout_ms` 期限内用 `ExpectMatcher`（`Line` / `Text` / `Bytes`）匹配同一 `generation` 的后续 `rx` 事件，消除「先写后监听」丢快速应答的竞态。
@@ -99,13 +99,14 @@
 
 - **流式分块与校验**：通过 `ArtifactBegin`（经 `sanitize_artifact_name` 清洗文件名，支持可选 `total_bytes` 与 `ttl_ms`）打开 `<uploadId>.part` 临时文件；`ArtifactChunk` 每次写入不超过 `MAX_ARTIFACT_CHUNK_BYTES`（512 KiB），严格校验顺序 `offset` 并增量更新 SHA-256；`ArtifactCommit` 校验 `total_bytes` 与可选 `expected_sha256` 后原子重命名为 `<artifactId>-<name>` 并返回 `ArtifactInfoDto`；中途失败或取消可调用 `ArtifactAbort` 删除 `.part`。
 - **无小体积业务配额**：载荷直接流式写入磁盘 `.part` 文件，不对待上传 Artifact 施加额外小文件业务大小上限。
+- **所有权**：上传、提交与 Artifact 引用均绑定发起方（远程为配对客户端；本地同 OS 用户共用）。进程内重连同一配对身份可继续使用有效引用；知道其他客户端的 ID 不授予访问权。插件 job 查询与取消同样归发起方。
 - **TTL 与后台清理**：默认保留时长 `DEFAULT_ARTIFACT_TTL_MS` = 30 分钟（钳制在 1 秒至 24 小时之间）。`ControlHub::start_lease_reaper` 每 30 秒调用 `ArtifactStore::reap_expired`，清理已过期的已提交 Artifact 及闲置超过 30 分钟（`STALE_UPLOAD_IDLE_MS`）的未完成上传；`ControlHub::shutdown` 调用 `cleanup_all` 清空暂存目录。
 
 ## 远程插件视图投影（Remote Plugin View Projection）
 
 具备 `device_plugins` 权限的已配对工作台可将设备宿主上的隔离模式（`isolated`）插件视图投影到本地标签页（显式拒绝 `trusted-web` 视图）：
 
-- **会话与事件协议**：工作台通过 `ListRemotePluginViews` 发现设备端已启用且具 `ui:view` 的隔离视图，调用 `OpenRemotePluginView` 在设备端创建代理会话并返回 `RemoteViewSessionDto`（含内联打包资源 `assets`），随后以 `SendRemotePluginViewInput` 发送交互/二进制/选文件结果，以 `PollRemotePluginViewEvents` 长轮询状态与二进制事件，结束时调用 `CloseRemotePluginView`（连接断开或宿主退休插件时自动回收）。
+- **会话与事件协议**：工作台通过 `ListRemotePluginViews` 发现设备端已启用且具 `ui:view` 的隔离视图，调用 `OpenRemotePluginView` 在设备端创建代理会话并返回 `RemoteViewSessionDto`（含内联打包资源 `assets`），随后以 `SendRemotePluginViewInput` 发送交互/二进制/选文件结果，以 `PollRemotePluginViewEvents` 长轮询状态与二进制事件，结束时调用 `CloseRemotePluginView`（会话仅限创建它的连接，连接断开或宿主退休插件时自动回收）。投影不授予查看端剪贴板权限。
 - **远端原生视图挂载**：工作台前端在 `pluginViewRuntime.ts` 收到 `RemoteViewSessionDto` 后，调用 `create_projected_plugin_view`（`src-tauri/src/plugin/view_runtime/mod.rs` 的 `create_projected`）在本地创建 `projected: true` 的原生隔离视图，并将投影事件转化为页面 `state` / `binary-chunk`；设备宿主侧由 `pluginControlBridge.ts` 维护 `remoteProxyViews`，在 `PluginSession` Worker 与 `control_remote_view_event` 之间双向转发 `view.open` / `view.publish` / `view.sendBinary` / `view.message` / `view.close`。
 - **远端选文件自动暂存**：当设备端插件在投影视图中调用 `view.pickClientArtifact` 时，工作台侧 `pluginViewRuntime.ts` 调用 `remote_pick_and_upload_artifact` 弹出本地原生文件选择器并将选中文件流式上传至设备端 `ArtifactStore`，再通过 `SendRemotePluginViewInput` 发回 `kind: "artifact-picked"`。设备端 `ControlHub` 分发器调用 `enrich_remote_view_input_payload` 按 `artifactId` 从本地 `ArtifactStore` 查表补全宿主机真实 `path`、`name`、`sizeBytes` 与 `sha256`（若失效则清除 `artifact` 并写入 `error`），再投递给代理，避免暴露或信任远端构造的宿主机路径。
 
@@ -121,11 +122,11 @@
 ## 前端协作与远端端口集成
 
 - **命令与事件**：`src/services/control.ts` 封装协作管理、插件工具、Artifact 上传与远程视图投影 Tauri 命令；`src/services/event.ts` 订阅 `serial:tool-loan`、`serial:note`、`serial:external-tx`、`remote:hosts-changed` 以及 `control:plugin-invoke`、`control:plugin-job-cancel`、`control:remote-view-open`/`input`/`close`。
-- **远端客户端状态同步**（`src-tauri/src/remote_client/mod.rs`）：连接已配对配置后建立两条 PIN 校验的 TLS 1.3 连接（一条 RPC 转发，一条 `run_sync_loop` 每 2s 刷新端口快照并用 `PollEvents` 长轮询增量事件），将远端 `rx`、`tx`、`status`、`loan`、`note` 映射为带 `remote::<profileId>::<portId>` 前缀的本地事件推送给主窗口。
+- **远端客户端状态同步**（`src-tauri/src/remote_client/mod.rs`）：连接已配对配置后建立两条 PIN 校验的 TLS 1.3 连接（一条 RPC 转发，一条 `run_sync_loop` 每 2s 刷新端口快照并用 `PollEvents` 长轮询增量事件），将远端 `rx`、`tx`、`status`、`loan`、`note` 映射为带 `remote::<profileId>::<portId>` 前缀的本地事件推送给主窗口。断网后可手动重连；同一运行中的宿主、同一串口代次使用上次序号恢复尚保留的 RX/TX/备注，不重放旧连接和租约状态。宿主重启或串口换代时从新会话起点开始。历史被淘汰会显示缺口提示，不承诺无损补播或自动重发设备写入。
 - **能力门控与界面**（`src/utils/portCapabilities.ts`）：
   - `Sidebar/RemoteHostsSection.tsx` 展示已配对远程主机、连接控制、所属远程端口及可投影的远端插件视图；`SortablePortItem.tsx` 显示角色徽标与「已借出」状态，并为支持回收的端口提供归还菜单。
   - `useSerialPorts.ts` 刷新远端端口时以后端 `remote_status` / `remote_baud_rate` / `remote_generation` / `loan` 为准，保留借用期间暂时脱离枚举的端口。
-  - `useSerialReceive.ts` 接收 `serial:external-tx`（计入 TX 流量并在 TRX 终端追加带来源的 `TX` 行）与 `serial:note`（追加 `NOTE` 行）；触发器自动回复对 `remote::` 端口跳过执行，避免远端侧与本地宿主重复发送。
+  - `useSerialReceive.ts` 接收 `serial:external-tx`（远端 TX 的唯一回显和流量来源，避免本机发送确认与设备宿主镜像重复计数）与 `serial:note`（追加 `NOTE` 行）；触发器自动回复对 `remote::` 端口跳过执行，避免远端侧与本地宿主重复发送。
   - `TerminalView.tsx`、`TabBar.tsx`、`OperationPanel.tsx` / `SendSection.tsx` / `ParamsSection.tsx` 根据 `getPortCapabilities` 限制只读/可写远端端口与已借出端口的操作，并在远程横幅或操作区提示原因与回收入口。
   - `ConfigModal/pages/CollaborationSettings.tsx` 归入「扩展与协作」分组，提供本地端点与租约管理、远程 TLS 宿主启停/邀请/吊销、远端配置配对与连接管理。
 
@@ -134,4 +135,4 @@
 - `npm run test:protocol`（`cargo test --manifest-path src-tauri/hypercom-protocol/Cargo.toml`）验证协议帧、ACL/DPAPI/0600 存储、TLS 1.3 指纹校验、邀请兑换与 `ExpectMatcher`。
 - `npm run test:cli`（`cargo test --manifest-path src-tauri/hypercomctl/Cargo.toml`）验证 CLI 参数解析、退出码、子进程借用执行与 stdio MCP 工具分发。
 - `npm run test:rust` 覆盖 `ControlHub`、`PortLeaseRegistry`、`SerialEventHub` 与命令映射；前端 Vitest（`portCapabilities.test.ts`、`useSerialPorts.test.ts`、`pluginSerialLoan.test.ts`、`useAppStore.test.ts`）覆盖能力推导、远端合并与插件租约。
-- `hypercomctl` 暂未纳入桌面发版打包产物（见 [`release.md`](release.md)），跨主机的真实局域网/VPN 连通性与硬件烧录借用流程仍需实机验收。
+- `hypercomctl` 随 stable/preview 发布独立签名产物，见[发版](release.md)。跨主机、原生插件投影、真实串口与安装包的发版验收见[协作发布验收](collaboration-acceptance.md)。
