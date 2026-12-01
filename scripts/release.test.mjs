@@ -9,16 +9,16 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { assertRecoveryRun, assertRelease, buildManifest, preflight, requiredPlatforms, verifyManifest, verifySignature, versionForTag } from './release.mjs';
+import { cliAssetName, cliPlatform } from './release-cli.mjs';
 
 const privateKey = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, 7)]), format: 'der', type: 'pkcs8' });
 const publicBytes = createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32);
 const keyId = Buffer.from('0102030405060708', 'hex');
 const pubkey = Buffer.from(`untrusted comment: minisign public key\n${Buffer.concat([Buffer.from('Ed'), keyId, publicBytes]).toString('base64')}\n`).toString('base64');
 
-function signatureFor(data, algorithm = 'ED') {
+function signatureFor(data, algorithm = 'ED', trusted = 'timestamp:1700000000\tfile:fixture') {
   const message = algorithm === 'ED' ? createHash('blake2b512').update(data).digest() : data;
   const signature = sign(null, message, privateKey);
-  const trusted = 'timestamp:1700000000\tfile:fixture';
   const packet = Buffer.concat([Buffer.from(algorithm), keyId, signature]).toString('base64');
   const global = sign(null, Buffer.concat([signature, Buffer.from(trusted)]), privateKey).toString('base64');
   return Buffer.from(`untrusted comment: signature from tauri secret key\n${packet}\ntrusted comment: ${trusted}\n${global}\n`).toString('base64');
@@ -44,7 +44,7 @@ async function source(t, version = '1.2.3') {
   return root;
 }
 
-async function fixture(t, channel = 'stable', extras = false) {
+async function fixture(t, channel = 'stable', extras = false, requireCli = false) {
   const path = await directory(t);
   const version = channel === 'stable' ? '1.2.3' : '1.2.3-preview.1';
   const tag = `v${version}`;
@@ -54,17 +54,18 @@ async function fixture(t, channel = 'stable', extras = false) {
   ];
   if (channel === 'stable') names.push(`hypercom_${version}_x64_en-US.msi`);
   if (extras) names.push(`hypercom_${version}_amd64.deb`, `hypercom-${version}-1.x86_64.rpm`);
+  if (requireCli) names.push(...requiredPlatforms.map((platform) => cliAssetName(version, platform)));
   const assets = [];
   for (const [index, name] of names.entries()) {
     const data = Buffer.from(`real signed fixture bytes: ${name}\n`);
-    const signature = signatureFor(data, index % 2 ? 'Ed' : 'ED');
+    const signature = signatureFor(data, index % 2 ? 'Ed' : 'ED', `timestamp:1700000000\tfile:${name}\tversion:${version}`);
     await writeFile(join(path, name), data);
     await writeFile(join(path, name + '.sig'), signature);
     for (const [assetName, size] of [[name, data.length], [name + '.sig', signature.length]]) {
       assets.push({ id: assets.length + 1, name: assetName, state: 'uploaded', size, browser_download_url: `https://github.com/example/hypercom/releases/download/${tag}/${assetName}` });
     }
   }
-  return { path, options: { channel, tag, repository: 'example/hypercom', pubkey, assets, notes: 'Current notes', publishedAt: '2026-01-01T00:00:00Z', readAsset: (asset) => readFile(join(path, asset.name)), binaryPath: async (asset) => join(path, asset.name) } };
+  return { path, options: { channel, tag, repository: 'example/hypercom', pubkey, assets, requireCli, notes: 'Current notes', publishedAt: '2026-01-01T00:00:00Z', readAsset: (asset) => readFile(join(path, asset.name)), binaryPath: async (asset) => join(path, asset.name) } };
 }
 
 test('strict channel tags reject mismatches and noncanonical versions', () => {
@@ -306,4 +307,42 @@ test('finalize refuses draft body drift before reading assets or mutating the re
     return true;
   });
   assert.deepEqual(requests, ['GET /repos/example/hypercom/releases/123']);
+});
+
+
+test('desktop matrix selects standalone CLI architectures and versioned asset names', () => {
+  const version = '1.2.3-preview.1';
+  assert.equal(cliAssetName(version, cliPlatform('win32', '--bundles nsis')), `hypercomctl-${version}-windows-x86_64.exe`);
+  assert.equal(cliAssetName(version, cliPlatform('linux', '')), `hypercomctl-${version}-linux-x86_64`);
+  assert.equal(cliPlatform('darwin', '--target x86_64-apple-darwin'), 'darwin-x86_64');
+  assert.equal(cliPlatform('darwin', '--target aarch64-apple-darwin'), 'darwin-aarch64');
+  assert.throws(() => cliPlatform('darwin', ''), /No CLI target/);
+  assert.throws(() => cliAssetName(version, 'unsupported'), /Unsupported CLI platform/);
+});
+
+test('tag source opts in to required CLI artifacts; older releases still verify', async (t) => {
+  const root = await source(t);
+  assert.equal((await preflight(root, 'stable', 'v1.2.3')).requireCli, false);
+  await mkdir(join(root, 'scripts'));
+  await writeFile(join(root, 'scripts', 'release-cli.mjs'), '');
+  assert.equal((await preflight(root, 'stable', 'v1.2.3')).requireCli, true);
+});
+
+test('CLI assets must be complete and signed, but never go into desktop latest.json', async (t) => {
+  for (const channel of ['stable', 'preview']) {
+    const { options, path } = await fixture(t, channel, false, true);
+    const name = cliAssetName(options.tag.slice(1), 'linux-x86_64');
+    const manifest = await buildManifest(options);
+    assert.ok(Object.values(manifest.platforms).every((entry) => !entry.url.includes('hypercomctl-')));
+    const without = (...names) => ({ ...options, assets: options.assets.filter((asset) => !names.includes(asset.name)) });
+    await assert.rejects(buildManifest(without(name, name + '.sig')), /Missing CLI asset: hypercomctl-/);
+    await assert.rejects(buildManifest(without(name + '.sig')), /Missing signature: hypercomctl-/);
+    const data = await readFile(join(path, name));
+    const signed = await readFile(join(path, name + '.sig'));
+    await writeFile(join(path, name + '.sig'), signatureFor(data, 'ED', `timestamp:1700000000\tfile:${name}\tversion:0.0.1`));
+    await assert.rejects(buildManifest(options), /CLI signature version does not match/);
+    await writeFile(join(path, name + '.sig'), signed);
+    await writeFile(join(path, name), 'tampered CLI');
+    await assert.rejects(buildManifest(options), /hypercomctl-.*: Minisign artifact signature verification failed/);
+  }
 });

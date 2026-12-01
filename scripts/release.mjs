@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildReleaseCli, cliAssetName, cliPlatform, signReleaseCli } from './release-cli.mjs';
 
 const integer = '(?:0|[1-9][0-9]*)';
 const core = `${integer}\\.${integer}\\.${integer}`;
@@ -21,6 +22,16 @@ function tomlValue(section, key) {
   const match = section.match(new RegExp(`^${key}\\s*=\\s*"([^"\\r\\n]+)"\\s*(?:#.*)?$`, 'm'));
   if (!match) throw new Error(`Missing literal TOML ${key}`);
   return match[1];
+}
+
+// Older tags may still be verified/recovered by this script. Opt in by
+// checking the tagged source, not by checking which assets happened to upload.
+async function requiresCliAssets(root) {
+  try { return (await stat(join(root, 'scripts', 'release-cli.mjs'))).isFile(); }
+  catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 export async function preflight(root, channel, tag) {
@@ -45,7 +56,7 @@ export async function preflight(root, channel, tag) {
   if (!heading || heading[1].trim() !== version) errors.push(`RELEASE_NOTES first section: ${heading?.[1]?.trim() ?? 'missing'} != ${version}`);
   if (errors.length) throw new Error(`Release preflight failed before mutation:\n${errors.join('\n')}`);
   const body = notes.slice(heading.index).split(/\n(?=# HyperCom v)/)[0].trim();
-  return { version, tag, channel, body, pubkey: config.plugins?.updater?.pubkey };
+  return { version, tag, channel, body, pubkey: config.plugins?.updater?.pubkey, requireCli: await requiresCliAssets(root) };
 }
 
 function decode64(value, label) {
@@ -58,7 +69,7 @@ function decode64(value, label) {
 // Tauri wraps the entire minisign public-key/signature text in base64. Verify
 // both the artifact signature and the trusted-comment signature, including ED
 // (BLAKE2b-512 prehashed) and legacy Ed signatures accepted by the updater.
-export async function verifySignature(path, encodedSignature, encodedPubkey) {
+export async function verifySignature(path, encodedSignature, encodedPubkey, expectedCli) {
   const keyLines = decode64(encodedPubkey, 'updater public key').toString('utf8').trim().split(/\r?\n/);
   const key = decode64(keyLines[1], 'minisign public key');
   if (key.length !== 42 || key.subarray(0, 2).toString() !== 'Ed') throw new Error('Unsupported minisign public key');
@@ -79,8 +90,15 @@ export async function verifySignature(path, encodedSignature, encodedPubkey) {
     message = await readFile(path);
   }
   if (!verify(null, message, publicKey, signature.subarray(10))) throw new Error('Minisign artifact signature verification failed');
-  const trusted = Buffer.from(lines[2].slice('trusted comment: '.length));
-  if (!verify(null, Buffer.concat([signature.subarray(10), trusted]), publicKey, globalSignature)) throw new Error('Minisign trusted-comment signature verification failed');
+  const comment = lines[2].slice('trusted comment: '.length);
+  if (!verify(null, Buffer.concat([signature.subarray(10), Buffer.from(comment)]), publicKey, globalSignature)) throw new Error('Minisign trusted-comment signature verification failed');
+  if (expectedCli) {
+    const fields = comment.split('\t');
+    for (const [name, value] of [['file', expectedCli.name], ['version', expectedCli.version]]) {
+      const matches = fields.filter((field) => field.startsWith(`${name}:`));
+      if (matches.length !== 1 || matches[0] !== `${name}:${value}`) throw new Error(`CLI signature ${name} does not match the release asset`);
+    }
+  }
 }
 
 export function assertRelease(release, channel, tag, draft) {
@@ -120,7 +138,7 @@ function assetKind(name) {
   return null;
 }
 
-export async function buildManifest({ channel, tag, repository, server = 'https://github.com', assets, pubkey, notes = '', readAsset, binaryPath, publishedAt, draft = false }) {
+export async function buildManifest({ channel, tag, repository, server = 'https://github.com', assets, pubkey, notes = '', readAsset, binaryPath, publishedAt, draft = false, requireCli = false }) {
   const version = versionForTag(channel, tag);
   const errors = [];
   const byName = new Map();
@@ -151,6 +169,16 @@ export async function buildManifest({ channel, tag, repository, server = 'https:
   const required = ['windows-x86_64-nsis', 'linux-x86_64-appimage', 'darwin-aarch64-app', 'darwin-x86_64-app'];
   if (channel === 'stable') required.push('windows-x86_64-msi');
   for (const key of required) if (!selected.has(key)) errors.push(`Missing installer asset: ${key}`);
+  const cli = new Map();
+  if (requireCli) {
+    for (const platform of requiredPlatforms) {
+      const name = cliAssetName(version, platform);
+      const asset = byName.get(name), signatureAsset = byName.get(`${name}.sig`);
+      if (!asset) errors.push(`Missing CLI asset: ${name}`);
+      if (!signatureAsset) errors.push(`Missing signature: ${name}.sig`);
+      if (asset && signatureAsset) cli.set(name, { asset, signatureAsset });
+    }
+  }
   if (errors.length) throw new Error(`Incomplete release ${tag}:\n${errors.join('\n')}`);
   const platforms = {};
   for (const [key, { asset, platform, installer, signatureAsset }] of selected) {
@@ -161,6 +189,11 @@ export async function buildManifest({ channel, tag, repository, server = 'https:
       platforms[key] = entry;
       if (['nsis', 'appimage', 'app'].includes(installer)) platforms[platform] = entry;
     } catch (error) { errors.push(`${key}: ${error.message}`); }
+  }
+  // CLI is downloaded explicitly, not installed by the desktop updater.
+  for (const [name, { asset, signatureAsset }] of cli) {
+    try { await verifySignature(await binaryPath(asset), (await readAsset(signatureAsset)).toString('utf8'), pubkey, { name, version }); }
+    catch (error) { errors.push(`${name}: ${error.message}`); }
   }
   if (errors.length) throw new Error(`Release signature gate failed:\n${errors.join('\n')}`);
   return { version, notes, pub_date: publishedAt ?? new Date().toISOString(), platforms };
@@ -209,7 +242,16 @@ async function output(key, value) {
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
 }
 
-async function remoteManifest(client, release, channel, tag, pubkey, directory) {
+async function uploadReleaseAsset(client, release, name, contentType, data) {
+  const upload = new URL(release.upload_url.split('{')[0]);
+  if (upload.protocol !== 'https:' || upload.hostname !== new URL(process.env.GITHUB_API_URL ?? 'https://api.github.com').hostname.replace(/^api\./, 'uploads.') || upload.pathname !== `/repos/${client.repository}/releases/${release.id}/assets`) throw new Error('Unexpected GitHub upload URL');
+  upload.searchParams.set('name', name);
+  const uploaded = await (await client.request(upload, { method: 'POST', headers: { 'Content-Type': contentType }, body: data })).json();
+  if (uploaded.name !== name || uploaded.state !== 'uploaded' || uploaded.size !== Buffer.byteLength(data)) throw new Error(`${name} upload incomplete; release must remain draft`);
+  return uploaded;
+}
+
+async function remoteManifest(client, release, channel, tag, { pubkey, requireCli }, directory) {
   const assets = await client.pages(`/releases/${release.id}/assets`);
   const paths = new Map();
   async function download(asset) {
@@ -224,7 +266,7 @@ async function remoteManifest(client, release, channel, tag, pubkey, directory) 
     return paths.get(asset.id);
   }
   const readAsset = async (asset) => readFile(await download(asset));
-  const manifest = await buildManifest({ channel, tag, repository: client.repository, server: process.env.GITHUB_SERVER_URL, assets, pubkey, notes: release.body ?? '', publishedAt: release.published_at ?? undefined, draft: release.draft, readAsset, binaryPath: download });
+  const manifest = await buildManifest({ channel, tag, repository: client.repository, server: process.env.GITHUB_SERVER_URL, assets, pubkey, requireCli, notes: release.body ?? '', publishedAt: release.published_at ?? undefined, draft: release.draft, readAsset, binaryPath: download });
   return { manifest, assets, readAsset };
 }
 
@@ -247,7 +289,36 @@ async function main() {
     console.log('Offline signature gate OK; generated latest.json (no GitHub calls)');
     return;
   }
+  if (command === 'build-cli') {
+    versionForTag(channel, tag);
+    buildReleaseCli(root, cliPlatform(process.platform, process.env.DESKTOP_BUILD_ARGS ?? ''));
+    return;
+  }
   const client = githubClient();
+  if (command === 'upload-cli') {
+    const info = await preflight(root, channel, tag);
+    if (!/^[1-9][0-9]*$/.test(argument ?? '')) throw new Error('CLI upload requires a draft release ID');
+    const platform = cliPlatform(process.platform, process.env.DESKTOP_BUILD_ARGS ?? '');
+    const directory = await mkdtemp(join(tmpdir(), 'hypercom-release-cli-'));
+    try {
+      const file = await signReleaseCli(root, directory, info.version, platform);
+      await verifySignature(file.path, file.signature.toString('utf8'), info.pubkey, { name: file.name, version: info.version });
+      const release = await client.json(`/releases/${argument}`);
+      assertRelease(release, channel, tag, true);
+      const content = await readFile(file.path);
+      // Reruns replace only this target's draft assets. Other matrix jobs own
+      // different names, and a partial upload fails the matrix/finalize gate.
+      for (const asset of await client.pages(`/releases/${release.id}/assets`)) {
+        if (asset.name === file.name || asset.name === `${file.name}.sig`) {
+          await client.request(`${client.base}/releases/assets/${asset.id}`, { method: 'DELETE' });
+        }
+      }
+      await uploadReleaseAsset(client, release, file.name, 'application/octet-stream', content);
+      await uploadReleaseAsset(client, release, `${file.name}.sig`, 'application/octet-stream', file.signature);
+      console.log(`Uploaded signed CLI: ${file.name}`);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    return;
+  }
   if (command === 'prepare') {
     const info = await preflight(root, channel, tag); // No mutation precedes this.
     const matches = (await client.pages('/releases')).filter((release) => release.tag_name === tag);
@@ -263,7 +334,7 @@ async function main() {
     console.log(`Prepared draft ${release.html_url}; never publish until finalize succeeds`);
     return;
   }
-  if (!['finalize', 'recover', 'verify'].includes(command)) throw new Error('Usage: node scripts/release.mjs preflight|prepare|finalize|recover|verify|local stable|preview vVERSION [releaseId|sourceRunId|metadata.json]');
+  if (!['finalize', 'recover', 'verify'].includes(command)) throw new Error('Usage: node scripts/release.mjs preflight|prepare|finalize|recover|verify|local|build-cli|upload-cli stable|preview vVERSION [releaseId|sourceRunId|metadata.json]');
   const finalizing = command === 'finalize' || command === 'recover';
   const statuses = { prepare: process.env.PREPARE_RESULT, matrix: process.env.MATRIX_RESULT };
   if (command === 'finalize' && (statuses.prepare !== 'success' || statuses.matrix !== 'success')) {
@@ -290,16 +361,19 @@ async function main() {
       : await client.json(`/releases/tags/${encodeURIComponent(tag)}`);
   }
   assertRelease(release, channel, tag, finalizing);
-  const info = finalizing ? await preflight(root, channel, tag) : { pubkey: JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8')).plugins.updater.pubkey };
+  const info = finalizing ? await preflight(root, channel, tag) : {
+    pubkey: JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8')).plugins.updater.pubkey,
+    requireCli: await requiresCliAssets(root),
+  };
   if (finalizing && release.body !== info.body) throw new Error('Draft release body differs from the triggering RELEASE_NOTES section; restore the notes before finalizing');
   const directory = await mkdtemp(join(tmpdir(), 'hypercom-release-'));
   try {
-    const { manifest, assets, readAsset } = await remoteManifest(client, release, channel, tag, info.pubkey, directory);
+    const { manifest, assets, readAsset } = await remoteManifest(client, release, channel, tag, info, directory);
     if (command === 'verify') {
       const asset = assets.find((item) => item.name === 'latest.json');
       if (!asset) throw new Error(`Missing latest.json on ${tag}`);
       verifyManifest(JSON.parse((await readAsset(asset)).toString('utf8')), manifest);
-      console.log(`Published release ${tag}: all installer signatures and manifest entries verified`);
+      console.log(`Published release ${tag}: all required signatures and manifest entries verified`);
       return;
     }
     // Verify the serialization before the single upload. No matrix writes this asset.
@@ -307,11 +381,7 @@ async function main() {
     verifyManifest(JSON.parse(data), manifest);
     assertRelease(await client.json(`/releases/${release.id}`), channel, tag, true);
     for (const asset of assets) if (asset.name === 'latest.json') await client.request(`${client.base}/releases/assets/${asset.id}`, { method: 'DELETE' });
-    const upload = new URL(release.upload_url.split('{')[0]);
-    if (upload.protocol !== 'https:' || upload.hostname !== new URL(process.env.GITHUB_API_URL ?? 'https://api.github.com').hostname.replace(/^api\./, 'uploads.') || upload.pathname !== `/repos/${client.repository}/releases/${release.id}/assets`) throw new Error('Unexpected GitHub upload URL');
-    upload.searchParams.set('name', 'latest.json');
-    const uploaded = await (await client.request(upload, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: data })).json();
-    if (uploaded.name !== 'latest.json' || uploaded.state !== 'uploaded' || uploaded.size !== Buffer.byteLength(data)) throw new Error('latest.json upload incomplete; release must remain draft');
+    const uploaded = await uploadReleaseAsset(client, release, 'latest.json', 'application/json', data);
     verifyManifest(JSON.parse((await readAsset(uploaded)).toString('utf8')), manifest);
     if (channel === 'preview') {
       assertRelease(await client.json(`/releases/${release.id}`), channel, tag, true);

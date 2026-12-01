@@ -2,7 +2,8 @@ name: 'ci'
 
 # 统一质量门：日常 CI 与发版流（publish.yml / publish-preview.yml）共用此工作流。
 # 日常触发 push / PR / 手动运行；发版流通过 workflow_call 在创建 draft 前调用同一套
-# tsc + vitest + release tests + production build + Rust test/clippy/release check + Playwright。
+# tsc + vitest + release tests + production build + Rust test/clippy/release check
+# + protocol/CLI tests + CLI release build + Playwright。
 # 这样 tag 发布不会绕过日常质量门，也不会维护两份容易漂移的检查清单。
 on:
   push:
@@ -89,7 +90,11 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: './src-tauri -> target'
+          # 三份独立的 Cargo.lock 分别对应各自的 target，避免缓存清理互相影响。
+          workspaces: |
+            ./src-tauri -> target
+            ./src-tauri/hypercom-protocol -> target
+            ./src-tauri/hypercomctl -> target
 
       # tauri-build 在 test profile 下仍会读 tauri.conf.json，前端依赖先就位
       - name: setup node
@@ -102,7 +107,7 @@ jobs:
         run: npm ci
 
       # --lib 在 Linux 上会执行 #[cfg(not(target_os = "windows"))] 的串口/TTY 测试，
-      # Windows 本地开发环境跑不到——把 Windows-only 之外的分支纳入回归是本 job 的目的。
+      # 与 Windows runner 的测试互补，覆盖平台专用分支。
       - name: cargo test
         run: cargo test --lib --manifest-path src-tauri/Cargo.toml
 
@@ -114,6 +119,16 @@ jobs:
       # 在 release profile 上过一遍类型检查。
       - name: cargo check (release)
         run: cargo check --release --lib --manifest-path src-tauri/Cargo.toml
+
+      # 根 crate 的测试只会编译协议依赖，不会运行其单测或 CLI 测试。
+      - name: protocol tests
+        run: npm run test:protocol -- --locked
+
+      - name: CLI tests
+        run: npm run test:cli -- --locked
+
+      - name: CLI release build
+        run: npm run build:cli -- --locked
 
   e2e:
     name: e2e (playwright chromium)

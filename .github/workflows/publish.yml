@@ -85,7 +85,9 @@ jobs:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: |
+            ./src-tauri -> target
+            ./src-tauri/hypercomctl -> target
       - name: install frontend dependencies
         run: npm ci
       - name: frontend checks (tsc + vitest)
@@ -95,6 +97,12 @@ jobs:
           npm run test:run
       - name: cargo test
         run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+      - name: Build standalone CLI/MCP
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          DESKTOP_BUILD_ARGS: ${{ matrix.args }}
+        run: node scripts/release.mjs build-cli stable "$RELEASE_TAG"
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -108,6 +116,16 @@ jobs:
           uploadUpdaterJson: false
           uploadUpdaterSignatures: true
           args: ${{ matrix.args }}
+      - name: Sign and upload CLI/MCP to the draft
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.releaseId }}
+          DESKTOP_BUILD_ARGS: ${{ matrix.args }}
+        run: node scripts/release.mjs upload-cli stable "$RELEASE_TAG" "$RELEASE_ID"
 
   finalize-release:
     name: verify signatures and write complete manifest (leave draft)
