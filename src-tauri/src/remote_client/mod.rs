@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use hypercom_protocol::{
     decode_sha256_pin, validate_remote_endpoint, ArtifactInfoDto, AsyncControlClient, EventPageDto,
@@ -104,7 +105,13 @@ struct RemoteHostView {
 }
 
 struct LiveHostEntry {
+    profile: RemoteProfile,
+    host_id: String,
     rpc_client: Arc<tokio::sync::Mutex<AsyncControlClient>>,
+    view_client: Arc<tokio::sync::Mutex<Option<AsyncControlClient>>>,
+    refresh_notify: Arc<Notify>,
+    refresh_requested: Arc<AtomicBool>,
+    fresh_opened_ports: Arc<Mutex<HashMap<String, u64>>>,
     stop_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -357,20 +364,43 @@ impl RemoteClientManager {
         emit_hosts_changed(&app);
 
         let (stop_tx, stop_rx) = watch::channel(false);
+        let host_id = rpc_client.host_id().to_owned();
         let rpc_client = Arc::new(tokio::sync::Mutex::new(rpc_client));
+        let view_client = Arc::new(tokio::sync::Mutex::new(None));
+        let refresh_notify = Arc::new(Notify::new());
+        let refresh_requested = Arc::new(AtomicBool::new(false));
+        let fresh_opened_ports = Arc::new(Mutex::new(HashMap::new()));
         let mgr = Arc::clone(self);
         let mut live = self.live.lock().await;
         let pid_task = profile_id.clone();
         let app_task = app.clone();
+        let refresh_task = Arc::clone(&refresh_notify);
+        let refresh_flag_task = Arc::clone(&refresh_requested);
+        let fresh_task = Arc::clone(&fresh_opened_ports);
         let task = tokio::spawn(async move {
-            mgr.run_sync_loop(pid_task, poll_client, initial_ports, app_task, stop_rx)
-                .await;
+            mgr.run_sync_loop(
+                pid_task,
+                poll_client,
+                initial_ports,
+                app_task,
+                stop_rx,
+                refresh_task,
+                refresh_flag_task,
+                fresh_task,
+            )
+            .await;
         });
 
         live.insert(
             profile_id.clone(),
             LiveHostEntry {
+                profile,
+                host_id,
                 rpc_client,
+                view_client,
+                refresh_notify,
+                refresh_requested,
+                fresh_opened_ports,
                 stop_tx,
                 task,
             },
@@ -568,15 +598,40 @@ impl RemoteClientManager {
         out
     }
 
-    pub async fn forward_command(
+    async fn ensure_rpc_connected(
+        client: &mut AsyncControlClient,
+        profile: &RemoteProfile,
+        expected_host_id: &str,
+    ) -> Result<(), HostError> {
+        if client.is_connected() {
+            return Ok(());
+        }
+        let fresh = AsyncControlClient::connect_remote(profile).await?;
+        if fresh.host_id() != expected_host_id {
+            return Err(HostError::new(
+                "host_unavailable",
+                "remote host restarted; reconnect explicitly",
+            ));
+        }
+        *client = fresh;
+        Ok(())
+    }
+
+    async fn call_host_value(
         &self,
         profile_id: &str,
         cmd: ControlCommand,
     ) -> Result<serde_json::Value, HostError> {
-        let rpc = {
+        let (rpc, profile, expected_host_id) = {
             let live = self.live.lock().await;
             live.get(profile_id)
-                .map(|entry| Arc::clone(&entry.rpc_client))
+                .map(|entry| {
+                    (
+                        Arc::clone(&entry.rpc_client),
+                        entry.profile.clone(),
+                        entry.host_id.clone(),
+                    )
+                })
                 .ok_or_else(|| {
                     HostError::new(
                         "remote_not_connected",
@@ -585,7 +640,64 @@ impl RemoteClientManager {
                 })?
         };
         let mut client = rpc.lock().await;
+        Self::ensure_rpc_connected(&mut client, &profile, &expected_host_id).await?;
         client.call(cmd).await
+    }
+
+    async fn call_view_value(
+        &self,
+        profile_id: &str,
+        cmd: ControlCommand,
+        allow_connect: bool,
+    ) -> Result<serde_json::Value, HostError> {
+        let (view_rpc, profile, expected_host_id) = {
+            let live = self.live.lock().await;
+            live.get(profile_id)
+                .map(|entry| {
+                    (
+                        Arc::clone(&entry.view_client),
+                        entry.profile.clone(),
+                        entry.host_id.clone(),
+                    )
+                })
+                .ok_or_else(|| {
+                    HostError::new(
+                        "remote_not_connected",
+                        format!("remote host '{profile_id}' is not connected"),
+                    )
+                })?
+        };
+        let mut guard = view_rpc.lock().await;
+        let needs_connect = guard.as_ref().is_none_or(|c| !c.is_connected());
+        if needs_connect {
+            if !allow_connect {
+                return Err(HostError::new(
+                    "host_unavailable",
+                    "remote plugin view channel disconnected; reopen the view",
+                ));
+            }
+            let fresh = AsyncControlClient::connect_remote(&profile).await?;
+            if fresh.host_id() != expected_host_id {
+                return Err(HostError::new(
+                    "host_unavailable",
+                    "remote host restarted; reconnect explicitly",
+                ));
+            }
+            *guard = Some(fresh);
+        }
+        guard
+            .as_mut()
+            .expect("view client initialized above")
+            .call(cmd)
+            .await
+    }
+
+    pub async fn forward_command(
+        &self,
+        profile_id: &str,
+        cmd: ControlCommand,
+    ) -> Result<serde_json::Value, HostError> {
+        self.call_host_value(profile_id, cmd).await
     }
 
     pub async fn open_port(
@@ -615,7 +727,11 @@ impl RemoteClientManager {
                 },
             )
             .await?;
+        let opened_id = snapshot.id.clone();
+        let opened_gen = snapshot.generation;
         self.apply_port_snapshot(profile_id, snapshot, app);
+        self.mark_fresh_opened_port(profile_id, opened_id, opened_gen)
+            .await;
         Ok(())
     }
 
@@ -636,6 +752,7 @@ impl RemoteClientManager {
             )
             .await?;
         self.apply_port_snapshot(profile_id, snapshot, app);
+        self.notify_ports_refresh(profile_id).await;
         Ok(())
     }
 
@@ -736,8 +853,41 @@ impl RemoteClientManager {
                 },
             )
             .await?;
+        let opened_id = snapshot.id.clone();
+        let opened_gen = snapshot.generation;
         self.apply_port_snapshot(profile_id, snapshot, app);
+        self.mark_fresh_opened_port(profile_id, opened_id, opened_gen)
+            .await;
         Ok(())
+    }
+
+    async fn mark_fresh_opened_port(&self, profile_id: &str, port_id: String, generation: u64) {
+        let notify = {
+            let live = self.live.lock().await;
+            live.get(profile_id).map(|entry| {
+                if let Ok(mut fresh) = entry.fresh_opened_ports.lock() {
+                    fresh.insert(port_id, generation);
+                }
+                entry.refresh_requested.store(true, Ordering::Release);
+                Arc::clone(&entry.refresh_notify)
+            })
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    async fn notify_ports_refresh(&self, profile_id: &str) {
+        let notify = {
+            let live = self.live.lock().await;
+            live.get(profile_id).map(|entry| {
+                entry.refresh_requested.store(true, Ordering::Release);
+                Arc::clone(&entry.refresh_notify)
+            })
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 
     pub async fn reclaim_loan(
@@ -867,7 +1017,7 @@ impl RemoteClientManager {
             },
             None => None,
         };
-        self.call_typed(
+        self.call_view_typed(
             profile_id,
             ControlCommand::OpenRemotePluginView {
                 plugin_id,
@@ -875,6 +1025,7 @@ impl RemoteClientManager {
                 bound_port_id: normalized_port,
                 params,
             },
+            true,
         )
         .await
     }
@@ -886,15 +1037,17 @@ impl RemoteClientManager {
         kind: String,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, CommandError> {
-        self.call_value(
+        self.call_view_value(
             profile_id,
             ControlCommand::SendRemotePluginViewInput {
                 remote_instance_id,
                 kind,
                 payload,
             },
+            false,
         )
         .await
+        .map_err(map_host_error)
     }
 
     pub async fn poll_remote_plugin_view_events(
@@ -904,13 +1057,14 @@ impl RemoteClientManager {
         after_seq: Option<u64>,
         wait_ms: u64,
     ) -> Result<RemoteViewEventPageDto, CommandError> {
-        self.call_typed(
+        self.call_view_typed(
             profile_id,
             ControlCommand::PollRemotePluginViewEvents {
                 remote_instance_id,
                 after_seq,
                 wait_ms,
             },
+            false,
         )
         .await
     }
@@ -921,11 +1075,13 @@ impl RemoteClientManager {
         remote_instance_id: String,
     ) -> Result<(), CommandError> {
         let _ = self
-            .call_value(
+            .call_view_value(
                 profile_id,
                 ControlCommand::CloseRemotePluginView { remote_instance_id },
+                false,
             )
-            .await?;
+            .await
+            .map_err(map_host_error)?;
         Ok(())
     }
 
@@ -1044,16 +1200,9 @@ impl RemoteClientManager {
         profile_id: &str,
         cmd: ControlCommand,
     ) -> Result<serde_json::Value, CommandError> {
-        let rpc = {
-            let live = self.live.lock().await;
-            live.get(profile_id)
-                .map(|entry| Arc::clone(&entry.rpc_client))
-                .ok_or_else(|| {
-                    CommandError::Serial(format!("Remote host '{profile_id}' is not connected"))
-                })?
-        };
-        let mut client = rpc.lock().await;
-        client.call(cmd).await.map_err(map_host_error)
+        self.call_host_value(profile_id, cmd)
+            .await
+            .map_err(map_host_error)
     }
 
     async fn call_typed<T: serde::de::DeserializeOwned>(
@@ -1061,16 +1210,25 @@ impl RemoteClientManager {
         profile_id: &str,
         cmd: ControlCommand,
     ) -> Result<T, CommandError> {
-        let rpc = {
-            let live = self.live.lock().await;
-            live.get(profile_id)
-                .map(|entry| Arc::clone(&entry.rpc_client))
-                .ok_or_else(|| {
-                    CommandError::Serial(format!("Remote host '{profile_id}' is not connected"))
-                })?
-        };
-        let mut client = rpc.lock().await;
-        client.call_typed(cmd).await.map_err(map_host_error)
+        let value = self.call_value(profile_id, cmd).await?;
+        serde_json::from_value(value).map_err(|err| {
+            CommandError::Serial(format!("Unexpected remote host response shape: {err}"))
+        })
+    }
+
+    async fn call_view_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        profile_id: &str,
+        cmd: ControlCommand,
+        allow_connect: bool,
+    ) -> Result<T, CommandError> {
+        let value = self
+            .call_view_value(profile_id, cmd, allow_connect)
+            .await
+            .map_err(map_host_error)?;
+        serde_json::from_value(value).map_err(|err| {
+            CommandError::Serial(format!("Unexpected remote host response shape: {err}"))
+        })
     }
 
     async fn summary_for_profile(
@@ -1144,6 +1302,7 @@ impl RemoteClientManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_sync_loop(
         self: Arc<Self>,
         profile_id: String,
@@ -1151,6 +1310,9 @@ impl RemoteClientManager {
         mut cached_ports: Vec<PortSnapshotDto>,
         app: AppHandle,
         mut stop_rx: watch::Receiver<bool>,
+        refresh_notify: Arc<Notify>,
+        refresh_requested: Arc<AtomicBool>,
+        fresh_opened_ports: Arc<Mutex<HashMap<String, u64>>>,
     ) {
         let host_id = poll_client.host_id().to_owned();
         let mut last_seqs = self.cursors.lock().ok().map(|mut cursors| {
@@ -1167,7 +1329,9 @@ impl RemoteClientManager {
                 break;
             }
 
-            if last_ports_refresh.elapsed() >= PORTS_REFRESH_INTERVAL {
+            if refresh_requested.swap(false, Ordering::AcqRel)
+                || last_ports_refresh.elapsed() >= PORTS_REFRESH_INTERVAL
+            {
                 let ports_res: Result<Vec<PortSnapshotDto>, HostError> = tokio::select! {
                     res = poll_client.call_typed(ControlCommand::Ports) => res,
                     _ = stop_rx.changed() => break 'sync,
@@ -1206,6 +1370,9 @@ impl RemoteClientManager {
                 let remaining = PORTS_REFRESH_INTERVAL.saturating_sub(last_ports_refresh.elapsed());
                 tokio::select! {
                     _ = tokio::time::sleep(remaining.min(Duration::from_millis(500))) => {}
+                    _ = refresh_notify.notified() => {
+                        refresh_requested.store(true, Ordering::Release);
+                    }
                     _ = stop_rx.changed() => break 'sync,
                 }
                 continue;
@@ -1216,12 +1383,26 @@ impl RemoteClientManager {
                 if *stop_rx.borrow() {
                     break 'sync;
                 }
+                let fresh_opened_gen = fresh_opened_ports
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&remote_port_id));
                 let cmd = if let Some(&after_seq) = last_seqs.get(&remote_port_id) {
                     ControlCommand::PollEvents {
                         port_id: remote_port_id.clone(),
                         after_seq: Some(after_seq),
                         recent: None,
                         wait_ms: per_port_wait,
+                        limit: Some(256),
+                    }
+                } else if fresh_opened_gen.is_some() {
+                    // This workbench just opened the port; drain from sequence 0 and filter
+                    // to the newly opened generation so early boot RX is never skipped.
+                    ControlCommand::PollEvents {
+                        port_id: remote_port_id.clone(),
+                        after_seq: Some(0),
+                        recent: None,
+                        wait_ms: 0,
                         limit: Some(256),
                     }
                 } else {
@@ -1251,7 +1432,15 @@ impl RemoteClientManager {
                                 saved.ports.insert(remote_port_id.clone(), (page.generation, page.next_seq));
                             }
                         }
-                        if !first_attach {
+                        if first_attach {
+                            if let Some(opened_gen) = fresh_opened_gen {
+                                for ev in page.events {
+                                    if is_historical_stream_event(&ev, opened_gen) {
+                                        translate_and_emit_event(&app, &profile_id, ev);
+                                    }
+                                }
+                            }
+                        } else {
                             if page.gap {
                                 log::warn!("Remote serial event history gap for {profile_id}/{remote_port_id}");
                                 if let Ok(port_id) = PortRef::format_remote(&profile_id, &remote_port_id) {

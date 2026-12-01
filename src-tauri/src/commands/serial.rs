@@ -579,6 +579,15 @@ pub async fn send_file(
         .serial_work
         .admit()
         .ok_or_else(|| CommandError::Serial("Serial work is shutting down".into()))?;
+    if matches!(
+        hypercom_protocol::PortRef::parse(&args.port_id)
+            .map_err(|err| CommandError::Serial(err.to_string()))?,
+        hypercom_protocol::PortRef::Remote { .. }
+    ) {
+        return Err(CommandError::Serial(
+            "Local file sending is not supported on remote ports".into(),
+        ));
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     register_file_send(
         &state.file_send_cancel,
@@ -1013,6 +1022,15 @@ pub async fn run_port_tool(
         .serial_work
         .admit()
         .ok_or_else(|| CommandError::Serial("Serial work is shutting down".into()))?;
+    if matches!(
+        hypercom_protocol::PortRef::parse(&args.port_id)
+            .map_err(|err| CommandError::Serial(err.to_string()))?,
+        hypercom_protocol::PortRef::Remote { .. }
+    ) {
+        return Err(CommandError::Serial(
+            "External port tools are not supported on remote ports".into(),
+        ));
+    }
     // Only a persisted tool configuration may be executed. Without this an
     // XSS/compromised renderer could use this command as an arbitrary shell.
     let configured = {
