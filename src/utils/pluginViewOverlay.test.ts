@@ -7,19 +7,27 @@ vi.mock('./pluginViewRuntime', () => ({ suppressPluginViews: suppress }));
 // a static import would keep the previous case's rejected pending promise.
 
 let listeners: Map<string, () => void>;
+let windowListeners: Map<string, () => void>;
 let hidden: boolean;
+class FakeElement {}
 
 beforeEach(() => {
   vi.resetModules();
   suppress.mockReset().mockResolvedValue(undefined);
   hidden = false;
   listeners = new Map();
+  windowListeners = new Map();
+  vi.stubGlobal('Element', FakeElement);
   vi.stubGlobal('document', {
     get hidden() { return hidden; },
     body: {},
     querySelectorAll: () => [],
     addEventListener: (type: string, callback: () => void) => { listeners.set(type, callback); },
     removeEventListener: (type: string) => { listeners.delete(type); },
+  });
+  vi.stubGlobal('window', {
+    addEventListener: (type: string, callback: () => void) => { windowListeners.set(type, callback); },
+    removeEventListener: (type: string) => { windowListeners.delete(type); },
   });
   vi.stubGlobal('MutationObserver', class {
     constructor(_callback: () => void) {}
@@ -76,5 +84,35 @@ describe('overlay suppression rejection consumers', () => {
     expect(suppress).toHaveBeenLastCalledWith(false, [moved]);
     nested.release();
     expect(suppress).toHaveBeenLastCalledWith(false, []);
+  });
+
+  it('clears active drag suppression on window blur or document hide', async () => {
+    const { startPluginViewOverlayGuard } = await import('./pluginViewOverlay');
+    const stop = startPluginViewOverlayGuard();
+    try {
+      const target = Object.assign(new FakeElement(), { closest: () => ({}) });
+      const pointerdown = listeners.get('pointerdown')! as (event: PointerEvent) => void;
+      pointerdown({ button: 0, target } as unknown as PointerEvent);
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(true, []);
+
+      windowListeners.get('blur')!();
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(false, []);
+
+      pointerdown({ button: 0, target } as unknown as PointerEvent);
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(true, []);
+
+      hidden = true;
+      listeners.get('visibilitychange')!();
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(true, []);
+
+      hidden = false;
+      listeners.get('visibilitychange')!();
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(false, []);
+    } finally { stop(); }
   });
 });

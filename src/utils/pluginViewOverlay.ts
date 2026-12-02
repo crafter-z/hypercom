@@ -72,16 +72,21 @@ export function startPluginViewOverlayGuard(): () => void {
     }
   };
   const up = () => { dragActive = false; updateObservedOverlay(); };
-  const visibility = () => { updateObservedOverlay(); };
+  const visibility = () => {
+    if (document.hidden) dragActive = false;
+    updateObservedOverlay();
+  };
   document.addEventListener('pointerdown', down, true);
   document.addEventListener('pointerup', up, true);
   document.addEventListener('pointercancel', up, true);
+  window.addEventListener('blur', up);
   document.addEventListener('visibilitychange', visibility);
   refresh();
   const lifetime = ++sequence;
   return () => {
     observer.disconnect(); document.removeEventListener('pointerdown', down, true);
     document.removeEventListener('pointerup', up, true); document.removeEventListener('pointercancel', up, true);
+    window.removeEventListener('blur', up);
     document.removeEventListener('visibilitychange', visibility);
     if (sequence === lifetime) { overlayCount = 0; dragActive = false; observedLayout = ''; }
   };

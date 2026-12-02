@@ -14,7 +14,7 @@ use webview2_com::{
     StateChangedEventHandler,
 };
 use tauri_plugin_shell::ShellExt;
-use windows::{core::{w, Error, HSTRING, Interface, PCWSTR, PWSTR}, Win32::{Foundation::HWND, Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, RGN_ERROR, SetWindowRgn}, System::Com::CoTaskMemFree, UI::{Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SetWindowPos, ShowWindow, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS}}}};
+use windows::{core::{w, Error, HSTRING, Interface, PCWSTR, PWSTR}, Win32::{Foundation::HWND, Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, RGN_ERROR, SetWindowRgn}, System::Com::CoTaskMemFree, UI::{Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS}}}};
 use wry::{raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle}, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use super::{resources::{Resource, ResourceContents}, OcclusionRect, Rect, Session};
 #[path = "resource_response.rs"]
@@ -56,8 +56,10 @@ impl ViewParent {
         }.map_err(|e| e.to_string())?;
         Ok(Self(hwnd))
     }
-    fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32) -> Result<(), String> {
-        unsafe { SetWindowPos(self.0, Some(HWND_TOP), x, y, width, height, SWP_NOACTIVATE) }
+    fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32, bring_to_top: bool) -> Result<(), String> {
+        let flags = if bring_to_top { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
+        let insert_after = bring_to_top.then_some(HWND_TOP);
+        unsafe { SetWindowPos(self.0, insert_after, x, y, width, height, flags) }
             .map_err(|e| e.to_string())
     }
     fn set_visible(&self, visible: bool) {
@@ -620,6 +622,92 @@ fn apply_occlusions(hwnd: HWND, occlusions: Option<&[OcclusionRect]>, factor: f6
     Ok(())
 }
 
+fn ensure_sibling_clipsiblings(host: HWND, own_child: HWND) {
+    unsafe {
+        let mut child = GetWindow(host, GW_CHILD).ok();
+        while let Some(hwnd) = child {
+            if !hwnd.0.is_null() && hwnd != own_child {
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                let child_bit = WS_CHILD.0 as i32;
+                let clip_bit = WS_CLIPSIBLINGS.0 as i32;
+                if (style & child_bit) != 0 && (style & clip_bit) == 0 {
+                    SetWindowLongW(hwnd, GWL_STYLE, style | clip_bit);
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            child = GetWindow(hwnd, GW_HWNDNEXT).ok();
+        }
+    }
+}
+
+fn sync_child_bounds(parent: HWND, width: i32, height: i32) {
+    unsafe {
+        let mut child = GetWindow(parent, GW_CHILD).ok();
+        while let Some(hwnd) = child {
+            if !hwnd.0.is_null() {
+                let _ = SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            child = GetWindow(hwnd, GW_HWNDNEXT).ok();
+        }
+    }
+}
+
+struct LayoutTarget {
+    host: HWND,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    zoom_percent: f64,
+    visible: bool,
+}
+
+fn apply_control_layout(
+    parent: &ViewParent,
+    webview: &WebView,
+    target: LayoutTarget,
+    occlusions: Option<&[OcclusionRect]>,
+    factor: f64,
+) -> Result<(), String> {
+    let has_area = target.width > 0 && target.height > 0;
+    let should_show = target.visible && has_area;
+    if !should_show {
+        // Hide the WebView2 controller before its parent HWND so the transition is clean,
+        // and preserve non-empty bounds so transient 0x0 cleanups do not collapse the surface.
+        webview.set_visible(false).map_err(|e| e.to_string())?;
+        parent.set_visible(false);
+        if !has_area {
+            return Ok(());
+        }
+        parent.set_bounds(target.origin_x, target.origin_y, target.width, target.height, false)?;
+        webview.set_bounds(wry::Rect {
+            position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+            size: wry::dpi::PhysicalSize::new(target.width as u32, target.height as u32).into(),
+        }).map_err(|e| e.to_string())?;
+        sync_child_bounds(parent.0, target.width, target.height);
+        unsafe { webview.controller().NotifyParentWindowPositionChanged() }.map_err(|e| e.to_string())?;
+        webview.zoom(target.zoom_percent / 100.0).map_err(|e| e.to_string())?;
+        apply_occlusions(parent.0, occlusions, factor, target.origin_x, target.origin_y, target.width, target.height)?;
+        return Ok(());
+    }
+
+    ensure_sibling_clipsiblings(target.host, parent.0);
+    parent.set_bounds(target.origin_x, target.origin_y, target.width, target.height, true)?;
+    webview.set_bounds(wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: wry::dpi::PhysicalSize::new(target.width as u32, target.height as u32).into(),
+    }).map_err(|e| e.to_string())?;
+    sync_child_bounds(parent.0, target.width, target.height);
+    unsafe { webview.controller().NotifyParentWindowPositionChanged() }.map_err(|e| e.to_string())?;
+    webview.zoom(target.zoom_percent / 100.0).map_err(|e| e.to_string())?;
+    apply_occlusions(parent.0, occlusions, factor, target.origin_x, target.origin_y, target.width, target.height)?;
+    // ViewParent must become visible before WebView2 SetIsVisible(true), otherwise
+    // IsWindowVisible(webview_hwnd) is still false when the compositor resumes presentation.
+    parent.set_visible(true);
+    webview.set_visible(true).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn update(window: &tauri::Window, id: &str, rect: Rect, occlusions: Option<Vec<OcclusionRect>>, visible: bool, revision: u64) -> Result<(), String> {
     CONTROLS.with(|controls| {
         let mut controls = controls.borrow_mut();
@@ -627,6 +715,7 @@ pub fn update(window: &tauri::Window, id: &str, rect: Rect, occlusions: Option<V
         if !control.session.alive.load(Ordering::Acquire) { return Err("视图已退休".into()); }
         if control.revision.is_some_and(|last| revision <= last) { return Ok(()); }
         control.revision = Some(revision);
+        let host = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
         let dpi = window.scale_factor().map_err(|e| e.to_string())?;
         let size = window.inner_size().map_err(|e| e.to_string())?;
         let factor = dpi * rect.zoom_percent / 100.0;
@@ -638,17 +727,14 @@ pub fn update(window: &tauri::Window, id: &str, rect: Rect, occlusions: Option<V
         let height = (bottom - top).round() as i32;
         let origin_x = left.round() as i32;
         let origin_y = top.round() as i32;
-        control.parent.set_bounds(origin_x, origin_y, width, height)?;
-        control.webview.set_bounds(wry::Rect {
-            position: wry::dpi::PhysicalPosition::new(0, 0).into(),
-            size: wry::dpi::PhysicalSize::new(width as u32, height as u32).into(),
-        }).map_err(|e| e.to_string())?;
-        control.webview.zoom(rect.zoom_percent / 100.0).map_err(|e| e.to_string())?;
-        apply_occlusions(control.parent.0, occlusions.as_deref(), factor, origin_x, origin_y, width, height)?;
-        let visible = visible && width > 0 && height > 0 && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
-        control.webview.set_visible(visible).map_err(|e| e.to_string())?;
-        control.parent.set_visible(visible);
-        Ok(())
+        let host_visible = visible && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+        apply_control_layout(
+            &control.parent,
+            &control.webview,
+            LayoutTarget { host, origin_x, origin_y, width, height, zoom_percent: rect.zoom_percent, visible: host_visible },
+            occlusions.as_deref(),
+            factor,
+        )
     })
 }
 pub fn send(id: &str, source: &str) -> Result<(), String> {
@@ -775,5 +861,72 @@ mod tests {
         assert!(!is_same_document_navigation(&format!("{page}?a=1"), &format!("{page}?a=2#x")));
         assert!(!is_same_document_navigation(&page, "https://example.com/ui/page.html#x"));
         assert!(!is_same_document_navigation("not a url", &format!("{page}#x")));
+    }
+
+    #[test]
+    #[ignore = "requires the native Windows WebView2 runtime"]
+    fn restoring_plugin_child_shows_parent_keeps_bounds_and_clips_siblings() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, IsWindowVisible, GWL_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE};
+        let directory = EphemeralDirectory(std::env::temp_dir().join(format!("hypercom-visibility-test-{}", uuid::Uuid::new_v4())));
+        let mut context = WebContext::new(Some(directory.0.clone()));
+        let host = ViewParent(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 900, 700, None, None, None, None,
+            ).unwrap()
+        });
+        let main_sibling = ViewParent(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_VISIBLE, 0, 0, 900, 700, Some(host.0), None, None, None,
+            ).unwrap()
+        });
+        let parent = ViewParent::new(host.0).unwrap();
+        let child = WebViewBuilder::new_with_web_context(&mut context).with_visible(false).build_as_child(&parent).unwrap();
+        super::apply_control_layout(
+            &parent, &child,
+            super::LayoutTarget { host: host.0, origin_x: 40, origin_y: 50, width: 640, height: 480, zoom_percent: 100.0, visible: true },
+            None, 1.0,
+        ).unwrap();
+        unsafe {
+            assert!(IsWindowVisible(parent.0).as_bool());
+            let mut webview_visible = windows::core::BOOL(0);
+            child.controller().IsVisible(&mut webview_visible).unwrap();
+            assert!(webview_visible.as_bool());
+            let mut bounds = RECT::default();
+            child.controller().Bounds(&mut bounds).unwrap();
+            assert_eq!((bounds.left, bounds.top, bounds.right, bounds.bottom), (0, 0, 640, 480));
+            let sibling_style = GetWindowLongW(main_sibling.0, GWL_STYLE);
+            assert_ne!(sibling_style & WS_CLIPSIBLINGS.0 as i32, 0);
+        }
+        // Switching to a terminal tab emits a 0x0 cleanup update with visible=false.
+        super::apply_control_layout(
+            &parent, &child,
+            super::LayoutTarget { host: host.0, origin_x: 0, origin_y: 0, width: 0, height: 0, zoom_percent: 100.0, visible: false },
+            None, 1.0,
+        ).unwrap();
+        unsafe {
+            assert!(!IsWindowVisible(parent.0).as_bool());
+            let mut webview_visible = windows::core::BOOL(1);
+            child.controller().IsVisible(&mut webview_visible).unwrap();
+            assert!(!webview_visible.as_bool());
+            let mut bounds = RECT::default();
+            child.controller().Bounds(&mut bounds).unwrap();
+            assert_eq!((bounds.left, bounds.top, bounds.right, bounds.bottom), (0, 0, 640, 480));
+        }
+        super::apply_control_layout(
+            &parent, &child,
+            super::LayoutTarget { host: host.0, origin_x: 40, origin_y: 50, width: 640, height: 480, zoom_percent: 100.0, visible: true },
+            None, 1.0,
+        ).unwrap();
+        unsafe {
+            assert!(IsWindowVisible(parent.0).as_bool());
+            let mut webview_visible = windows::core::BOOL(0);
+            child.controller().IsVisible(&mut webview_visible).unwrap();
+            assert!(webview_visible.as_bool());
+            let mut bounds = RECT::default();
+            child.controller().Bounds(&mut bounds).unwrap();
+            assert_eq!((bounds.left, bounds.top, bounds.right, bounds.bottom), (0, 0, 640, 480));
+        }
     }
 }

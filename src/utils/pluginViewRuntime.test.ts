@@ -332,6 +332,69 @@ describe('native view lifecycle handshakes', () => {
     } finally { await suppressPluginViews(false); stop(); }
   });
 
+  it('restores visibility and retained state when switching hidden -> visible and across suppressed reload', async () => {
+    enableWorker();
+    let nativeMessage!: (message: PluginNativeMessage) => void;
+    vi.mocked(pluginViewService.onMessage).mockImplementationOnce(async callback => { nativeMessage = callback; return () => {}; });
+    const stop = startPluginViewRuntime();
+    try {
+      const tabId = openPluginTabForUser({ pluginId: plugin.id, installGeneration: plugin.installGeneration, viewId: 'tool' }, null);
+      await settle();
+      const firstId = getPluginViewState(tabId).instanceId!;
+      nativeMessage({ instanceId: firstId, type: 'ready', documentId: 'doc-1' });
+      markPluginViewWorkerReady(plugin.id, firstId);
+      await settle();
+
+      const rect = { x: 24, y: 80, width: 640, height: 480, zoomPercent: 100 };
+      placePluginView(tabId, rect, true);
+      await settle();
+      await executePluginViewApi(plugin.id, 'view.publish', { instanceId: firstId, snapshot: { count: 7 } }, plugin.manifest);
+      await vi.advanceTimersByTimeAsync(40);
+      await settle();
+      const sentState = vi.mocked(pluginViewService.send).mock.calls.find(call => (call[1] as { type?: string }).type === 'state')?.[1] as { revision: number } | undefined;
+      expect(sentState).toBeTruthy();
+      nativeMessage({ instanceId: firstId, type: 'ack', documentId: 'doc-1', revision: sentState!.revision });
+      await settle();
+
+      placePluginView(tabId, { x: 0, y: 0, width: 0, height: 0, zoomPercent: 100 }, false);
+      await settle();
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[2]).toBe(false);
+
+      const sendCountBeforeReturn = vi.mocked(pluginViewService.send).mock.calls.length;
+      placePluginView(tabId, rect, true);
+      await vi.advanceTimersByTimeAsync(40);
+      await settle();
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[2]).toBe(true);
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[1]).toEqual(rect);
+      const replayedState = vi.mocked(pluginViewService.send).mock.calls.slice(sendCountBeforeReturn)
+        .find(call => (call[1] as { type?: string }).type === 'state')?.[1] as { snapshot?: unknown } | undefined;
+      expect(replayedState?.snapshot).toEqual({ count: 7 });
+
+      await suppressPluginViews(true);
+      const { reloadPluginViews } = await import('./pluginViewRuntime');
+      reloadPluginViews(plugin.id);
+      await settle();
+      const secondId = getPluginViewState(tabId).instanceId!;
+      expect(secondId).not.toBe(firstId);
+      // PluginViewSurface's layout effect re-runs for the new instanceId.
+      placePluginView(tabId, rect, true);
+      nativeMessage({ instanceId: secondId, type: 'ready', documentId: 'doc-2' });
+      markPluginViewWorkerReady(plugin.id, secondId);
+      await settle();
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[0]).toBe(secondId);
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[2]).toBe(false);
+
+      await suppressPluginViews(false);
+      await settle();
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[0]).toBe(secondId);
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[1]).toEqual(rect);
+      expect(vi.mocked(pluginViewService.update).mock.lastCall?.[2]).toBe(true);
+    } finally {
+      await suppressPluginViews(false);
+      stop();
+    }
+  });
+
   it.each(['revoke', 'close', 'worker'])('blocks a queued bound send after %s before serial I/O', async transition => {
     enableWorker();
     const grants = [...plugin.grantedPermissions, 'serial:send'];
