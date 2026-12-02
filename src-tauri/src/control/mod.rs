@@ -372,18 +372,53 @@ impl ControlHub {
         desired_endpoint: Option<String>,
     ) -> Result<Arc<Authority>, HostError> {
         let _io_guard = self.authority_io.lock().await;
-        {
-            let guard = self
-                .authority_cache
-                .lock()
-                .map_err(|_| HostError::new("host_unavailable", "authority cache poisoned"))?;
-            if let Some(auth) = guard.as_ref() {
-                match &desired_endpoint {
-                    None => return Ok(Arc::clone(auth)),
-                    Some(ep) if auth.endpoint() == ep => return Ok(Arc::clone(auth)),
-                    Some(_) => {}
-                }
-            }
+        self.open_authority_locked(desired_endpoint).await
+    }
+
+    async fn get_existing_authority(&self) -> Result<Option<Arc<Authority>>, HostError> {
+        let _io_guard = self.authority_io.lock().await;
+        if let Some(auth) = self.cached_authority(None)? {
+            return Ok(Some(auth));
+        }
+        let state_dir = self.state_dir.clone();
+        let exists = tokio::task::spawn_blocking(move || authority_files_exist(&state_dir))
+            .await
+            .map_err(|err| {
+                HostError::new("host_unavailable", format!("authority probe panicked: {err}"))
+            })?
+            .map_err(|err| {
+                HostError::new(
+                    "host_unavailable",
+                    format!("failed to open host authority: {err}"),
+                )
+            })?;
+        if !exists {
+            return Ok(None);
+        }
+        self.open_authority_locked(None).await.map(Some)
+    }
+
+    fn cached_authority(
+        &self,
+        desired_endpoint: Option<&str>,
+    ) -> Result<Option<Arc<Authority>>, HostError> {
+        let guard = self
+            .authority_cache
+            .lock()
+            .map_err(|_| HostError::new("host_unavailable", "authority cache poisoned"))?;
+        Ok(guard.as_ref().and_then(|auth| match desired_endpoint {
+            None => Some(Arc::clone(auth)),
+            Some(ep) if auth.endpoint() == ep => Some(Arc::clone(auth)),
+            Some(_) => None,
+        }))
+    }
+
+    async fn open_authority_locked(
+        &self,
+        desired_endpoint: Option<String>,
+    ) -> Result<Arc<Authority>, HostError> {
+        if let Some(auth) = self.cached_authority(desired_endpoint.as_deref())? {
+            return Ok(auth);
         }
         if desired_endpoint.is_some() {
             let mut guard = self
@@ -529,19 +564,25 @@ impl ControlHub {
     }
 
     pub async fn list_clients(&self) -> Result<Vec<RemoteClientDto>, HostError> {
-        let authority = self.get_or_open_authority(None).await?;
+        let Some(authority) = self.get_existing_authority().await? else {
+            return Ok(Vec::new());
+        };
         Ok(authority.list())
     }
 
     pub async fn revoke_client(&self, client_id: &str) -> Result<RemoteClientDto, HostError> {
-        let authority = self.get_or_open_authority(None).await?;
+        let Some(authority) = self.get_existing_authority().await? else {
+            return Err(HostError::new("unknown_client", "no such paired client"));
+        };
         let dto = authority.revoke(client_id)?;
         self.release_client_leases(client_id).await;
         Ok(dto)
     }
 
     pub async fn forget_client(&self, client_id: String) -> Result<(), HostError> {
-        let authority = self.get_or_open_authority(None).await?;
+        let Some(authority) = self.get_existing_authority().await? else {
+            return Err(HostError::new("unknown_client", "no such paired client"));
+        };
         let id = client_id.clone();
         tokio::task::spawn_blocking(move || authority.forget(&id))
             .await
@@ -587,6 +628,22 @@ impl ControlHub {
             }),
         }
     }
+}
+
+fn authority_files_exist(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    for name in ["identity.protected", "grants.protected"] {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
 }
 
 fn resolve_endpoint_name() -> String {

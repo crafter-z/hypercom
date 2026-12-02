@@ -2924,6 +2924,40 @@ mod pure_tests {
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn list_clients_is_lazy_when_host_authority_is_uninitialized() {
+        let root = std::env::temp_dir().join(format!("hc-lazy-auth-{}", Uuid::new_v4()));
+        let state_dir = root.join("control-authority");
+        let hub = Arc::new(ControlHub::new(
+            Arc::new(Mutex::new(SerialManager::new())),
+            Arc::new(crate::serial::SerialEventHub::new()),
+            Arc::new(crate::serial::PortLeaseRegistry::new()),
+            Arc::new(crate::logger::LogManager::new()),
+            state_dir.clone(),
+        ));
+
+        assert!(hub.list_clients().await.unwrap().is_empty());
+        assert!(!state_dir.exists());
+
+        std::fs::create_dir_all(&state_dir).unwrap();
+        assert!(hub.list_clients().await.unwrap().is_empty());
+        assert!(!state_dir.join("identity.protected").exists());
+        assert!(!state_dir.join("grants.protected").exists());
+
+        assert_eq!(
+            hub.revoke_client("missing").await.unwrap_err().code,
+            "unknown_client"
+        );
+        assert_eq!(
+            hub.forget_client("missing".into()).await.unwrap_err().code,
+            "unknown_client"
+        );
+        assert!(!state_dir.join("identity.protected").exists());
+
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(all(test, not(windows)))]

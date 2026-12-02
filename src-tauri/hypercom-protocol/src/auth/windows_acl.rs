@@ -12,10 +12,11 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE},
     Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
     Security::{
-        EqualSid, GetAce, GetTokenInformation, IsValidSid, IsWellKnownSid, TokenUser,
-        WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
-        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetAce, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, IsValidSid, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid,
+        WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_QUERY, TOKEN_USER,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -150,10 +151,19 @@ fn validate_acl(path: &Path, current: PSID, leaf: bool) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    if dacl.is_null() || !trusted(owner, current, false) {
-        return Err(unsafe_path(
-            "approval storage has a shared or untrusted Windows owner/ACL",
-        ));
+    if dacl.is_null() {
+        return Err(unsafe_path(format!(
+            "approval storage has a shared or untrusted Windows owner/ACL (missing DACL on {})",
+            path.display()
+        )));
+    }
+    if !trusted(owner, current, false) {
+        return Err(unsafe_path(format!(
+            "approval storage has a shared or untrusted Windows owner/ACL (path={}, owner={}, expected={})",
+            path.display(),
+            format_sid(owner),
+            format_sid(current),
+        )));
     }
     let count = unsafe { (*dacl).AceCount };
     for index in 0..count {
@@ -184,18 +194,50 @@ fn validate_acl(path: &Path, current: PSID, leaf: bool) -> io::Result<()> {
             continue;
         }
         if header.AceType != 0 {
-            return Err(unsafe_path(
-                "approval directory grants an unsupported mutating Windows ACE",
-            ));
+            return Err(unsafe_path(format!(
+                "approval directory grants an unsupported mutating Windows ACE (type={}, path={})",
+                header.AceType,
+                path.display(),
+            )));
         }
         let sid = unsafe { addr_of!((*ace).SidStart) }.cast_mut().cast();
         if !trusted(sid, current, header.AceFlags & INHERIT_ONLY != 0) {
-            return Err(unsafe_path(
-                "approval storage is writable or replaceable by another Windows account",
-            ));
+            return Err(unsafe_path(format!(
+                "approval storage is writable or replaceable by another Windows account (path={}, trustee={}, expected={})",
+                path.display(),
+                format_sid(sid),
+                format_sid(current),
+            )));
         }
     }
     Ok(())
+}
+
+fn format_sid(sid: PSID) -> String {
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return "<invalid-sid>".to_string();
+    }
+    unsafe {
+        let count = *GetSidSubAuthorityCount(sid);
+        let auth = (*GetSidIdentifierAuthority(sid)).Value;
+        let auth_val = ((auth[0] as u64) << 40)
+            | ((auth[1] as u64) << 32)
+            | ((auth[2] as u64) << 24)
+            | ((auth[3] as u64) << 16)
+            | ((auth[4] as u64) << 8)
+            | (auth[5] as u64);
+        let mut out = if auth[0] == 0 && auth[1] == 0 {
+            format!("S-1-{auth_val}")
+        } else {
+            format!("S-1-0x{auth_val:x}")
+        };
+        for index in 0..u32::from(count) {
+            let sub = *GetSidSubAuthority(sid, index);
+            out.push('-');
+            out.push_str(&sub.to_string());
+        }
+        out
+    }
 }
 
 fn trusted(sid: PSID, current: PSID, inherit_only: bool) -> bool {
@@ -212,6 +254,22 @@ fn trusted(sid: PSID, current: PSID, inherit_only: bool) -> bool {
     }
 }
 
-fn unsafe_path(message: &str) -> io::Error {
+fn unsafe_path(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_sid, TRUSTED_INSTALLER};
+    use std::ptr::{addr_of, null_mut};
+
+    #[test]
+    fn formats_trusted_installer_and_invalid_sids() {
+        assert_eq!(format_sid(null_mut()), "<invalid-sid>");
+        let ti = addr_of!(TRUSTED_INSTALLER).cast_mut().cast();
+        assert_eq!(
+            format_sid(ti),
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        );
+    }
 }
