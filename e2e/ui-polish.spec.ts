@@ -163,6 +163,24 @@ for (const theme of ['dark', 'light'] as const) {
   });
 }
 
+async function expectNonOverlappingRowControls(row: ReturnType<Page['locator']>) {
+  const controls = await row.locator('input, button, .rule-preview__sample').evaluateAll(elements =>
+    elements.map(element => {
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height };
+    }),
+  );
+  for (let i = 0; i < controls.length; i++) {
+    for (let j = i + 1; j < controls.length; j++) {
+      const a = controls[i];
+      const b = controls[j];
+      const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      expect(overlapX > 1 && overlapY > 1, `controls ${i} and ${j} overlap`).toBe(false);
+    }
+  }
+}
+
 for (const theme of ['dark', 'light'] as const) {
   test(`highlight editor ${theme}: six compact rules fit and details stay optional`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 960 });
@@ -195,6 +213,9 @@ for (const theme of ['dark', 'light'] as const) {
       expect(box.height).toBeLessThanOrEqual(64);
       expect(box.y + box.height).toBeLessThanOrEqual(footer!.y);
     }
+    const colorInputBox = (await rows.first().locator('.highlight-rule-editor__color').boundingBox())!;
+    expect(colorInputBox.width).toBeGreaterThanOrEqual(20);
+    await expectNonOverlappingRowControls(rows.first());
     await page.locator('.modal-dialog').screenshot({ path: `.npm-cache/highlight-compact/highlight-${theme}.png`, animations: 'disabled' });
     const details = rows.first().locator('.highlight-rule-editor__contrast-toggle');
     await details.focus();
@@ -216,6 +237,7 @@ for (const theme of ['dark', 'light'] as const) {
         expect(controlBox.x).toBeGreaterThanOrEqual(box.x);
         expect(controlBox.x + controlBox.width).toBeLessThanOrEqual(box.x + box.width + 1);
       }
+      await expectNonOverlappingRowControls(rows.first());
     }
     await page.locator('.modal-dialog').screenshot({ path: `.npm-cache/highlight-compact/highlight-narrow-${theme}.png`, animations: 'disabled' });
   });

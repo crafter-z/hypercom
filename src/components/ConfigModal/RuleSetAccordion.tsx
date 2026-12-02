@@ -179,15 +179,17 @@ function RuleSetAccordion<TSet extends { id: string; name: string }>({
             {renderHeaderExtra?.(set)}
             {countLabel && <span className="editor-count">{countLabel(set)}</span>}
             {isDirty(set.id) && <span className="editor-dirty-dot" title={t('editor.unsaved')} aria-label={t('editor.unsaved')} />}
-            {onExport && <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.export')} aria-label={t('ruleSetAccordion.export')} disabled={saving || transferBusy} onClick={() => onExport(set)}><Download size={14} /></button>}
-            {onDuplicate && <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.duplicate')} aria-label={t('ruleSetAccordion.duplicate')} disabled={saving} onClick={() => duplicate(set)}><Copy size={14} /></button>}
-            <button type="button" className="btn btn-icon btn-sm" title={t('editor.insertAbove')} aria-label={t('editor.insertAbove')} disabled={saving} onClick={() => add(set.id)}><ArrowUpToLine size={14} /></button>
-            <button type="button" className="btn btn-icon btn-sm" title={t('editor.insertBelow')} aria-label={t('editor.insertBelow')} disabled={saving} onClick={() => add(items[fullIndex + 1]?.id)}><ArrowDownToLine size={14} /></button>
-            {isDirty(set.id) && <>
-              <button type="button" className="btn btn-icon btn-sm" title={t('configModal.rowSave')} aria-label={t('configModal.rowSave')} disabled={saving} onClick={() => { void onSave(set.id); }}><Check size={14} /></button>
-              <button type="button" className="btn btn-icon btn-sm" title={t('configModal.rowDiscard')} aria-label={t('configModal.rowDiscard')} disabled={saving} onClick={() => onDiscard(set.id)}><Undo2 size={14} /></button>
-            </>}
-            <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.delete')} aria-label={t('ruleSetAccordion.delete')} disabled={saving} onClick={() => requestDelete(set)}><Trash2 size={14} /></button>
+            <div className="editor-accordion-actions">
+              {onExport && <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.export')} aria-label={t('ruleSetAccordion.export')} disabled={saving || transferBusy} onClick={() => onExport(set)}><Download size={14} /></button>}
+              {onDuplicate && <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.duplicate')} aria-label={t('ruleSetAccordion.duplicate')} disabled={saving} onClick={() => duplicate(set)}><Copy size={14} /></button>}
+              <button type="button" className="btn btn-icon btn-sm" title={t('editor.insertAbove')} aria-label={t('editor.insertAbove')} disabled={saving} onClick={() => add(set.id)}><ArrowUpToLine size={14} /></button>
+              <button type="button" className="btn btn-icon btn-sm" title={t('editor.insertBelow')} aria-label={t('editor.insertBelow')} disabled={saving} onClick={() => add(items[fullIndex + 1]?.id)}><ArrowDownToLine size={14} /></button>
+              {isDirty(set.id) && <>
+                <button type="button" className="btn btn-icon btn-sm" title={t('configModal.rowSave')} aria-label={t('configModal.rowSave')} disabled={saving} onClick={() => { void onSave(set.id); }}><Check size={14} /></button>
+                <button type="button" className="btn btn-icon btn-sm" title={t('configModal.rowDiscard')} aria-label={t('configModal.rowDiscard')} disabled={saving} onClick={() => onDiscard(set.id)}><Undo2 size={14} /></button>
+              </>}
+              <button type="button" className="btn btn-icon btn-sm" title={t('ruleSetAccordion.delete')} aria-label={t('ruleSetAccordion.delete')} disabled={saving} onClick={() => requestDelete(set)}><Trash2 size={14} /></button>
+            </div>
           </div>
           {selectedId === set.id && <div className="editor-accordion-body">
             {onAddItem && itemCount && itemCount(set) === 0 && <div className="config-placeholder">{emptyItemText}</div>}

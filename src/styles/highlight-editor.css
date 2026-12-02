@@ -3,6 +3,7 @@
 .highlight-settings { min-width: 0; }
 .modal-content-body:has(.highlight-settings) { padding: 8px 12px; }
 .highlight-settings .editor-accordion-header { gap: 4px; padding: 4px 6px; }
+.highlight-settings .editor-accordion-header .editor-entity-name { min-width: 60px; }
 .highlight-settings .editor-accordion-body { padding: 4px 6px; }
 .highlight-settings .editor-accordion-body > .btn:last-child { margin-top: 4px; }
 
@@ -32,6 +33,13 @@
   padding-left: 28px;
   margin-top: 3px;
 }
+.highlight-rule-editor :is(.input, .select) {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 2px 6px;
+  font-size: var(--text-sm);
+}
 .highlight-rule-editor__color-group {
   display: inline-flex;
   align-items: center;
@@ -39,7 +47,7 @@
   min-width: 0;
 }
 .highlight-rule-editor .highlight-rule-editor__hex-input {
-  width: 72px;
+  width: 70px;
   flex-shrink: 0;
   font-family: var(--font-terminal);
   font-size: var(--text-xs);
@@ -48,14 +56,14 @@
 .highlight-rule-editor__swatches {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   flex-shrink: 0;
 }
 .highlight-rule-editor__swatch {
   width: 14px;
   height: 14px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  border: 1px solid color-mix(in srgb, var(--text-primary) 22%, transparent);
   border-radius: 3px;
   cursor: pointer;
   flex-shrink: 0;
@@ -84,13 +92,6 @@
   flex-basis: 100%;
   color: var(--text-secondary);
 }
-.highlight-rule-editor :is(.input, .select) {
-  width: 100%;
-  min-width: 0;
-  height: 24px;
-  padding: 2px 6px;
-  font-size: var(--text-sm);
-}
 .highlight-rule-editor__pattern { font-family: var(--font-terminal); }
 .highlight-rule-editor__name {
   background: transparent;
@@ -107,6 +108,7 @@
 .highlight-rule-editor__color {
   width: 24px;
   height: 22px;
+  flex-shrink: 0;
   padding: 2px;
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
@@ -170,6 +172,32 @@
   .highlight-rule-editor__insert-actions {
     grid-column: 5;
     grid-row: 1;
+  }
+}
+@container (max-width: 410px) {
+  .highlight-rule-editor__line--style {
+    grid-template-columns: 24px 24px minmax(0, 1fr) 24px auto;
+  }
+  .highlight-rule-editor__color-group {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .highlight-rule-editor__toggle {
+    grid-row: 2;
+  }
+  .highlight-rule-editor .highlight-rule-editor__preview {
+    grid-column: 3;
+    grid-row: 2;
+    margin: 0;
+  }
+  .highlight-rule-editor__contrast-toggle {
+    grid-column: 4;
+    grid-row: 2;
+    justify-self: stretch;
+  }
+  .highlight-rule-editor__insert-actions {
+    grid-column: 5;
+    grid-row: 2;
   }
 }
 @container (max-width: 390px) {

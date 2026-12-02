@@ -1047,6 +1047,7 @@
 .editor-accordion { border: 1px solid var(--border-subtle); border-radius: 6px; margin-bottom: 10px; }
 .editor-accordion-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; background: var(--bg-secondary); border-radius: 6px; }
 .editor-accordion-header .editor-entity-name { border: none; background: transparent; font-weight: 600; flex: 1; min-width: 80px; }
+.editor-accordion-actions { display: inline-flex; align-items: center; gap: inherit; margin-left: auto; flex-shrink: 0; }
 .editor-accordion-body { padding: 10px; }
 .editor-accordion-body > .btn:last-child { margin-top: 8px; }
 .editor-count { font-size: 10px; color: var(--text-secondary); }
