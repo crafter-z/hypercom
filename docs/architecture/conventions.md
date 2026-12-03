@@ -52,7 +52,7 @@
 
 配置写入由 `src/utils/configWriteQueue.ts` 的 `enqueueConfigWrite` 串行执行 revision CAS；会话草稿由 `src/utils/entityEditor.ts` 和 `useEntityPage({ kind })` 管理，保存成功才推进 `useRuleStore` 运行态。失败、冲突或迟到响应不得覆盖新草稿。编辑器关闭经 `src/utils/editorLeave.ts`、`src/components/shared/EditorLeaveDialog.tsx` 和 `complete_editor_close` 审批。
 
-`src/i18n.ts` 的 zh-CN 与 en-US 各有 **1359 个键**；两侧集合、顺序和插值占位符必须一致，`src/i18n.test.ts` 守卫这些条件。协议词、编码名和单位按代码中的原文使用，不另造翻译键。
+`src/i18n.ts` 的 zh-CN 与 en-US 各有 **1467 个键**；两侧集合、顺序和插值占位符必须一致，`src/i18n.test.ts` 守卫这些条件。协议词、编码名和单位按代码中的原文使用，不另造翻译键。
 
 `src/styles/` 当前有 **31 个 CSS 文件**。其中 20 个由 `src/styles.css` 全局入口按顺序导入，其余由组件按需导入；`base.css` 必须最先加载。新增样式沿用现有入口，不把组件样式堆进 `base.css`。
 

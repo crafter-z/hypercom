@@ -28,8 +28,7 @@ pub enum CommandError {
 
 ## 前端消费
 
-服务层只转发 `invoke`，不拆解错误前缀。`src/stores/useToastStore.ts` 的 `extractErrorMessage` 从字符串、`Error` 或 `{message}` 提取文本；
-otifyError` 在文本为空时使用 `toast.fallback.operationFailed`，再以错误级别推入通知。
+服务层只转发 `invoke`，不拆解错误前缀。`src/stores/useToastStore.ts` 的 `extractErrorMessage` 从字符串、`Error` 或 `{message}` 提取文本；`notifyError` 在文本为空时使用 `toast.fallback.operationFailed`，再以错误级别推入通知。
 
 `src/i18n.ts` 不按 `CommandError` 变体维护翻译键。`toast.severity.*` 只表示通知级别；确实需要用户化失败文案的调用点显式传入 fallback key，例如更新安装使用 `update.installFailed`。
 

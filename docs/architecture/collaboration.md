@@ -144,11 +144,11 @@
   - `useSerialPorts.ts` 刷新远端端口时以后端 `remote_status` / `remote_baud_rate` / `remote_generation` / `loan` 为准，保留借用期间暂时脱离枚举的端口。
   - `useSerialReceive.ts` 接收 `serial:external-tx`（远端 TX 的唯一回显和流量来源，避免本机发送确认与设备宿主镜像重复计数）与 `serial:note`（追加 `NOTE` 行）；触发器自动回复对 `remote::` 端口跳过执行，避免远端侧与本地宿主重复发送。
   - `TerminalView.tsx`、`TabBar.tsx`、`OperationPanel.tsx` / `SendSection.tsx` / `ParamsSection.tsx` 根据 `getPortCapabilities` 限制只读/可写远端端口与已借出端口的操作，并在远程横幅或操作区提示原因与回收入口。
-  - `ConfigModal/pages/CollaborationSettings.tsx` 归入「扩展与协作」分组，提供本地端点与租约管理、远程 TLS 宿主启停/邀请/吊销、远端配置配对与连接管理。
+  - `ConfigModal/pages/CollaborationSettings.tsx` 与 `ConfigModal/pages/RemoteSettings.tsx` 归入「扩展、AI 与远程」分组，分别负责本机 IPC/CLI/Skill/MCP 接入与活跃租约管理、远程 TLS 宿主启停/邀请/吊销以及远端配置配对与连接管理。
 
 ## 验证边界
 
 - `npm run test:protocol`（`cargo test --manifest-path src-tauri/hypercom-protocol/Cargo.toml`）验证协议帧、ACL/DPAPI/0600 存储、TLS 1.3 指纹校验、邀请兑换与 `ExpectMatcher`。
 - `npm run test:cli`（`cargo test --manifest-path src-tauri/hypercomctl/Cargo.toml`）验证 CLI 参数解析、退出码、子进程借用执行与 stdio MCP 工具分发。
 - `npm run test:rust` 覆盖 `ControlHub`、`PortLeaseRegistry`、`SerialEventHub` 与命令映射；前端 Vitest（`portCapabilities.test.ts`、`useSerialPorts.test.ts`、`pluginSerialLoan.test.ts`、`useAppStore.test.ts`）覆盖能力推导、远端合并与插件租约。
-- `hypercomctl` 作为 `externalBin` sidecar 随桌面安装包内置分发，同时在 stable/preview 发布独立签名产物供无桌面/远端环境使用，见[发版](release.md)。跨主机、原生插件投影、真实串口与安装包的发版验收见[协作发布验收](collaboration-acceptance.md)。
+- `hypercomctl` 作为 `externalBin` sidecar 随桌面安装包内置分发，同时在 stable/preview 发布独立签名产物供无桌面/远端环境使用，见[发版](release.md)。跨机 LAN/VPN 网络下的 TLS 1.3 配对与吊销、真实串口驱动独占借用/归还、断网后按代次补播与缺口提示、Windows 原生隔离视图投影及独立 CLI 安装包验收均不属于 mock 测试覆盖范围，需在目标平台发布候选包上实机确认。

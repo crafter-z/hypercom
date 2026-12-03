@@ -7,9 +7,10 @@
 ```text
 Tauri 应用壳
 ├─ React/TypeScript：App、Zustand store、hooks、services、终端与工作区
-└─ Rust：AppState、Tauri commands、串口、配置、日志、插件与更新
+└─ Rust：AppState、Tauri commands、串口、ControlHub、RemoteClientManager、配置、日志、插件与更新
 
-前端 ── invoke / emit ── Rust
+前端 ── invoke / emit ── Rust ── 本地 IPC / TLS 1.3 ── hypercomctl CLI / MCP / 远端工作台
+                              └─ hypercom-protocol（共享线协议、PortRef、身份与凭据）
 ```
 
 前端的状态、生命周期和复用模块见 [`config.md`](config.md)、[`workspace.md`](workspace.md) 与 [`code-map.md`](code-map.md)。Rust 命令统一由 `src-tauri/src/lib.rs` 的 `generate_handler!` 注册，错误契约见 [`errors.md`](errors.md)。
@@ -20,7 +21,6 @@ Tauri 应用壳
 |---|---|
 | [`serial.md`](serial.md) | 端口枚举、连接生命周期、参数/流控、读写句柄、SIM/GIT:BASH 虚拟端口、外部工具和排序分组 |
 | [`collaboration.md`](collaboration.md) | `hypercom-protocol`、`hypercomctl` CLI/MCP、本地 IPC 与 TLS 1.3 远端宿主/客户端、`PortLeaseRegistry` 与远端能力门控 |
-| [`collaboration-acceptance.md`](collaboration-acceptance.md) | 双机、真实串口和发布候选的验收步骤 |
 | [`terminal.md`](terminal.md) | TRX 的 `TerminalBuffer`、`TerminalRenderer`、`viewportManager`、滚动/搜索/编码/高亮与协议字段显示 |
 | [`timeline.md`](timeline.md) | `timelineCoordinator`、preview/commit 定位、调度预算、TRX/插件适配器及只读多轨回放 |
 | [`tty.md`](tty.md) | xterm.js TTY、`ttyService`、TRX/TTY 切换和 GIT:BASH 调试终端 |

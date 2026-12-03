@@ -86,8 +86,7 @@ sendToPort(portId, data, isHex, lineEnding, silent?)
 - **每端口一个 runtime**：`useCyclicSend`（`components/OperationPanel/hooks/useCyclicSend.ts`）为每个端口创建一条 `SendLoop`（`startLoop(portId)`），目标端口**永远绑定启动它的端口**——不跟随活动标签、不受窗口/标签聚焦切换影响（COM3 启动循环后切到 COM4，COM3 继续发）。
 - **运行开关**：`useOperationStore.cyclicLoops: Record<portId, boolean>` + `setCyclicLoop(portId, running)`（替代旧全局单例 `isLoopSending` 布尔）；SendSection 的按钮按**当前聚焦端口**查状态——切回 COM3 时按钮自然变回「停止」。reconcile effect 幂等：开启的端口没有 runtime → 启动；runtime 存在但开关被关/移除 → 停止。
 - **启动快照**：启动时从 `useRuleStore` 读取已保存命令集（不读 `entityEditor` 会话草稿），用 `utils/commandOrder.ts` 的 `orderedCommands` 固定顺序、内容和循环参数（`isLoop` / `loopDelay` / `repeatCount` 一并快照）；之后编辑、保存、切换或删除命令集均不影响当前运行，重启循环才采用新版本。启动时命令集缺失/为空则清运行开关；自然发满 `repeatCount` 轮或单轮非循环结束发完后同样清该端口运行开关。快捷发送条、命令设置页、命令面板与循环一律经 `orderedCommands` 排序，不再手写 `order` 比较。
-- **静默发送**：逐条 `sendData(..., silent=true)`（循环 / 触发自动回复不打扰用户）；失败由引擎的 `onStepError` 聚合为一条 toast（
-otified` 去重）并返回 `RETRY_MS`（500ms）重试，不推进索引、不终止循环。旧循环遇有载荷命令的零字节拒绝也保留当前步骤重试；合法空载荷按 `computeByteCount` 区分，仍作为 no-op 正常推进，不能永久卡在空命令。
+- **静默发送**：逐条 `sendData(..., silent=true)`（循环 / 触发自动回复不打扰用户）；失败由引擎的 `onStepError` 聚合为一条 toast（`notified` 去重）并返回 `RETRY_MS`（500ms）重试，不推进索引、不终止循环。旧循环遇有载荷命令的零字节拒绝也保留当前步骤重试；合法空载荷按 `computeByteCount` 区分，仍作为 no-op 正常推进，不能永久卡在空命令。
 - **计时**：轮内用每命令 `delay`，仅轮间用集合级 `loopDelay`。轮次边界以「本条是否本轮最后一条」（`currentCmdIdx === commands.length - 1`）判定。重复轮数 `repeatCount` 是命令集自有字段（config.json），`>0` 时精确发满 N 轮停止，否则跟随集合的 `isLoop`。
 - **端口未连接**：跳过本次 tick 并不推进索引，`TARGET_WAIT_MS`（500ms）后重试（切聚焦 / 短暂断开皆不中断）。
 - **可见性补发**：`useCyclicSend` 注册 `visibilitychange`，恢复可见时对每个 loop 调 `catchUpIfOverdue()`。
@@ -129,8 +128,7 @@ otified` 去重）并返回 `RETRY_MS`（500ms）重试，不推进索引、不�
 - **前端 `useFileSend`（`components/OperationPanel/hooks/useFileSend.ts`）收口三个不变量**：
   1. **守卫在弹文件框之前**：`startFileSend` 先查 `isSendablePort`，不可发送直接 toast `sendSection.portClosedWarning` 返回——不该让用户先挑完文件再被告知端口没连（旧实现绕过守卫，未连接端口也能选文件、只在后端报错）。选完文件后再校验一次（对话框期间端口可能断开或目标已切换），真正启动前把 `expectedGeneration` 绑定当前连接代次，进度只接受匹配 `transferId` 与 `portId` 的事件。
   2. **按增量计入 TX 流量**：进度事件是 camelCase wire（`{portId, transferId, sentBytes, totalBytes, done}`）；`sentBytes` 是本次运行累计值，与 `ActiveTransfer.countedBytes` 比出差量，正增量才 `trafficStats.addTx(portId, delta, lease)`——`lease` 来自启动时的 `trafficStats.capture(portId)`，端口 `release` 后旧租约失效，迟到的进度不会污染该端口新的统计周期；`done` 时把 `countedBytes` 归零，下一次运行重新计数（旧实现文件发几 MB 而 TX 计数器纹丝不动）。
-  3. **成功 toast 只在真发完时弹**：`done && sentBytes >= totalBytes > 0` 才
-otifySuccess('sendSection.file.sent')`；取消（`sentBytes < totalBytes`）与空文件（`totalBytes == 0`）静默清进度条，否则取消时误报「已发送」、空文件残留 0/0 进度条。
+  3. **成功 toast 只在真发完时弹**：`done && sentBytes >= totalBytes > 0` 才 `notifySuccess('sendSection.file.sent')`；取消（`sentBytes < totalBytes`）与空文件（`totalBytes == 0`）静默清进度条，否则取消时误报「已发送」、空文件残留 0/0 进度条。
 
 ## 触发引擎（条件触发）
 

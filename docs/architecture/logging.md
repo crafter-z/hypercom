@@ -43,22 +43,17 @@
 - `LogManager::write_rx`：RX 方向组行落盘（不再按读取块一行）；TX 保持直写 `write`。RX 尾部滞留 ≥250ms（`RX_TAIL_SILENCE_FLUSH`）时，下一个事件先经 `flush_stale_rx_tail` 把尾部冲刷成行，长停顿的半行不会无限滞留。
 - `close_writer`、writer 替换、`flush_all`（崩溃收尾）和活动日志 `save_log_as` 都先把尚未终结的 RX 尾部写成最后一行；250ms 静默冲刷遇到**未完成的多字节字符**会延后到下一个事件（避免把一个 UTF-8/GBK 字符拆成 U+FFFD + 续字节），关闭路径仍强制落盘，再 flush/sync；仅刷 `BufWriter` 不会触及组装器内的半行。分片滚动保留组装器，跨片尾部不会被清空。
 - 续写模式替换同端口 writer 时，如果新旧路径相同，该文件仍归新 writer 所有；旧 writer 收尾不得将它当作空日志删除，否则 Unix 下后续写入会落到已解除链接的句柄。
-- 空行不落盘守卫：`PortLogWriter::write_line` 顶部 `data.is_empty()` 直接返 `Ok`；string 格式 decode 后 `trim_end_matches(['\r','\n'])` 为空（只含行结束符的内容）同样跳过（：日志空行不落盘）。`close_writer` 收尾时 0 字节文件经 `retire_path` **删除**（有内容的文件登记进会话反查表）。
+- 空行不落盘守卫：`PortLogWriter::write_line` 顶部 `data.is_empty()` 直接返 `Ok`；string 格式 decode 后 `trim_end_matches(['\r','\n'])` 为空（只含行结束符的内容）同样跳过（即日志空行不落盘）。`close_writer` 收尾时 0 字节文件经 `retire_path` **删除**（有内容的文件登记进会话反查表）。
 - 新增日志写入路径不要绕过这两个守卫（组装器仍会产出空块，这是刻意的行边界语义）。
 
 ### 分片 / 子目录 / 编码 / 每会话新文件
 
 - `log_split_enabled` / `log_split_size_mb`：`LogManager::maybe_split` → `PortLogWriter::needs_split`（阈值判定 `should_split` + 分片失败 5s 退避）超阈值自动分片；**split 续片经 `PortLogWriter::rotate(force_new_file=true)` 强制唯一化（与 `logNewFilePerSession` 开关无关）**——粗粒度模板（`[com]`/`[com]-[date]`）下 append 重开刚关闭的超阈值文件会令 `current_size` 从超阈值初始化、每写必分片（死循环）。`rotate` 先把新文件开好再替换，失败时旧 writer 原封不动继续可用。
-- `log_subdir_mode: 'none'|'date'|'port'`（默认 `date`，非法值 clamp 回 `date`，与配置端校验口径一致）：
-aming::subdir_component` 产出子目录、
-aming::allocate_file` 按策略 join（`create_dir_all`）；`list_files` 与目录迁移共用 `collect_log_paths` 递归下钻（`MAX_LIST_DEPTH=16`，防目录联接成环）。迁移仅处理 `.log`，保留根内相对目录结构、创建目标父目录、同名目标跳过不覆盖；目标位于源根内时跳过其已有子树，同根迁移为空操作，跨卷回退到 copy + remove；删除失败不算成功迁移。
+- `log_subdir_mode: 'none'|'date'|'port'`（默认 `date`，非法值 clamp 回 `date`，与配置端校验口径一致）：`naming::subdir_component` 产出子目录、`naming::allocate_file` 按策略 join（`create_dir_all`）；`list_files` 与目录迁移共用 `collect_log_paths` 递归下钻（`MAX_LIST_DEPTH=16`，防目录联接成环）。迁移仅处理 `.log`，保留根内相对目录结构、创建目标父目录、同名目标跳过不覆盖；目标位于源根内时跳过其已有子树，同根迁移为空操作，跨卷回退到 copy + remove；删除失败不算成功迁移。
 - 文件名模板替换完成后，最终 stem 与端口名一样经过 `sanitize_filename_component`：模板中的绝对路径、路径分隔符和 `..` 不得把日志带出根目录；子目录布局只由 `logSubdirMode` 控制。
 - `log_include_timestamp` / `log_include_direction`（缺省 true）：控制 `PortLogWriter::write_line` 是否 emit `[timestamp] ` / `RX|TX ` 前缀；两者都关 → 裸数据行。它们与 `format` / `encoding` 一样锁于 `create_writer` 时（`WriterSpec`），后续重开沿用创建时锁定的值。
 - `log_encoding`：`create_writer_with_encoding` 按编码解码（GBK 等，`decode_bytes`）。
-- `log_new_file_per_session`（默认关，保持续写）：每次 `create_writer`（打开串口/重连）用 `FileMode::Unique` 经
-aming::open_unique` 以 `create_new(true)` 原子分配**不存在**的文件（同名冲突依次
-ame-1.log`/
-ame-2.log`…，数字插扩展名前），绝不续写。
+- `log_new_file_per_session`（默认关，保持续写）：每次 `create_writer`（打开串口/重连）用 `FileMode::Unique` 经 `naming::open_unique` 以 `create_new(true)` 原子分配**不存在**的文件（同名冲突依次 `name-1.log`/`name-2.log`…，数字插扩展名前），绝不续写。
 - `list_files` 的 `created_at` 经 `file_timestamp`：`created()` 缺失时回退 `modified()`，避免 UI 按时间排序时全部落到 1970。
 - **日志文件 → port_id 的解析口径与已知边界**：`SessionPaths` 会话登记缓存最多 `MAX_SESSION_PATHS=4096` 个唯一路径（创建/分片/换目录/关闭时更新），优先保留活跃映射，超限淘汰最旧非活跃历史；空日志删除时移除，切目录时释放旧根，`list_files` 在锁外核实并清理明确不存在的历史项。该上限只约束内存元数据，不删除或限制日志文件。`list_files` 优先查缓存；查不到时回退文件名启发式（stem 按 `-` 切首段）。默认模板 `[com]-[datetime]` 下首段就是 port_id，因此**默认配置**在重启或缓存淘汰后仍能正确归属；但模板把 `[com]` 放在非首位（如 `log_[com]_[date]`）时，重启、历史映射淘汰或切走后切回目录时归属可能失败或误判，`save_log_as` 的按端口回退选文件也受同一限制。未引入持久化索引；如需跨会话和大量历史文件的精确归属，应另设计持久化索引并以旧文件启发式兜底。
 - TX 日志经 `build_tx_bytes`（与实际发送字节同源，见 serial.md / transmission.md）。

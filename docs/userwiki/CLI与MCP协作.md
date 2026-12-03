@@ -8,7 +8,7 @@ HyperCom 内置本机控制面、命令行工具 `hypercomctl` 和标准 stdio M
 
 - **Windows（NSIS / MSI）**：安装程序会自动将应用安装目录注册到当前用户的 `PATH`（`HKCU\Environment\Path`），卸载时自动移除；安装完成后重开终端即可直接运行 `hypercomctl`。
 - **Linux（`.deb`）**：安装器会将 `hypercomctl` 一并部署到 `/usr/bin/hypercomctl`，开箱可用。
-- **macOS / Linux（便携包或 AppImage）**：可在「[设置 → 协作与远程](设置.md#协作与远程)」点击一键注册 `PATH`，或在终端使用内嵌二进制执行：
+- **macOS / Linux（便携包或 AppImage）**：可在「[设置 → AI 协作](设置.md#ai-协作)」点击「添加到用户 PATH」，或在终端使用内嵌二进制执行：
 
 ```sh
 hypercomctl env-path status
@@ -30,10 +30,11 @@ hypercomctl --format json doctor
 
 ## 一键导出 Skill 与配置给第三方 / AI Agent
 
-打开「[设置 → 协作与远程](设置.md#协作与远程)」，无需手写 JSON 或 TOML，即可直接把 HyperCom 的使用规范和接入配置交给 AI 编码助手：
+打开「[设置 → AI 协作](设置.md#ai-协作)」，无需手写 JSON 或 TOML，即可直接把 HyperCom 的使用规范和接入配置交给 AI 编码助手：
 
-- **一键安装 Skill 到本机 Agent 目录**：将符合 `SKILL.md` 规范的 `hypercom-serial` Skill（含 `SKILL.md`、`references/cli-reference.md`、`references/mcp-tools.md`、`references/workflows.md`）直接安装到本机 Agent 技能目录，同时可配合一键注册 `PATH`。
-- **打包导出 Agent 套件（`.zip`）**：生成可跨机器或离线分享的集成套件，内容包含 `skills/hypercom-serial/`、各主流客户端现成配置 `mcp-configs/`、安装脚本 `scripts/install.ps1` / `scripts/install.sh`、当前环境快照 `README.md`，以及可选的 `bin/hypercomctl` 可执行文件。
+- **一键安装 Skill 到本机 Agent 目录**：将符合 `SKILL.md` 规范的 `hypercom-serial` Skill（含 `SKILL.md` 及 CLI、MCP 工具、工作流参考指南）直接安装到检测到的本地 Agent 技能目录（或自定义目录），同时可配合一键注册 `PATH`。
+- **交互式配置与速查工作台**：可按目标（本机或已配对的远程主机）一键复制适用于 Cursor、Claude、Codex、Antigravity 等客户端的 MCP 配置、常用 CLI 命令或查看全部可用 MCP 工具清单。
+- **离线导出 Agent Kit**：将 Skill、各主流客户端现成配置 `mcp-configs/`、安装脚本、当前环境快照以及可选的 `hypercomctl` 可执行文件打包导出为 `.zip` 或文件夹，方便跨机器或离线分享。
 
 也可以在命令行中直接生成配置或导出套件目录：
 
@@ -66,29 +67,31 @@ hypercomctl skill export ./hypercom-kit --include-bin
 
 若客户端未继承用户 `PATH`，可用 `hypercomctl mcp config --client <CLIENT> --abs-path` 生成带绝对路径的配置；若要直连某台已配对的远程宿主，将 `args` 设为 `["--profile", "lab-bench", "mcp"]`。
 
-### 21 个内置静态工具
+### 50 个内置静态工具
 
 | 分类 | 工具名称 | 主要用途 |
 | --- | --- | --- |
-| 宿主与端口生命周期 | `get_host_info`、`list_ports`、`get_port_status`、`open_port`、`close_port`、`set_serial_params`、`set_flow_control` | 查询宿主与端口状态、开关串口、调整波特率/校验/流控，以及控制或脉冲翻转 DTR/RTS 复位脚（`pulseDtrMs` / `pulseRtsMs`，范围 `1..=10000` ms） |
-| 串口收发与终端观察 | `read_recent_rx`、`send_serial`、`request_serial`、`add_terminal_note` | 游标分页拉取缓冲区事件（`rx`/`tx`/`status`/`loan`/`note`，支持 `includeHex`/`maxChars`）、发送文本或 HEX、原子请求-期望匹配，以及写入终端 `[NOTE]` 标记 |
-| 独占串口借用 | `acquire_serial_loan`、`heartbeat_serial_loan`、`release_serial_loan`、`list_active_leases`、`run_with_serial_loan` | 让外部烧录器安全独占串口并在退出后自动恢复连接（支持 `{port}` 替换与 `HYPERCOM_PORT` 环境变量） |
-| 插件工具与 Artifact | `list_plugin_tools`、`invoke_plugin_tool`、`poll_plugin_job`、`cancel_plugin_job`、`upload_artifact` | 发现并调用已授权 `control:expose` 的插件工具、跟踪或取消异步任务，以及分块上传固件镜像并获取 `artifactId` |
+| 宿主与端口生命周期 | `get_host_info`、`list_ports`、`get_port_status`、`open_port`、`close_port`、`set_serial_params`、`set_flow_control` | 查询宿主与端口状态、开关串口、调整波特率/校验/流控，以及控制或脉冲翻转 DTR/RTS 复位脚（1–10000 ms） |
+| 串口收发与终端观察 | `read_recent_rx`、`send_serial`、`request_serial`、`add_terminal_note` | 游标分页读取近期收发与状态记录、发送文本或 HEX、原子请求-期望匹配，以及写入终端 `[NOTE]` 标记 |
+| 独占串口借用 | `acquire_serial_loan`、`heartbeat_serial_loan`、`release_serial_loan`、`reclaim_serial_loan`、`list_active_leases`、`run_with_serial_loan` | 让外部烧录器安全独占串口并在退出后自动恢复连接，或强制收回卡住的租约 |
+| 插件、制品与大文件发送 | `list_plugin_tools`、`invoke_plugin_tool`、`poll_plugin_job`、`cancel_plugin_job`、`upload_artifact`、`send_serial_file`、`poll_serial_file_send`、`cancel_serial_file_send` | 调用已授权的插件工具、跟踪/取消后台任务、分块上传固件制品，以及流式发送大文件（最高 100 MiB） |
+| 配置、日志、诊断与界面控制 | `get_config`、`patch_config`、`upsert_config_entity`、`delete_config_entity`、`list_log_files`、`read_log_file`、`start_logging`、`stop_logging`、`read_diag_log`、`clear_diag_log`、`set_simulation`、`get_workspace_state`、`focus_port_tab`、`start_command_set`、`stop_cyclic_send` | 安全读写设置与规则实体、查看/启停磁盘串口日志与诊断日志、切换标签、触发命令集或开关开发模拟端口 |
+| 远程 TLS 宿主与配置管理 | `remote_host_status`、`remote_host_start`、`remote_host_stop`、`remote_host_create_invite`、`remote_host_list_clients`、`remote_host_revoke_client`、`remote_list_profiles`、`remote_pair`、`remote_check`、`remote_forget` | 启停本地 TLS 远程共享、生成邀请、吊销客户端，以及管理已配对的远程主机 |
 
 ### 动态插件工具
 
-当本地或已连接的远程宿主启用了具备 `control:expose` 权限的插件工具时，MCP `tools/list` 会自动把它们合并为可直接调用的工具：
+当本地或已连接的远程宿主启用了允许向外部暴露工具的插件时，MCP 会自动把它们合并为可直接调用的工具：
 
-- 本地插件工具映射为 `plugin_<pluginSeg>_<tool>`，远程插件工具映射为 `remote_<profile>_<pluginSeg>_<tool>`。
-- 若插件工具声明接受文件（`acceptsArtifacts`），请先调用 `upload_artifact` 上传本地固件获取 `artifactId`，再传入 `artifacts` 参数。
-- 若插件工具为异步任务模式（`mode == "job"`），参数中会自动提供可选 `wait: true` 与 `timeoutMs`，可一步等待任务完成；也可手动配合 `poll_plugin_job` / `cancel_plugin_job` 跟踪或中止。
+- 本地插件工具映射为 `plugin_<插件标识>_<工具名>`，远程插件工具映射为 `remote_<配置名>_<插件标识>_<工具名>`。
+- 若插件工具声明接受文件，请先调用 `upload_artifact` 上传本地固件获取 `artifactId`，再传入 `artifacts` 参数。
+- 若插件工具为异步任务模式，参数中会自动提供可选 `wait: true` 与 `timeoutMs`，可一步等待任务完成；也可手动配合 `poll_plugin_job` / `cancel_plugin_job` 跟踪或中止。
 
 ### MCP Resources 与 Prompts
 
 除工具外，MCP Server 还提供只读上下文资源（`resources/list` / `resources/read`）和引导模板（`prompts/list` / `prompts/get`）：
 
-- **Resources**：`hypercom://host`（宿主元数据、端点与租约计数）、`hypercom://ports`（全部本地与已连接远程端口快照）、`hypercom://leases`（当前活跃串口借用租约）、`hypercom://plugin-tools`（全部可用插件工具描述）。
-- **Prompts**：`serial-at-probe`（AT / UART 命令探测流程）、`flash-with-loan`（独占借用串口执行外部烧录器）、`diagnose-serial-log`（诊断串口状态与近期日志）、`plugin-firmware-workflow`（上传 Artifact 并调用插件刷写流程）。
+- **5 个 Resources**：`hypercom://host`（宿主信息与租约计数）、`hypercom://ports`（全部本地与已连接远程端口快照）、`hypercom://leases`（当前活跃串口借用租约）、`hypercom://plugin-tools`（可用插件工具列表）、`hypercom://config`（当前生效的应用设置与规则实体快照）。
+- **4 个 Prompts**：`serial-at-probe`（AT / UART 命令探测流程）、`flash-with-loan`（独占借用串口执行外部烧录器）、`diagnose-serial-log`（诊断串口状态与近期日志）、`plugin-firmware-workflow`（上传固件制品并调用插件刷写流程）。
 
 ## CLI 高频实战场景
 
@@ -143,6 +146,23 @@ hypercomctl loan COM3 --reason "ESP32 firmware update" -- \
 2. 将命令行参数中的 `{port}` 替换为目标端口（如 `COM3`），并向子进程注入 `HYPERCOM_PORT`、`HYPERCOM_LEASE_ID` 和 `HYPERCOM_TARGET` 环境变量。
 3. 运行期间自动续期租约心跳；子进程正常退出或按 `Ctrl-C` 中断后，立即释放租约并按原参数自动重新打开串口（如不需要自动重连可加 `--no-reopen`）。
 
+### 配置、日志与大文件传输
+
+除了直接收发，命令行还支持安全更新配置（不会覆盖设置界面未保存的草稿）、查看磁盘日志、流式发送大文件以及控制界面：
+
+```sh
+# 原子发送大文件并等待完成
+hypercomctl send-file COM3 --file ./firmware.bin --wait
+
+# 查看或读取已落盘的串口日志
+hypercomctl logs list COM3
+hypercomctl logs read <日志路径> --tail 4096
+
+# 聚焦串口标签并运行已保存的命令集
+hypercomctl ui focus COM3 --open
+hypercomctl cmdset run <SET_ID> --port COM3
+```
+
 ### 输出格式与退出码
 
 通过全局 `--format text|json|ndjson` 切换输出格式；选择 `json` 或 `ndjson` 时，错误信息也会以 JSON `{"code": ..., "message": ...}` 打印到标准错误输出。自动化脚本可根据进程退出码精确分支：
@@ -158,7 +178,7 @@ hypercomctl loan COM3 --reason "ESP32 firmware update" -- \
 
 ## 远程串口协作（实验室端 → 办公室端）
 
-跨机器共享物理串口基于 PIN 校验的 **TLS 1.3** 加密连接，可在图形界面「[设置 → 协作与远程](设置.md#协作与远程)」或完全通过 CLI 完成：
+跨机器共享物理串口基于 PIN 校验的 **TLS 1.3** 加密连接，可在图形界面「[设置 → 远程串口](设置.md#远程串口)」或完全通过 CLI 完成：
 
 1. **实验室端启动远程宿主并生成一次性邀请**：
 
@@ -180,7 +200,8 @@ hypercomctl remote check --profile lab-bench
 
 ## 相关
 
-- [设置 → 协作与远程](设置.md#协作与远程)
+- [设置 → AI 协作](设置.md#ai-协作)
+- [设置 → 远程串口](设置.md#远程串口)
 - [串口管理 → 远程主机与串口借用](串口管理.md#远程主机与串口借用)
 - [外部工具](外部工具.md)
 - [插件使用](插件.md)

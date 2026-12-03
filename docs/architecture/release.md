@@ -55,8 +55,7 @@ stable 的 `finalize` 不自动 Publish；preview 的 `finalize` 在门禁成功
 - Windows 发布 NSIS/MSI 并带 updater 签名；Linux 发布 deb/AppImage；macOS 发布 aarch64/x86_64 安装包与 app archive。
 - macOS 当前未启用自动更新，`verify-release` 仍可检查其清单资产完整性。
 - updater 安装前必须验证签名；公钥变更需要兼容旧客户端的过渡版本，否则旧客户端无法原地更新。
-- 自动化质量门、签名清单和 Windows 原生 smoke 不等于最终安装包验收。插件 Worker/CSP、原生隔离视图、文件选择器、权限和跨平台行为需在目标平台安装包上单独确认，边界见 [`plugins.md`](plugins.md) 与 [`plugin-views.md`](plugin-views.md)。
-- 协作控制面的双机、真实串口和目标平台安装包验证见[协作发布验收](collaboration-acceptance.md)。
+- 自动化质量门、签名清单和 Windows 原生 smoke 不等于最终安装包验收。插件 Worker/CSP、原生隔离视图、文件选择器、权限、跨机 TLS 1.3 协作与真实串口借用/投影行为需在目标平台安装包上单独确认，边界见 [`plugins.md`](plugins.md)、[`plugin-views.md`](plugin-views.md) 与 [`collaboration.md`](collaboration.md)。
 
 ## 相关文件
 

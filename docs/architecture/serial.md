@@ -139,8 +139,7 @@ openPort(portId, baud)
 
 ## 端口排序与分组
 
-- **排序一次性动作**：`sortPortsByNumber()`（重排 ports + 各分组 portIds，自然序）；Sidebar **无持久 sortMode 开关**，拖拽/分组始终可用。
-aturalCompare`（`utils/portSort.ts`）数字段按数值比较（COM1<COM2<COM12）。组内顺序随 `save_port_groups` 持久化、未分组顺序不保存。
+- **排序一次性动作**：`sortPortsByNumber()`（重排 ports + 各分组 portIds，自然序）；Sidebar **无持久 sortMode 开关**，拖拽/分组始终可用。`naturalCompare`（`utils/portSort.ts`）数字段按数值比较（COM1<COM2<COM12）。组内顺序随 `save_port_groups` 持久化、未分组顺序不保存。
 - **添加顺序为默认**：「按添加顺序排序」与「按端口号排序」同级，当前添加顺序项高亮；选择后重新枚举，并在后续轮询中持续跟随。排序意图仅存在本次会话，不新增配置字段，重启回到添加顺序；分组成员及隐藏状态不受排序切换影响。
 - **分组控制**：按端口分组态动态渲染右键菜单项——未分组且有组→逐组「移入分组『{{name}}』」；未分组无组→「新建分组并移入」；已在组里→「移出分组」。i18n keys `sidebar.port.contextMenu.{removeFromGroup,addToGroup,createGroupWithPort}`。
 - 分组是第 7 类 config 实体（`PortGroupEntry`），启动经 `get_config` 恢复并回填 `ports.groupId`；变更 500ms 防抖自动保存（无手动「保存布局」按钮）。
@@ -149,8 +148,7 @@ aturalCompare`（`utils/portSort.ts`）数字段按数值比较（COM1<COM2<COM1
 
 - 测试用**显式导入**（`use super::{...}` 指名符号），绝不 `use super::*`：glob 会把 `serialport` FFI 拖进测试二进制，Windows `cargo test` harness 因缺应用清单而 `0xc0000139` 加载失败。
 - 纯函数测试（`PortKind::of`、`check_virtual_enabled`、hex 解析、`build_tx_bytes` 各分支、`write_all_with_deadline` 的 std mock writer）在 Windows 运行；引用 `serialport` 类型 / `SerialManager` 的测试标 `#[cfg(not(target_os = "windows"))]`，在 Linux/macOS CI 运行。
-- `build_tx_bytes` 是「入参 → 写入字节」的唯一实现，`send_data` 与 TX 日志同走它；`TxOutcome::bytes` 是**实际上线字节**的唯一来源——TTY 行结束符归一、SIM 频率命令被吞、行结束符追加都只发生一次，TX 日志与前端字节数不再按入参重算（否则会出现「日志记 7 字节、线上 6 字节」这类不一致）。`emit_rx_event` 只取一次
-ow()`，格式化串与毫秒同源。
+- `build_tx_bytes` 是「入参 → 写入字节」的唯一实现，`send_data` 与 TX 日志同走它；`TxOutcome::bytes` 是**实际上线字节**的唯一来源——TTY 行结束符归一、SIM 频率命令被吞、行结束符追加都只发生一次，TX 日志与前端字节数不再按入参重算（否则会出现「日志记 7 字节、线上 6 字节」这类不一致）。`emit_rx_event` 只取一次 `now()`，格式化串与毫秒同源。
 
 ## 数据流
 
