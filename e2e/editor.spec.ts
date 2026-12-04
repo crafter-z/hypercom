@@ -291,14 +291,12 @@ test('baud steps execute from capsules and the separate command panel without se
   const panel = await context.newPage();
   await installBackend(panel);
   await panel.goto('/?popout=quick-send');
-  const row = panel.getByRole('group', { name: '切换 230400', exact: true });
-  await expect(row).toBeVisible();
+  const tile = panel.locator('.quicksend-tile', { hasText: '切换 230400' });
+  await expect(tile).toBeVisible();
   await panel.locator('.quicksend-params select[title="目标串口"]').selectOption('COM1');
-  await expect(row).not.toHaveClass(/is-send-disabled/);
-  await row.click();
-  // Selecting a row is not a send gesture; the explicit action is the boundary.
-  expect(await calls('editor-regression.param-calls')).toHaveLength(1);
-  await row.locator('.quicksend-send-btn').click();
+  await expect(tile).not.toHaveClass(/is-send-disabled/);
+  // Send mode fires saved commands in one click; edit mode separates editing from sending.
+  await tile.click();
   await expect.poll(() => calls('editor-regression.param-calls')).toHaveLength(2);
   expect((await calls('editor-regression.param-calls'))[1]).toMatchObject({ port_id: 'COM1', baud_rate: 230400 });
   const state = await page.evaluate(async () => {
@@ -311,10 +309,10 @@ test('baud steps execute from capsules and the separate command panel without se
   expect(state).toMatchObject({ baud: 230400, focusedBaud: 38400 });
   expect(Object.values(state.loops).some(Boolean)).toBe(false);
   expect(await calls('editor-regression.tx-calls')).toEqual([]);
-  await panel.getByRole('group', { name: 'PING', exact: true }).locator('.quicksend-send-btn').click();
+  await panel.locator('.quicksend-tile', { hasText: 'PING' }).click();
   await expect.poll(() => calls('editor-regression.tx-calls')).toHaveLength(1);
   expect((await calls('editor-regression.tx-calls'))[0]).toMatchObject({ port_id: 'COM1', data: 'PING' });
-  await panel.setViewportSize({ width: 480, height: 760 });
+  await panel.setViewportSize({ width: 420, height: 660 });
   await panel.screenshot({ path: '.npm-cache/ui-polish/final/quick-send-dark.png', animations: 'disabled' });
   await panel.getByRole('tab', { name: '文本模式', exact: true }).click();
   await panel.locator('.quicksend-textarea').fill('AT+INFO?\nAT+STATUS?\nAT+TEMP?');
@@ -403,7 +401,8 @@ test('command panel shares unsaved drafts with settings and retains them after a
   const panel = await context.newPage();
   await installBackend(panel);
   await panel.goto('/?popout=quick-send');
-  await expect(panel.locator('.quicksend-row')).toHaveCount(2);
+  await expect(panel.locator('.quicksend-tile')).toHaveCount(2);
+  await panel.getByRole('button', { name: '编辑模式', exact: true }).click();
   await panel.getByRole('button', { name: '修改', exact: true }).first().click();
   await panel.getByRole('textbox', { name: '命令内容', exact: true }).fill('PANEL DRAFT');
   await panel.getByRole('tab', { name: '文本模式', exact: true }).click();
@@ -435,7 +434,7 @@ test('command panel shares unsaved drafts with settings and retains them after a
     window.dispatchEvent(new Event('editor-regression.release-sync'));
   });
   await expect.poll(() => panel.locator('html').getAttribute('data-editor-host-session')).not.toBe(hostSession);
-  await expect(panel.locator('.quicksend-row')).toHaveCount(2);
+  await expect(panel.locator('.quicksend-edit-row-card')).toHaveCount(2);
   const editButton = panel.getByRole('button', { name: '修改', exact: true }).first();
   if (await editButton.getAttribute('aria-expanded') !== 'true') await editButton.click();
   await expect(panel.getByRole('textbox', { name: '命令内容', exact: true })).toHaveValue('PANEL DRAFT');
