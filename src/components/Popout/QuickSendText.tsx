@@ -248,71 +248,77 @@ const QuickSendText: React.FC<QuickSendTextProps> = ({
       />
       <div className="quicksend-run-controls">
         <span className={`quicksend-current-line${running ? ' is-running' : ''}`}>
-          {t('quickSend.currentLine')}: {lineLabel}
+          {t('quickSend.currentLine')} {lineLabel}
         </span>
-        <div className="quicksend-run-buttons" role="group" aria-label={t('quickSend.runControls')}>
-          <button
-            type="button"
-            className="quicksend-run-btn"
-            disabled={running || !canSend || !hasContent}
-            onClick={() => runCurrentLine(false)}
-            title={t('quickSend.runCurrentLine')}
-            aria-label={t('quickSend.runCurrentLine')}
-          >
-            <Play size={12} />
-          </button>
-          <button
-            type="button"
-            className="quicksend-run-btn"
-            disabled={running || !canSend || !hasContent}
-            onClick={() => runCurrentLine(true)}
-            title={t('quickSend.runCurrentLineAdvance')}
-            aria-label={t('quickSend.runCurrentLineAdvance')}
-          >
-            <CornerDownRight size={12} />
-          </button>
-          <button
-            type="button"
-            className="quicksend-run-btn"
-            disabled={running || !canSend || !hasContent}
-            onClick={() => startRun('all')}
-            title={t('quickSend.runAll')}
-            aria-label={t('quickSend.runAll')}
-          >
-            <ListRestart size={12} />
-          </button>
-          <button
-            type="button"
-            className="quicksend-run-btn"
-            disabled={running || !canSend || !hasContent}
-            onClick={() => startRun('fromCursor')}
-            title={t('quickSend.runFromCursor')}
-            aria-label={t('quickSend.runFromCursor')}
-          >
-            <SkipForward size={12} />
-          </button>
-          {running ? (
+        <div className="quicksend-run-actions">
+          <div className="quicksend-run-primary">
             <button
               type="button"
-              className="quicksend-run-btn is-stop"
-              onClick={loop.stop}
-              title={t('quickSend.stopLoop')}
-              aria-label={t('quickSend.stopLoop')}
+              className="quicksend-run-btn quicksend-run-btn-labeled is-primary"
+              disabled={running || !canSend || !hasContent}
+              onClick={() => runCurrentLine(false)}
+              title={t('quickSend.runCurrentLine')}
+              aria-label={t('quickSend.runCurrentLine')}
             >
-              <Square size={12} />
+              <Play size={11} />
+              <span>{t('quickSend.runCurrentShort')}</span>
             </button>
-          ) : (
             <button
               type="button"
-              className="quicksend-run-btn is-loop"
-              disabled={!canSend || !hasContent}
-              onClick={() => startRun('loop')}
-              title={t('quickSend.runLoop')}
-              aria-label={t('quickSend.runLoop')}
+              className="quicksend-run-btn quicksend-run-btn-labeled"
+              disabled={running || !canSend || !hasContent}
+              onClick={() => runCurrentLine(true)}
+              title={t('quickSend.runCurrentLineAdvance')}
+              aria-label={t('quickSend.runCurrentLineAdvance')}
             >
-              <Repeat size={12} />
+              <CornerDownRight size={11} />
+              <span>{t('quickSend.runAdvanceShort')}</span>
             </button>
-          )}
+          </div>
+          <div className="quicksend-run-buttons" role="group" aria-label={t('quickSend.runControls')}>
+            <button
+              type="button"
+              className="quicksend-run-btn"
+              disabled={running || !canSend || !hasContent}
+              onClick={() => startRun('all')}
+              title={t('quickSend.runAll')}
+              aria-label={t('quickSend.runAll')}
+            >
+              <ListRestart size={12} />
+            </button>
+            <button
+              type="button"
+              className="quicksend-run-btn"
+              disabled={running || !canSend || !hasContent}
+              onClick={() => startRun('fromCursor')}
+              title={t('quickSend.runFromCursor')}
+              aria-label={t('quickSend.runFromCursor')}
+            >
+              <SkipForward size={12} />
+            </button>
+            {running ? (
+              <button
+                type="button"
+                className="quicksend-run-btn is-stop"
+                onClick={loop.stop}
+                title={t('quickSend.stopLoop')}
+                aria-label={t('quickSend.stopLoop')}
+              >
+                <Square size={12} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="quicksend-run-btn is-loop"
+                disabled={!canSend || !hasContent}
+                onClick={() => startRun('loop')}
+                title={t('quickSend.runLoop')}
+                aria-label={t('quickSend.runLoop')}
+              >
+                <Repeat size={12} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
