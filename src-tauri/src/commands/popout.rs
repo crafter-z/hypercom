@@ -198,7 +198,7 @@ pub async fn open_popout(
 
     // 按 kind 取默认标题与尺寸。
     let (title, width, height) = match kind.as_str() {
-        "quick-send" => ("HyperCom — Quick Send", 280.0, 640.0),
+        "quick-send" => ("HyperCom — Quick Send", 420.0, 660.0),
         "terminal" => ("HyperCom — Terminal", 720.0, 480.0),
         "help" => ("HyperCom — Help", 1080.0, 760.0),
         // compute_label 已拦截未知 kind，此处不可达。
