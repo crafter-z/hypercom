@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { pluginService } from '../services/tauri';
 import { useAppStore } from '../stores/useAppStore';
 import { useSystemStore } from '../stores/useSystemStore';
-import { rxEligiblePluginIds, usePluginList, isPluginReplaceConfirmationError, type PluginListApi } from './usePlugins';
+import { rxEligiblePluginIds, usePluginHost, usePluginList, isPluginReplaceConfirmationError, type PluginListApi } from './usePlugins';
 import { pluginHost } from '../utils/pluginHost';
 import { reloadPluginViews } from '../utils/pluginViewRuntime';
 import { useToastStore } from '../stores/useToastStore';
@@ -13,6 +13,12 @@ import {
   getPluginViews, resetPluginSnapshotForTest, syncPluginListSnapshot, syncStorePluginConfigs,
 } from '../utils/pluginConfigSnapshot';
 import { getPluginUiSnapshot } from '../utils/pluginUiRegistry';
+import { getPluginThemesSnapshot, resetPluginThemesForTest } from '../utils/pluginThemeRegistry';
+import {
+  dispatchPluginStatusBarClick,
+  getPluginStatusBarSnapshot,
+  resetPluginStatusBarForTest,
+} from '../utils/pluginStatusBarRegistry';
 import type { PluginConfigEntry, PluginListResponse, PluginStateSnapshot, PluginView } from '../types';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -26,6 +32,11 @@ vi.mock('../services/tauri', () => ({
 }));
 vi.mock('../utils/pluginHost', () => ({
   pluginHost: { dispose: vi.fn(), disable: vi.fn(), syncWithConfig: vi.fn(), reload: vi.fn(), enable: vi.fn(), get: vi.fn(() => null), setCallbacks: vi.fn() },
+  setPluginControlMessageHandler: vi.fn(),
+  subscribePluginSessions: vi.fn(() => () => {}),
+}));
+vi.mock('../utils/pluginControlBridge', () => ({
+  startPluginControlBridge: vi.fn(() => () => {}),
 }));
 vi.mock('../utils/pluginViewRuntime', () => ({ reloadPluginViews: vi.fn() }));
 
@@ -53,6 +64,8 @@ function deferred<T>() {
 beforeEach(() => {
   vi.resetAllMocks();
   resetPluginSnapshotForTest();
+  resetPluginThemesForTest();
+  resetPluginStatusBarForTest();
   useToastStore.getState().clearAll();
   vi.mocked(pluginHost.reload).mockResolvedValue(undefined);
   vi.mocked(pluginHost.syncWithConfig).mockReturnValue(0);
@@ -502,5 +515,85 @@ describe('reload authorization guards', () => {
     expect(reloadPluginViews).not.toHaveBeenCalled();
     expect(toastKeys()).not.toContain('plugins.reloaded');
     await mounted.unmount();
+  });
+});
+
+describe('Stage 3 registry, click dispatch and activePortChanged wiring', () => {
+  it('syncs pluginThemeRegistry and pluginStatusBarRegistry on snapshot updates', () => {
+    const themedPlugin: PluginView = {
+      ...view(entry([])),
+      manifest: {
+        id,
+        name: 'Demo',
+        version: '1.0.0',
+        apiVersion: '1.0',
+        description: '',
+        entry: 'main.js',
+        permissions: [],
+        ui: {
+          buttons: [],
+          menuItems: [],
+          themes: [{ id: 'midnight', name: 'Midnight', base: 'dark', tokens: { '--accent-color': '#38bdf8' } }],
+          statusItems: [{ id: 'badge', text: 'OK', alignment: 'right', clickable: true }],
+        },
+      },
+    };
+    syncPluginListSnapshot({
+      revision: 1,
+      plugins: [themedPlugin],
+      pluginConfigs: [entry([])],
+    });
+    expect(getPluginThemesSnapshot().map((item) => item.key)).toEqual([`${id}/midnight`]);
+    expect(getPluginStatusBarSnapshot().right.map((item) => item.id)).toEqual(['badge']);
+
+    syncStorePluginConfigs(snapshot(2, [entry([], false)]));
+    expect(getPluginThemesSnapshot()).toEqual([]);
+    expect(getPluginStatusBarSnapshot().right).toEqual([]);
+  });
+
+  it('registers status bar click dispatcher and broadcasts workspace.activePortChanged only to workspace:read plugins', async () => {
+    const postAuthorized = vi.fn(() => true);
+    const postUnauthorized = vi.fn(() => true);
+    vi.mocked(pluginHost.get).mockImplementation((pluginId) => {
+      if (pluginId === 'com.example.ws') return { post: postAuthorized } as never;
+      if (pluginId === 'com.example.other') return { post: postUnauthorized } as never;
+      return null;
+    });
+    useAppStore.getState().setPorts([
+      { id: 'COM3', name: 'COM3', status: 'connected', type: 'real', isHidden: false, mode: 'trx' },
+    ]);
+    useAppStore.getState().setConfig({
+      pluginConfigs: [
+        { id: 'com.example.ws', enabled: true, grantedPermissions: ['workspace:read'], installGeneration: 'g1' },
+        { id: 'com.example.other', enabled: true, grantedPermissions: ['terminal:read'], installGeneration: 'g2' },
+      ],
+    });
+
+    const root = createRoot(document.createElement('div'));
+    function HostProbe() { usePluginHost(); return null; }
+    await act(async () => { root.render(createElement(HostProbe)); });
+
+    dispatchPluginStatusBarClick('com.example.ws', 'status-1');
+    expect(postAuthorized).toHaveBeenCalledWith({
+      type: 'ui.statusItemClick',
+      payload: { itemId: 'status-1' },
+    });
+
+    postAuthorized.mockClear();
+    let tabId = '';
+    await act(async () => {
+      tabId = useAppStore.getState().openTab('COM3');
+    });
+
+    expect(postAuthorized).toHaveBeenCalledWith({
+      type: 'workspace.activePortChanged',
+      payload: { portId: 'COM3', tabId, tabKind: 'serial', connected: true, mode: 'trx' },
+    });
+    expect(postUnauthorized).not.toHaveBeenCalled();
+
+    await act(async () => { root.unmount(); });
+    postAuthorized.mockClear();
+    dispatchPluginStatusBarClick('com.example.ws', 'status-1');
+    expect(postAuthorized).not.toHaveBeenCalled();
   });
 });

@@ -121,6 +121,15 @@ export const OP_PERMISSIONS: PermissionMap = {
   'tabs.close': 'ui:tabs',
   'tabs.setTitle': 'ui:tabs',
   'tabs.list': 'ui:tabs',
+  // 快捷指令集读写与工作区上下文
+  'commands.listSets': 'commands:read',
+  'commands.getActiveSet': 'commands:read',
+  'commands.sendSaved': 'commands:write',
+  'commands.saveSets': 'commands:write',
+  'workspace.activePort': 'workspace:read',
+  // 状态栏项更新（仅插件自身声明的 statusItems）
+  'ui.statusBar.set': null,
+  'ui.statusBar.remove': null,
 };
 
 /**
@@ -184,6 +193,7 @@ export function checkOpAllowed(op: string, grantedPermissions: string[], args?: 
 export const SENSITIVE_PERMISSIONS: readonly string[] = [
   'serial:control',
   'serial:send',
+  'commands:write',
   'http:request',
   'shell:open',
   'shell:execute',

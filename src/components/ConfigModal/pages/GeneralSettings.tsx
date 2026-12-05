@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RotateCcw } from 'lucide-react';
 import { useAppStore } from '../../../stores/useAppStore';
@@ -7,6 +7,10 @@ import { updateTiming } from '../../../utils/updateService';
 import type { AppConfig, UpdateCheckMode } from '../../../types';
 import { CONFIG_BOUNDS } from '../../../utils/bounds';
 import { NumericInput } from '../../shared/NumericInput';
+import {
+  getPluginThemesSnapshot,
+  subscribePluginThemes,
+} from '../../../utils/pluginThemeRegistry';
 
 const GeneralSettings: React.FC = () => {
   const { t } = useTranslation();
@@ -14,6 +18,7 @@ const GeneralSettings: React.FC = () => {
   const maxDisplayLinesId = useId();
   const languageId = useId();
   const themeId = useId();
+  const pluginThemeSelectId = useId();
   const maxRetriesId = useId();
   const terminalFontId = useId();
   const uiFontId = useId();
@@ -22,6 +27,8 @@ const GeneralSettings: React.FC = () => {
   const maxDisplayLines = useAppStore(s => s.config.maxDisplayLines);
   const language = useAppStore(s => s.config.language);
   const theme = useAppStore(s => s.config.theme);
+  const pluginThemeId = useAppStore(s => s.config.pluginThemeId ?? null);
+  const pluginThemes = useSyncExternalStore(subscribePluginThemes, getPluginThemesSnapshot);
   const preventScreenOff = useAppStore(s => s.config.preventScreenOff);
   const preventSleep = useAppStore(s => s.config.preventSleep);
   const restoreSession = useAppStore(s => s.config.restoreSession);
@@ -51,6 +58,7 @@ const GeneralSettings: React.FC = () => {
       maxDisplayLines: defaults.maxDisplayLines,
       language: defaults.language,
       theme: defaults.theme,
+      pluginThemeId: defaults.pluginThemeId,
       preventScreenOff: defaults.preventScreenOff,
       preventSleep: defaults.preventSleep,
       restoreSession: defaults.restoreSession,
@@ -128,6 +136,34 @@ const GeneralSettings: React.FC = () => {
           <option value="system">{t('generalSettings.theme.system')}</option>
         </select>
       </div>
+
+      {(pluginThemes.length > 0 || Boolean(pluginThemeId)) && (
+        <>
+          <div className="config-row">
+            <label htmlFor={pluginThemeSelectId}>{t('pluginThemes.label')}</label>
+            <select
+              id={pluginThemeSelectId}
+              className="select"
+              value={pluginThemeId ?? ''}
+              onChange={(e) => setConfig({ pluginThemeId: e.target.value || null })}
+            >
+              <option value="">{t('pluginThemes.builtin')}</option>
+              {pluginThemeId && !pluginThemes.some((item) => item.key === pluginThemeId) && (
+                <option value={pluginThemeId}>{pluginThemeId}</option>
+              )}
+              {pluginThemes.map((item) => (
+                <option key={item.key} value={item.key}>
+                  {item.name} ({item.pluginName})
+                </option>
+              ))}
+            </select>
+          </div>
+          {pluginThemeId && !pluginThemes.some((item) => item.key === pluginThemeId) && (
+            <p className="config-field-warning">{t('pluginThemes.unavailable')}</p>
+          )}
+          <p className="settings-hint">{t('pluginThemes.hint')}</p>
+        </>
+      )}
 
       <div className="config-row">
         <label className="checkbox-wrapper">

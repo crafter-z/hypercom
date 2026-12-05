@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { eventService, popoutEventService, serialService } from '../../services/tauri';
-import type { AvailablePortInfo, CommandEditorAction, CommandEditorSnapshot } from '../../services/tauri';
+import type { AvailablePortInfo, CommandEditorAction, CommandEditorSnapshot, QuickSendProviderOption } from '../../services/tauri';
 import { registerEditorParticipant } from '../../utils/editorLeave';
 import type { SendCommandSet } from '../../types';
+import type { PluginViewPreference, PluginViewRect, PluginViewState } from '../../types/pluginViews';
 import { readEditorRecovery, recoverableEntityCollection, recoveryKeys, recoveryRecord, writeEditorRecovery } from '../../utils/entityEditorRecovery';
 import { jsonEqual } from '../../utils/jsonEqual';
 
@@ -16,6 +17,12 @@ function changedSetIds(previous: SendCommandSet[], next: SendCommandSet[]): stri
 }
 const EMPTY_SNAPSHOT: CommandEditorSnapshot = {
   items: [], sessionId: '', version: -1, dirty: false, dirtyIds: [], saving: false, error: null,
+};
+const DEFAULT_QUICK_SEND_VIEW_STATE: PluginViewState = {
+  status: 'unavailable',
+  error: null,
+  instanceId: null,
+  code: null,
 };
 
 export interface PopoutSync {
@@ -36,6 +43,13 @@ export interface PopoutSync {
   ports: AvailablePortInfo[];
   connectedPortIds: ReadonlySet<string>;
   openSetEditor: () => void;
+  quickSendProviders: QuickSendProviderOption[];
+  selectedQuickSendView: PluginViewPreference | null;
+  quickSendViewState: PluginViewState;
+  selectQuickSendView: (preference: PluginViewPreference | null) => void;
+  retryQuickSendView: () => void;
+  reportQuickSendViewRect: (rect: PluginViewRect, visible: boolean) => void;
+  openPluginSettings: () => void;
 }
 
 /** Main owns drafts. Local text is retained until a matching versioned ACK. */
@@ -49,6 +63,9 @@ export function usePopoutSync(): PopoutSync {
   const [activePortId, setActivePortId] = useState<string | null>(null);
   const [ports, setPorts] = useState<AvailablePortInfo[]>([]);
   const [connectedPortIds, setConnectedPortIds] = useState<ReadonlySet<string>>(new Set());
+  const [quickSendProviders, setQuickSendProviders] = useState<QuickSendProviderOption[]>([]);
+  const [selectedQuickSendView, setSelectedQuickSendView] = useState<PluginViewPreference | null>(null);
+  const [quickSendViewState, setQuickSendViewState] = useState<PluginViewState>(DEFAULT_QUICK_SEND_VIEW_STATE);
   const authority = useRef(EMPTY_SNAPSHOT);
   const [clientId] = useState(() => crypto.randomUUID());
   const clientSequence = useRef(0);
@@ -321,6 +338,29 @@ export function usePopoutSync(): PopoutSync {
     }).catch((cause) => console.debug('[usePopoutSync] listAvailablePorts failed:', cause));
   }, []);
 
+  const selectQuickSendView = useCallback((preference: PluginViewPreference | null) => {
+    if (typeof popoutEventService.emitQuickSendSelectView !== 'function') return;
+    void Promise.resolve(popoutEventService.emitQuickSendSelectView(preference))
+      .catch(cause => console.debug('[usePopoutSync] emitQuickSendSelectView failed:', cause));
+  }, []);
+
+  const retryQuickSendView = useCallback(() => {
+    if (typeof popoutEventService.emitQuickSendRetryView !== 'function') return;
+    void Promise.resolve(popoutEventService.emitQuickSendRetryView())
+      .catch(cause => console.debug('[usePopoutSync] emitQuickSendRetryView failed:', cause));
+  }, []);
+
+  const reportQuickSendViewRect = useCallback((rect: PluginViewRect, visible: boolean) => {
+    if (typeof popoutEventService.emitQuickSendViewRect !== 'function') return;
+    void Promise.resolve(popoutEventService.emitQuickSendViewRect({ rect, visible }))
+      .catch(cause => console.debug('[usePopoutSync] emitQuickSendViewRect failed:', cause));
+  }, []);
+
+  const openPluginSettings = useCallback(() => {
+    void popoutEventService.emitOpenConfig({ page: 'plugins' })
+      .catch(cause => console.debug('[usePopoutSync] emitOpenConfig(plugins) failed:', cause));
+  }, []);
+
   // A single owned listener group: keep late registration cleanup even after a
   // partial failure, and request the first snapshot only when every listener exists.
   useEffect(() => {
@@ -362,6 +402,16 @@ export function usePopoutSync(): PopoutSync {
         setConnectedPortIds(new Set(items.filter(item => item.status === 'connected').map(item => item.portId)));
         refreshPorts();
       }).then(retain),
+      ...(typeof popoutEventService.onQuickSendProviders === 'function'
+        ? [
+          popoutEventService.onQuickSendProviders((payload) => {
+            if (cancelled) return;
+            setQuickSendProviders(payload.providers);
+            setSelectedQuickSendView(payload.selected);
+            setQuickSendViewState(payload.state);
+          }).then(retain),
+        ]
+        : []),
     ]).then(async () => {
       if (!cancelled) { listenersReady.current = true; await requestSync(); }
     }).catch(cause => {
@@ -375,8 +425,9 @@ export function usePopoutSync(): PopoutSync {
       cancelled = true;
       unlisteners.splice(0).forEach(unlisten => unlisten());
       reportClientState(false);
+      reportQuickSendViewRect({ x: 0, y: 0, width: 0, height: 0, zoomPercent: 100 }, false);
     };
-  }, [receiveSnapshot, save, discard, requestSync, reportClientState, clientId, refreshPorts]);
+  }, [receiveSnapshot, save, discard, requestSync, reportClientState, clientId, refreshPorts, reportQuickSendViewRect]);
 
   useEffect(() => {
     refreshPorts();
@@ -399,5 +450,7 @@ export function usePopoutSync(): PopoutSync {
     sets, ready: snapshot.version >= 0 && (snapshot.clientProtocol !== 2 || snapshot.clientId === clientId && !snapshot.challengeId), dirty: snapshot.dirty || generation.current !== acknowledged.current,
     dirtyIds, pending, saving: saving || snapshot.saving, error: error ?? snapshot.error, conflict,
     replaceSets, save, discard, overwriteHost, reloadHost, activePortId, ports, connectedPortIds, openSetEditor,
+    quickSendProviders, selectedQuickSendView, quickSendViewState, selectQuickSendView, retryQuickSendView,
+    reportQuickSendViewRect, openPluginSettings,
   };
 }

@@ -231,3 +231,60 @@
   color: var(--text-secondary);
   font-size: var(--text-xs);
 }
+
+/* ==================== Plugin StatusBar Items ==================== */
+.statusbar-plugin-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 24ch;
+  min-width: 0;
+  height: 20px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.statusbar-plugin-item-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.statusbar-plugin-item.is-clickable {
+  border: none;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+button.statusbar-plugin-item.is-clickable:hover {
+  background: var(--bg-hover);
+}
+
+button.statusbar-plugin-item.is-clickable:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 1px;
+}
+
+.statusbar-plugin-item.is-color-accent {
+  color: var(--accent-color);
+}
+
+.statusbar-plugin-item.is-color-success {
+  color: var(--text-success);
+}
+
+.statusbar-plugin-item.is-color-warning {
+  color: var(--text-warning);
+}
+
+.statusbar-plugin-item.is-color-error {
+  color: var(--text-error);
+}
+
+.statusbar-plugin-item.is-color-muted {
+  color: var(--text-tertiary);
+}

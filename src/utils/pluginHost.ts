@@ -31,6 +31,7 @@ import { PluginFsContext, pluginFsTransferables, releasePluginFsResultWithRetry 
 import { MAX_VIEW_BINARY_TRANSFER_BYTES, VIEW_BINARY_ACK_TIMEOUT_MS } from './pluginViewBinary';
 import { checkOpAllowed } from './pluginRpc';
 import { removePluginPanel } from './pluginPanelRegistry';
+import { clearPluginRuntimeStatusItems } from './pluginStatusBarRegistry';
 import { PluginLogQuota } from './pluginLogQuota';
 import { syncStorePluginConfigs } from './pluginConfigSnapshot';
 import type { PluginManifestView } from '../types';
@@ -697,6 +698,7 @@ export class PluginSession {
     this.pendingControls.length = 0;
     this.eventBytes = 0;
     this.droppedRxEvents = false;
+    clearPluginRuntimeStatusItems(this.pluginId);
     notifySessionListeners();
   }
 
@@ -1091,6 +1093,7 @@ export class PluginHostManager {
       this.starts.delete(pluginId);
     }
     removePluginPanel(pluginId);
+    clearPluginRuntimeStatusItems(pluginId);
   }
 
   /**

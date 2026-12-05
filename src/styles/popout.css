@@ -112,6 +112,73 @@
   min-width: 0;
 }
 
+/* Optional plugin panel provider switcher */
+.quicksend-provider-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.quicksend-provider-select {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 22px 0 8px;
+  border-radius: 5px;
+  font-size: var(--text-xs);
+}
+
+.quicksend-provider-alert {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--text-warning) 35%, var(--border-subtle));
+  background: color-mix(in srgb, var(--text-warning) 10%, var(--bg-secondary));
+  color: var(--text-warning);
+  font-size: var(--text-xs);
+}
+
+.quicksend-provider-alert-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 160px;
+  overflow-wrap: anywhere;
+}
+
+.quicksend-provider-alert-text > svg {
+  flex-shrink: 0;
+}
+
+.quicksend-provider-alert-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.quicksend-plugin-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  background: var(--bg-primary);
+}
+
+.quicksend-plugin-loading {
+  margin: auto;
+  padding: var(--space-4);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
 /* Recessed mode pill tabs */
 .quicksend-mode-tabs {
   flex-shrink: 0;

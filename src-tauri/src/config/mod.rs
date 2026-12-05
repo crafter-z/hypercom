@@ -208,11 +208,13 @@ pub struct PortGroupEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct DisplayView {
+pub struct PluginViewPreference {
     pub plugin_id: String,
     pub install_generation: String,
     pub view_id: String,
 }
+
+pub type DisplayView = PluginViewPreference;
 /// 串口元数据（备注名 / 隐藏状态 / 工作模式，issue #4-9；模式字段 issue #11）。
 /// 备注名与隐藏状态是端口级 UI 状态，此前仅存内存、重启即丢；
 /// 现在随 config.json 持久化，启动时按 `port_id` 回填到端口列表。
@@ -378,6 +380,12 @@ pub struct AppConfig {
     /// 插件市场索引地址；默认使用官方市场，用户可替换。
     #[serde(default = "default_plugin_marketplace_url")]
     pub plugin_marketplace_url: String,
+    /// 当前激活的插件主题 ID（null = 使用宿主默认主题）。
+    pub plugin_theme_id: Option<String>,
+    /// 右侧停靠栏绑定的插件视图偏好。
+    pub right_dock_view: Option<PluginViewPreference>,
+    /// 快捷发送弹出窗接管插件视图偏好。
+    pub quick_send_view: Option<PluginViewPreference>,
 
     // --- 设置实体（config.json 顶层 key，见 Entities）---
     #[serde(flatten)]
@@ -451,6 +459,9 @@ impl Default for AppConfig {
             plugin_proxy: String::new(),
             plugin_proxy_enabled: false,
             plugin_marketplace_url: default_plugin_marketplace_url(),
+            plugin_theme_id: None,
+            right_dock_view: None,
+            quick_send_view: None,
             entities: Entities::default(),
         }
     }
@@ -1016,6 +1027,11 @@ impl ConfigManager {
         );
         config.plugin_proxy = config.plugin_proxy.trim().to_string();
         config.plugin_marketplace_url = config.plugin_marketplace_url.trim().to_string();
+        config.plugin_theme_id = config
+            .plugin_theme_id
+            .take()
+            .map(|id| id.trim().chars().take(256).collect::<String>())
+            .filter(|id| !id.is_empty());
         if config.plugin_proxy.is_empty() {
             config.plugin_proxy_enabled = false;
         }
@@ -1450,6 +1466,9 @@ mod tests {
         assert_eq!(cfg.log_subdir_mode, "date");
         assert!(cfg.restore_session);
         assert!(cfg.diag_log_enabled);
+        assert_eq!(cfg.plugin_theme_id, None);
+        assert_eq!(cfg.right_dock_view, None);
+        assert_eq!(cfg.quick_send_view, None);
     }
 
     #[test]
@@ -2406,5 +2425,70 @@ mod tests {
             "command registry drift:\n  declared but not registered: {missing_registration:?}\n  registered but not declared: {dangling_registration:?}"
         );
         assert!(!registered.is_empty(), "generate_handler! parsed to an empty set");
+    }
+
+    #[test]
+    fn test_plugin_ui_customization_config_defaults_roundtrip_and_sanitization() {
+        // Legacy configs missing the new fields deserialize cleanly to None.
+        let legacy = legacy_config(serde_json::json!({}));
+        assert_eq!(legacy.plugin_theme_id, None);
+        assert_eq!(legacy.right_dock_view, None);
+        assert_eq!(legacy.quick_send_view, None);
+
+        let mut cfg = AppConfig {
+            plugin_theme_id: Some("  nord-dark  ".into()),
+            right_dock_view: Some(PluginViewPreference {
+                plugin_id: "com.example.dock".into(),
+                install_generation: "gen-1".into(),
+                view_id: "inspector".into(),
+            }),
+            quick_send_view: Some(PluginViewPreference {
+                plugin_id: "com.example.sender".into(),
+                install_generation: "gen-2".into(),
+                view_id: "pad".into(),
+            }),
+            ..AppConfig::default()
+        };
+        ConfigManager::validate_and_clamp(&mut cfg);
+        assert_eq!(cfg.plugin_theme_id.as_deref(), Some("nord-dark"));
+
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["pluginThemeId"], "nord-dark");
+        assert_eq!(
+            value["rightDockView"],
+            serde_json::json!({
+                "pluginId": "com.example.dock",
+                "installGeneration": "gen-1",
+                "viewId": "inspector"
+            })
+        );
+        assert_eq!(
+            value["quickSendView"],
+            serde_json::json!({
+                "pluginId": "com.example.sender",
+                "installGeneration": "gen-2",
+                "viewId": "pad"
+            })
+        );
+
+        let restored: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.plugin_theme_id, cfg.plugin_theme_id);
+        assert_eq!(restored.right_dock_view, cfg.right_dock_view);
+        assert_eq!(restored.quick_send_view, cfg.quick_send_view);
+
+        // Blank pluginThemeId collapses to None and long values truncate to 256 chars.
+        let mut blank = AppConfig {
+            plugin_theme_id: Some("   ".into()),
+            ..AppConfig::default()
+        };
+        ConfigManager::validate_and_clamp(&mut blank);
+        assert_eq!(blank.plugin_theme_id, None);
+
+        let mut overlong = AppConfig {
+            plugin_theme_id: Some("x".repeat(300)),
+            ..AppConfig::default()
+        };
+        ConfigManager::validate_and_clamp(&mut overlong);
+        assert_eq!(overlong.plugin_theme_id.as_deref().map(str::len), Some(256));
     }
 }

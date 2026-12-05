@@ -399,6 +399,12 @@ export interface AppConfig {
   pluginProxyEnabled: boolean;  // 是否启用插件代理
   /** URL of the plugin marketplace index; saved with ordinary settings. */
   pluginMarketplaceUrl: string;
+  /** Active plugin-contributed theme ID (null = host default). */
+  pluginThemeId?: string | null;
+  /** Remembered plugin view preference for the right dock panel. */
+  rightDockView?: PluginViewPreference | null;
+  /** Remembered plugin view preference taking over the quick-send popout window. */
+  quickSendView?: PluginViewPreference | null;
 
   // 设置实体（全部存入 config.json）
   sendCommandSets: SendCommandSet[];
@@ -482,6 +488,8 @@ export interface UIState {
   isConfigOpen: boolean;   // 配置弹窗是否打开
   configActiveTab: string; // 配置弹窗当前激活的Tab
   sidebarWidth: number;    // 左侧边栏宽度 (px)
+  rightDockWidth: number;  // 右侧插件停靠栏宽度 (px)
+  rightDockOpen: boolean;  // 右侧插件停靠栏是否展开
   operationPanelHeight: number; // 操作区高度 (px)
   isOperationPanelCollapsed: boolean;
   isHotkeyHelpOpen: boolean; // 快捷键帮助弹窗是否打开
@@ -534,6 +542,26 @@ export interface PluginToolDecl {
   inputSchema?: Record<string, unknown>;
 }
 
+/** 插件在状态栏声明的静态/可更新状态项（与后端 UiStatusItem 对齐）。 */
+export interface PluginUiStatusItem {
+  id: string;
+  text: string;
+  tooltip?: string | null;
+  icon?: string | null;
+  color?: string | null;
+  alignment?: 'left' | 'right' | null;
+  priority?: number;
+  clickable?: boolean;
+}
+
+/** 插件贡献的安全设计 token 主题（与后端 UiTheme 对齐）。 */
+export interface PluginUiTheme {
+  id: string;
+  name: string;
+  base: 'dark' | 'light';
+  tokens: Record<string, string>;
+}
+
 /** 插件 manifest 的 wire 视图（与后端 PluginManifestView 对齐）。 */
 export interface PluginManifestView {
   id: string;
@@ -556,6 +584,8 @@ export interface PluginManifestView {
     buttons: { id: string; label: string; icon?: string | null; target?: string | null }[];
     menuItems: { id: string; label: string; target?: string | null }[];
     views?: PluginViewDeclaration[];
+    statusItems?: PluginUiStatusItem[];
+    themes?: PluginUiTheme[];
   } | null;
 }
 

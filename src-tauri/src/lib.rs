@@ -987,6 +987,7 @@ pub fn run() {
             }
 
             if label == "quick-send" && matches!(event, tauri::WindowEvent::Destroyed) {
+                plugin::view_runtime::retire_host_window(window.app_handle(), "quick-send");
                 if let Ok(mut popouts) = window.state::<AppState>().popouts.lock() {
                     popouts.remove(label);
                 }

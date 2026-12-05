@@ -68,6 +68,14 @@ describe('plugin permission review', () => {
     expect(initialReviewSelection(plugin, true)).toEqual(['control:expose', 'terminal:read']);
   });
 
+  it('groups commands:read, commands:write, and workspace:read under workspace', () => {
+    const plugin = installation(['commands:read', 'commands:write', 'workspace:read']);
+    plugin.knownPermissions = [...plugin.knownPermissions, 'commands:read', 'commands:write', 'workspace:read'];
+    expect(groupedPermissions(reviewablePermissions(plugin))).toEqual([
+      { group: 'workspace', permissions: ['commands:read', 'commands:write', 'workspace:read'] },
+    ]);
+  });
+
   it('keeps review translations in matching order with matching placeholders', () => {
     function strings(language: string) {
       return Object.entries(i18n.getResourceBundle(language, 'translation') as Record<string, string>)

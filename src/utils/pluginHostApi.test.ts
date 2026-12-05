@@ -876,6 +876,12 @@ describe('host capability descriptor', () => {
         pluginTools: true,
         remotePorts: true,
         artifacts: true,
+        rightDock: true,
+        quickSendPanel: true,
+        statusBarItems: true,
+        pluginThemes: true,
+        commandSets: true,
+        workspaceActivePort: true,
       },
     });
     // Dispatched value is the frozen build-time descriptor: plugins can only
@@ -893,7 +899,53 @@ describe('host capability descriptor', () => {
         pluginTools: true,
         remotePorts: true,
         artifacts: true,
+        rightDock: true,
+        quickSendPanel: true,
+        statusBarItems: true,
+        pluginThemes: true,
+        commandSets: true,
+        workspaceActivePort: true,
       },
     });
+  });
+
+  it('dispatches ui.statusBar and command/workspace ops through executeHostApi', async () => {
+    const { getPluginStatusBarSnapshot, resetPluginStatusBarForTest } = await import('./pluginStatusBarRegistry');
+    resetPluginStatusBarForTest();
+    try {
+      const setRes = await executeHostApi('api.plugin', 'ui.statusBar.set', {
+        id: 'baud',
+        text: '115200',
+        alignment: 'right',
+        clickable: true,
+      }, { id: 'api.plugin', name: 'API Plugin', version: '1.0.0', description: '', apiVersion: '1.0', entry: 'main.js', permissions: [] });
+      expect(setRes).toEqual({ id: 'baud' });
+      expect(getPluginStatusBarSnapshot().right).toHaveLength(1);
+
+      const rmRes = await executeHostApi('api.plugin', 'ui.statusBar.remove', { id: 'baud' });
+      expect(rmRes).toEqual({ removed: true });
+      expect(getPluginStatusBarSnapshot().right).toHaveLength(0);
+
+      useAppStore.getState().setConfig({
+        pluginConfigs: [{
+          id: 'api.plugin',
+          installGeneration: 'api-install',
+          enabled: true,
+          grantedPermissions: ['commands:read', 'workspace:read'],
+        }],
+      });
+      useAppStore.getState().setPorts([{ id: 'COM7', name: 'COM7', status: 'connected', type: 'real', isHidden: false, mode: 'trx' }]);
+      const tabId = useAppStore.getState().openTab('COM7');
+      await expect(executeHostApi('api.plugin', 'workspace.activePort', null)).resolves.toEqual({
+        portId: 'COM7',
+        tabId,
+        tabKind: 'serial',
+        connected: true,
+        mode: 'trx',
+      });
+      await expect(executeHostApi('api.plugin', 'commands.listSets', null)).resolves.toEqual([]);
+    } finally {
+      resetPluginStatusBarForTest();
+    }
   });
 });

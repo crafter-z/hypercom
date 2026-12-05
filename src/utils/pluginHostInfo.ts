@@ -37,6 +37,18 @@ export interface PluginHostInfo {
     readonly remotePorts: boolean;
     /** 支持通过工作流与投影视图传递 Artifact 文件引用。 */
     readonly artifacts: boolean;
+    /** 支持右侧停靠插件视图区 (`right-dock` placement)。 */
+    readonly rightDock: boolean;
+    /** 支持快捷发送弹出窗插件接管 (`quick-send-panel` placement)。 */
+    readonly quickSendPanel: boolean;
+    /** 支持插件声明与更新状态栏条目。 */
+    readonly statusBarItems: boolean;
+    /** 支持插件贡献设计 token 主题。 */
+    readonly pluginThemes: boolean;
+    /** 支持插件读写并触发宿主快捷指令集。 */
+    readonly commandSets: boolean;
+    /** 支持只读查询工作区当前活动串口。 */
+    readonly workspaceActivePort: boolean;
     // 未来能力在这里增量添加；不要复用/改变已有字段语义。
   };
 }
@@ -50,5 +62,11 @@ export const PLUGIN_HOST_INFO: PluginHostInfo = Object.freeze({
     pluginTools: true,
     remotePorts: true,
     artifacts: true,
+    rightDock: true,
+    quickSendPanel: true,
+    statusBarItems: true,
+    pluginThemes: true,
+    commandSets: true,
+    workspaceActivePort: true,
   }),
 });

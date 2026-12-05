@@ -86,6 +86,8 @@ pub struct Binding {
     pub tab_session_id: String, pub view_instance_id: String,
     #[serde(default)]
     pub port_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_window: Option<String>,
     pub worker_epoch: u64, pub stream_epoch: u64,
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -261,13 +263,14 @@ pub async fn create(source: tauri::Webview, state: &AppState, binding: Binding) 
         if registry.live.contains_key(&session.binding.view_instance_id) { return Err(error("原生视图身份已存在")); }
         registry.live.insert(session.binding.view_instance_id.clone(), session.clone());
     }
+    let target_window = resolve_host_window(&source, session.binding.host_window.as_deref())?;
     let id = session.binding.view_instance_id.clone();
     let app = source.app_handle().clone();
     let result = on_ui(&app, move || {
         #[cfg(windows)]
-        { windows::create(&source.window(), session, declaration, resources, web_data_dir) }
+        { windows::create(&target_window, session, declaration, resources, web_data_dir) }
         #[cfg(not(windows))]
-        { let _ = (source, session, declaration, resources, web_data_dir); Err("此平台尚未通过原生隔离策略验收，不开放插件视图".into()) }
+        { let _ = (target_window, session, declaration, resources, web_data_dir); Err("此平台尚未通过原生隔离策略验收，不开放插件视图".into()) }
     }).await;
     if result.is_err() { retire_registry(Some(&id), None); }
     result
@@ -394,12 +397,34 @@ pub async fn create_projected(
     }
     result
 }
+fn resolve_host_window(
+    source: &tauri::Webview,
+    host_window: Option<&str>,
+) -> Result<tauri::Window, CommandError> {
+    if host_window == Some("quick-send") {
+        let webview_window = source
+            .app_handle()
+            .get_webview_window("quick-send")
+            .ok_or_else(|| error("目标弹出窗口未打开"))?;
+        Ok(webview_window.as_ref().window())
+    } else {
+        Ok(source.window())
+    }
+}
+
 fn input_permission(view: &UiView) -> Option<&'static str> { match view.input.as_str() { "bytes" => Some("rx:bytes"), "lines" => Some("terminal:read"), _ => None } }
 fn validate_binding(binding: &Binding, view: &UiView) -> Result<(), CommandError> {
     if !view.placements.contains(&binding.placement)
         || binding.bound_port_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 512)
         || ((view.input != "none" || view.port_binding == "required" || binding.placement == "serial-content") && binding.bound_port_id.is_none())
         || (view.port_binding == "none" && binding.bound_port_id.is_some()) { return Err(error("视图端口绑定或放置方式非法")); }
+    if binding.placement == "quick-send-panel" {
+        if binding.host_window.as_deref() != Some("quick-send") {
+            return Err(error("快捷发送弹出视图必须绑定 quick-send 宿主窗口"));
+        }
+    } else if !matches!(binding.host_window.as_deref(), None | Some("main")) {
+        return Err(error("视图宿主窗口非法"));
+    }
     Ok(())
 }
 
@@ -432,11 +457,12 @@ pub async fn update(source: tauri::Webview, id: String, rect: Rect, occlusions: 
     let session = session(&id, source.app_handle())?;
     validate_rect(&rect).map_err(error)?;
     validate_occlusions(occlusions.as_deref()).map_err(error)?;
+    let target_window = resolve_host_window(&source, session.binding.host_window.as_deref())?;
     let app = source.app_handle().clone();
     on_ui(&app, move || {
         if !session.alive.load(Ordering::Acquire) { return Err("视图已退休".into()); }
-        #[cfg(windows)] { windows::update(&source.window(), &id, rect, occlusions, visible, revision) }
-        #[cfg(not(windows))] { let _ = (source, id, rect, occlusions, visible, revision); Err("不支持原生隔离视图".into()) }
+        #[cfg(windows)] { windows::update(&target_window, &id, rect, occlusions, visible, revision) }
+        #[cfg(not(windows))] { let _ = (target_window, id, rect, occlusions, visible, revision); Err("不支持原生隔离视图".into()) }
     }).await
 }
 fn document_identity(message: &Value) -> Result<String, CommandError> {
@@ -533,21 +559,42 @@ pub async fn send(source: tauri::Webview, id: String, mut message: Value) -> Res
         #[cfg(not(windows))] { let _ = (id, literal); Err("不支持原生隔离视图".into()) }
     }).await
 }
-fn retire_registry(id: Option<&str>, plugin: Option<&str>) -> Vec<String> {
+fn retire_matching(mut predicate: impl FnMut(&Session) -> bool) -> Vec<String> {
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
     let ids: Vec<_> = registry
         .live
         .iter()
-        .filter(|(key, session)| {
-            id.is_none_or(|id| id == key.as_str())
-                && plugin.is_none_or(|plugin| !session.projected && plugin == session.binding.plugin_id)
-        })
+        .filter(|(_, session)| predicate(session))
         .map(|(id, _)| id.clone())
         .collect();
-    for id in &ids { if let Some(session) = registry.live.remove(id) { session.alive.store(false, Ordering::Release); } }
+    for id in &ids {
+        if let Some(session) = registry.live.remove(id) {
+            session.alive.store(false, Ordering::Release);
+        }
+    }
     #[cfg(any(windows, test))]
     prune_binary_rates(&mut registry);
     ids
+}
+fn retire_registry(id: Option<&str>, plugin: Option<&str>) -> Vec<String> {
+    retire_matching(|session| {
+        id.is_none_or(|id| id == session.binding.view_instance_id)
+            && plugin.is_none_or(|plugin| !session.projected && plugin == session.binding.plugin_id)
+    })
+}
+pub fn retire_host_window(app: &tauri::AppHandle, window_label: &str) {
+    let ids = retire_matching(|session| session.binding.host_window.as_deref() == Some(window_label));
+    if ids.is_empty() {
+        return;
+    }
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(windows)]
+        for id in ids {
+            windows::destroy(&id);
+        }
+        #[cfg(not(windows))]
+        let _ = ids;
+    });
 }
 #[cfg(any(windows, test))]
 fn prune_binary_rates(registry: &mut Registry) {
@@ -585,16 +632,11 @@ fn view_retired_by_grants(session: &Session, grants: &[String]) -> bool {
         || (!session.trusted_web && session.clipboard != grants.iter().any(|p| p == "clipboard"))
 }
 pub async fn retire_denied(app: &tauri::AppHandle, plugin: &str, grants: &[String]) -> Result<(), CommandError> {
-    let ids = {
-        let mut registry = registry().lock().map_err(|e| error(e.to_string()))?;
-        let ids: Vec<_> = registry.live.iter().filter(|(_, session)| !session.projected && session.binding.plugin_id == plugin
-            && view_retired_by_grants(session, grants))
-            .map(|(id, _)| id.clone()).collect();
-        for id in &ids { if let Some(session) = registry.live.remove(id) { session.alive.store(false, Ordering::Release); } }
-        #[cfg(any(windows, test))]
-        prune_binary_rates(&mut registry);
-        ids
-    };
+    let ids = retire_matching(|session| {
+        !session.projected
+            && session.binding.plugin_id == plugin
+            && view_retired_by_grants(session, grants)
+    });
     on_ui_bounded(app, VIEW_TEARDOWN_TIMEOUT, move || { #[cfg(windows)] for id in ids { windows::destroy(&id); } #[cfg(not(windows))] let _ = ids; Ok(()) }).await
 }
 pub async fn destroy(source: tauri::Webview, id: String) -> Result<(), CommandError> {
@@ -948,7 +990,7 @@ mod tests {
     #[test]
     fn documents_reject_replaced_and_unknown_identities() {
         let session = Session {
-            binding: Binding { plugin_id: "com.example.view".into(), install_generation: "generation".into(), view_id: "view".into(), tab_id: String::new(), placement: "workspace-tab".into(), bound_port_id: None, tab_session_id: String::new(), view_instance_id: String::new(), port_mode: None, worker_epoch: 1, stream_epoch: 0 },
+            binding: Binding { plugin_id: "com.example.view".into(), install_generation: "generation".into(), view_id: "view".into(), tab_id: String::new(), placement: "workspace-tab".into(), bound_port_id: None, tab_session_id: String::new(), view_instance_id: String::new(), port_mode: None, host_window: None, worker_epoch: 1, stream_epoch: 0 },
             alive: Arc::new(AtomicBool::new(true)), trusted_web: false, clipboard: false, projected: false, permission: None,
             #[cfg(windows)]
             interaction_rate: Mutex::new(InteractionRate::new()),
@@ -1014,7 +1056,7 @@ mod tests {
     #[test]
     fn validates_fixed_port_and_placement_contract() {
         let view = UiView { id: "table".into(), label: "Table".into(), mode: plugin::ViewMode::Isolated, worker: true, entry: "ui/main.js".into(), styles: vec![], assets: vec![], modes: vec!["trx".into()], input: "bytes".into(), placements: vec!["workspace-tab".into()], port_binding: "required".into(), restore_on_startup: false };
-        let mut binding = Binding { plugin_id: "com.example.ui".into(), install_generation: "generation".into(), view_id: "table".into(), tab_id: uuid::Uuid::new_v4().to_string(), placement: "workspace-tab".into(), bound_port_id: Some("COM3".into()), tab_session_id: uuid::Uuid::new_v4().to_string(), view_instance_id: uuid::Uuid::new_v4().to_string(), port_mode: Some("trx".into()), worker_epoch: 1, stream_epoch: 0 };
+        let mut binding = Binding { plugin_id: "com.example.ui".into(), install_generation: "generation".into(), view_id: "table".into(), tab_id: uuid::Uuid::new_v4().to_string(), placement: "workspace-tab".into(), bound_port_id: Some("COM3".into()), tab_session_id: uuid::Uuid::new_v4().to_string(), view_instance_id: uuid::Uuid::new_v4().to_string(), port_mode: Some("trx".into()), host_window: None, worker_epoch: 1, stream_epoch: 0 };
         assert!(validate_binding(&binding, &view).is_ok());
         binding.bound_port_id = None; assert!(validate_binding(&binding, &view).is_err());
         binding.bound_port_id = Some("COM3".into()); binding.placement = "serial-content".into();
@@ -1022,10 +1064,49 @@ mod tests {
     }
 
     #[test]
+    fn validates_host_window_for_dock_and_quick_send_placements() {
+        let dock_view = UiView {
+            id: "dock".into(), label: "Dock".into(), mode: plugin::ViewMode::Isolated,
+            worker: true, entry: "ui/dock.js".into(), styles: vec![], assets: vec![],
+            modes: vec!["trx".into()], input: "none".into(),
+            placements: vec!["right-dock".into()], port_binding: "optional".into(),
+            restore_on_startup: false,
+        };
+        let mut dock_binding = Binding {
+            plugin_id: "com.example.ui".into(), install_generation: "generation".into(),
+            view_id: "dock".into(), tab_id: uuid::Uuid::new_v4().to_string(),
+            placement: "right-dock".into(), bound_port_id: None,
+            tab_session_id: uuid::Uuid::new_v4().to_string(),
+            view_instance_id: uuid::Uuid::new_v4().to_string(),
+            port_mode: None, host_window: None, worker_epoch: 1, stream_epoch: 0,
+        };
+        assert!(validate_binding(&dock_binding, &dock_view).is_ok());
+        dock_binding.host_window = Some("main".into());
+        assert!(validate_binding(&dock_binding, &dock_view).is_ok());
+        dock_binding.host_window = Some("quick-send".into());
+        assert!(validate_binding(&dock_binding, &dock_view).is_err());
+
+        let popout_view = UiView {
+            placements: vec!["quick-send-panel".into()],
+            ..dock_view
+        };
+        let mut popout_binding = Binding {
+            placement: "quick-send-panel".into(),
+            host_window: Some("quick-send".into()),
+            ..dock_binding
+        };
+        assert!(validate_binding(&popout_binding, &popout_view).is_ok());
+        popout_binding.host_window = None;
+        assert!(validate_binding(&popout_binding, &popout_view).is_err());
+        popout_binding.host_window = Some("main".into());
+        assert!(validate_binding(&popout_binding, &popout_view).is_err());
+    }
+
+    #[test]
     fn clipboard_grant_changes_retire_only_isolated_views() {
         fn session(trusted_web: bool, clipboard: bool, permission: Option<&'static str>) -> Session {
             Session {
-                binding: Binding { plugin_id: "com.example.view".into(), install_generation: "generation".into(), view_id: "view".into(), tab_id: String::new(), placement: "workspace-tab".into(), bound_port_id: None, tab_session_id: String::new(), view_instance_id: String::new(), port_mode: None, worker_epoch: 1, stream_epoch: 0 },
+                binding: Binding { plugin_id: "com.example.view".into(), install_generation: "generation".into(), view_id: "view".into(), tab_id: String::new(), placement: "workspace-tab".into(), bound_port_id: None, tab_session_id: String::new(), view_instance_id: String::new(), port_mode: None, host_window: None, worker_epoch: 1, stream_epoch: 0 },
                 alive: Arc::new(AtomicBool::new(true)), trusted_web, clipboard, projected: false, permission,
                 #[cfg(windows)]
                 interaction_rate: Mutex::new(InteractionRate::new()),
@@ -1063,6 +1144,7 @@ mod tests {
                 tab_session_id: id.into(),
                 view_instance_id: id.into(),
                 port_mode: None,
+                host_window: None,
                 worker_epoch: 1,
                 stream_epoch: 0,
             },
@@ -1098,5 +1180,57 @@ mod tests {
         // Cleanup the projected test entry by explicit id
         let cleaned = retire_registry(Some(&projected_id), None);
         assert_eq!(cleaned, vec![projected_id]);
+    }
+
+    #[test]
+    fn retire_matching_retires_sessions_by_host_window() {
+        let qs_id = format!("test-qs-{}", uuid::Uuid::new_v4());
+        let main_id = format!("test-main-{}", uuid::Uuid::new_v4());
+        let make_session = |id: &str, host_window: Option<&str>| Arc::new(Session {
+            binding: Binding {
+                plugin_id: "com.example.host".into(),
+                install_generation: "gen-1".into(),
+                view_id: "dock".into(),
+                tab_id: id.into(),
+                placement: if host_window == Some("quick-send") { "quick-send-panel" } else { "right-dock" }.into(),
+                bound_port_id: None,
+                tab_session_id: id.into(),
+                view_instance_id: id.into(),
+                port_mode: None,
+                host_window: host_window.map(str::to_string),
+                worker_epoch: 1,
+                stream_epoch: 0,
+            },
+            alive: Arc::new(AtomicBool::new(true)),
+            trusted_web: false,
+            clipboard: false,
+            projected: false,
+            permission: None,
+            #[cfg(windows)]
+            interaction_rate: Mutex::new(InteractionRate::new()),
+            control_rate: Mutex::new(TokenBucket::new(128.0)),
+            timeline_preview_rate: Mutex::new(TokenBucket::new(TIMELINE_PREVIEW_RATE)),
+            timeline_control_rate: Mutex::new(TokenBucket::new(TIMELINE_CONTROL_RATE)),
+            #[cfg(windows)]
+            binary_rate_reported: AtomicBool::new(false),
+            document: Mutex::new(DocumentState::default()),
+        });
+
+        let qs_session = make_session(&qs_id, Some("quick-send"));
+        let main_session = make_session(&main_id, None);
+        {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.live.insert(qs_id.clone(), Arc::clone(&qs_session));
+            reg.live.insert(main_id.clone(), Arc::clone(&main_session));
+        }
+
+        let retired = retire_matching(|session| session.binding.host_window.as_deref() == Some("quick-send"));
+        assert!(retired.contains(&qs_id));
+        assert!(!retired.contains(&main_id));
+        assert!(!qs_session.alive.load(Ordering::Acquire));
+        assert!(main_session.alive.load(Ordering::Acquire));
+
+        let cleaned = retire_registry(Some(&main_id), None);
+        assert_eq!(cleaned, vec![main_id]);
     }
 }

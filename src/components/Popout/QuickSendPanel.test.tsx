@@ -3,14 +3,37 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import QuickSendPanel from './QuickSendPanel';
+import type { PopoutSync } from './usePopoutSync';
 import type { TextSendConfig } from '../../types';
+
+const mockSyncState: Partial<PopoutSync> = {};
+const selectQuickSendViewMock = vi.fn();
+const retryQuickSendViewMock = vi.fn();
+const reportQuickSendViewRectMock = vi.fn();
+const openPluginSettingsMock = vi.fn();
+
+function resetSyncState(overrides: Partial<PopoutSync> = {}) {
+  Object.keys(mockSyncState).forEach((key) => {
+    delete mockSyncState[key as keyof PopoutSync];
+  });
+  Object.assign(mockSyncState, {
+    sets: [],
+    activePortId: 'COM1',
+    ports: [{ id: 'COM1', name: 'COM1' }],
+    connectedPortIds: new Set(['COM1']),
+    dirtyIds: new Set(),
+    ready: true,
+    dirty: false,
+    pending: false,
+    saving: false,
+    error: null,
+    ...overrides,
+  });
+}
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../../services/tauri', () => ({ popoutEventService: { emitSendCommand: vi.fn() } }));
-vi.mock('./usePopoutSync', () => ({ usePopoutSync: () => ({
-  sets: [], activePortId: 'COM1', ports: [{ id: 'COM1', name: 'COM1' }], connectedPortIds: new Set(['COM1']),
-  dirtyIds: new Set(), ready: true, dirty: false, pending: false, saving: false, error: null,
-}) }));
+vi.mock('./usePopoutSync', () => ({ usePopoutSync: () => mockSyncState }));
 vi.mock('./usePanelTextConfig', async () => {
   const { useState } = await import('react');
   return { usePanelTextConfig: () => {
@@ -18,13 +41,27 @@ vi.mock('./usePanelTextConfig', async () => {
     return { config, patchConfig: (patch: Partial<TextSendConfig>) => setConfig(current => ({ ...current, ...patch })) };
   } };
 });
-vi.mock('./QuickSendList', () => ({ default: () => null }));
-vi.mock('./QuickSendText', () => ({ default: () => null }));
+vi.mock('./QuickSendList', () => ({ default: () => <div data-testid="builtin-list" /> }));
+vi.mock('./QuickSendText', () => ({ default: () => <div data-testid="builtin-text" /> }));
 
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    cb(0);
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    disconnect() {}
+  });
+  selectQuickSendViewMock.mockClear();
+  retryQuickSendViewMock.mockClear();
+  reportQuickSendViewRectMock.mockClear();
+  openPluginSettingsMock.mockClear();
+  resetSyncState();
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -39,6 +76,7 @@ afterEach(async () => {
 const ending = () => host.querySelector<HTMLSelectElement>('[aria-label="quickSend.lineEnding"]');
 const formats = () => host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="quickSend.format"] [role="radio"]');
 const modeTabs = () => host.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+const providerSelect = () => host.querySelector<HTMLSelectElement>('[aria-label="quickSend.providerLabel"]');
 
 describe('popout send options use shared semantics', () => {
   it('hides text-only line ending and format controls in list mode and shows explicit Follow target', () => {
@@ -76,5 +114,133 @@ describe('popout send options use shared semantics', () => {
     expect(document.activeElement).toBe(formats()[1]);
     await act(async () => formats()[1].click());
     expect(formats()[1].getAttribute('aria-checked')).toBe('true');
+  });
+});
+
+describe('quick-send popout plugin takeover', () => {
+  const provider = {
+    pluginId: 'acme.deck',
+    pluginName: 'Acme Deck',
+    installGeneration: 'gen-1',
+    viewId: 'quick',
+    label: 'Custom Deck',
+  };
+
+  it('hides the provider selector when no providers exist and no plugin view is selected', () => {
+    expect(providerSelect()).toBeNull();
+  });
+
+  it('switches to a plugin provider, mounts the plugin host, and reports its bounding rect', async () => {
+    resetSyncState({
+      quickSendProviders: [provider],
+      selectedQuickSendView: null,
+      quickSendViewState: { status: 'unavailable', error: null, instanceId: null, code: null },
+      selectQuickSendView: selectQuickSendViewMock,
+      retryQuickSendView: retryQuickSendViewMock,
+      reportQuickSendViewRect: reportQuickSendViewRectMock,
+      openPluginSettings: openPluginSettingsMock,
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+
+    const select = providerSelect()!;
+    expect(select).not.toBeNull();
+    expect([...select.options].map((o) => o.value)).toEqual(['', 'acme.deck/quick']);
+
+    await act(async () => {
+      select.value = 'acme.deck/quick';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(selectQuickSendViewMock).toHaveBeenCalledWith({
+      pluginId: 'acme.deck',
+      installGeneration: 'gen-1',
+      viewId: 'quick',
+    });
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 12,
+      y: 44,
+      left: 12,
+      top: 44,
+      right: 332,
+      bottom: 444,
+      width: 320,
+      height: 400,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    resetSyncState({
+      quickSendProviders: [provider],
+      selectedQuickSendView: { pluginId: 'acme.deck', installGeneration: 'gen-1', viewId: 'quick' },
+      quickSendViewState: { status: 'loading', error: null, instanceId: 'inst-1', code: null },
+      selectQuickSendView: selectQuickSendViewMock,
+      retryQuickSendView: retryQuickSendViewMock,
+      reportQuickSendViewRect: reportQuickSendViewRectMock,
+      openPluginSettings: openPluginSettingsMock,
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+
+    expect(host.querySelector('.quicksend-plugin-host')).not.toBeNull();
+    expect(host.querySelector('.quicksend-plugin-loading')?.textContent).toBe('pluginViews.loading');
+    expect(reportQuickSendViewRectMock).toHaveBeenCalledWith(
+      { x: 12, y: 44, width: 320, height: 400, zoomPercent: 100 },
+      true,
+    );
+    const listWrapper = host.querySelector('[data-testid="builtin-list"]')?.parentElement;
+    const textWrapper = host.querySelector('[data-testid="builtin-text"]')?.parentElement;
+    expect(listWrapper?.style.display).toBe('none');
+    expect(textWrapper?.style.display).toBe('none');
+
+    vi.restoreAllMocks();
+  });
+
+  it('falls back to built-in Command Deck with alert actions when selected plugin view is unavailable', async () => {
+    resetSyncState({
+      quickSendProviders: [provider],
+      selectedQuickSendView: { pluginId: 'acme.deck', installGeneration: 'gen-1', viewId: 'quick' },
+      quickSendViewState: { status: 'unavailable', error: 'crashed', instanceId: null, code: 'runtime' },
+      selectQuickSendView: selectQuickSendViewMock,
+      retryQuickSendView: retryQuickSendViewMock,
+      reportQuickSendViewRect: reportQuickSendViewRectMock,
+      openPluginSettings: openPluginSettingsMock,
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+
+    const alert = host.querySelector<HTMLElement>('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain('pluginViews.failure.runtime');
+    expect(host.querySelector('.quicksend-plugin-host')).toBeNull();
+    expect(host.querySelector('[data-testid="builtin-list"]')?.parentElement?.style.display).toBe('contents');
+    expect(modeTabs()).toHaveLength(2);
+
+    const buttons = [...alert!.querySelectorAll('button')];
+    const settingsBtn = buttons.find((b) => b.textContent === 'pluginViews.openSettings')!;
+    const retryBtn = buttons.find((b) => b.textContent === 'pluginViews.retry')!;
+    const builtinBtn = buttons.find((b) => b.textContent === 'quickSend.providerSwitchBuiltin')!;
+    expect(settingsBtn).toBeTruthy();
+    expect(retryBtn).toBeTruthy();
+    expect(builtinBtn).toBeTruthy();
+
+    await act(async () => settingsBtn.click());
+    await act(async () => retryBtn.click());
+    await act(async () => builtinBtn.click());
+    expect(openPluginSettingsMock).toHaveBeenCalledTimes(1);
+    expect(retryQuickSendViewMock).toHaveBeenCalledTimes(1);
+    expect(selectQuickSendViewMock).toHaveBeenCalledWith(null);
+
+    // Structural failure hides retry button
+    resetSyncState({
+      quickSendProviders: [],
+      selectedQuickSendView: { pluginId: 'acme.deck', installGeneration: 'gen-1', viewId: 'quick' },
+      quickSendViewState: { status: 'unavailable', error: 'missing grant', instanceId: null, code: 'grant-missing' },
+      selectQuickSendView: selectQuickSendViewMock,
+      retryQuickSendView: retryQuickSendViewMock,
+      reportQuickSendViewRect: reportQuickSendViewRectMock,
+      openPluginSettings: openPluginSettingsMock,
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+    const structuralAlert = host.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(structuralAlert.textContent).toContain('pluginViews.failure.grant-missing');
+    expect([...structuralAlert.querySelectorAll('button')].some((b) => b.textContent === 'pluginViews.retry')).toBe(false);
+    expect([...providerSelect()!.options].some((o) => o.value === 'acme.deck/quick')).toBe(true);
   });
 });

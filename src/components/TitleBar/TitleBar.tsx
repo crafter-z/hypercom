@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getActivePortId, useAppStore } from '../../stores/useAppStore';
 import { useSystemStore } from '../../stores/useSystemStore';
-import { Settings, Search, Keyboard, BookOpen, Minus, Square, X, Minimize2, Pin, PinOff, Info, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Settings, Search, Keyboard, BookOpen, Minus, Square, X, Minimize2, Pin, PinOff, Info, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { openHelpCenter } from '../../utils/help/helpNavigation';
 
@@ -10,6 +10,7 @@ const TitleBar: React.FC<{ onGlobalSearch: () => void }> = ({ onGlobalSearch }) 
   const toggleConfigModal = useSystemStore((state) => state.toggleConfigModal);
   const setUIState = useSystemStore((state) => state.setUIState);
   const sidebarCollapsed = useSystemStore((state) => state.ui.sidebarCollapsed);
+  const rightDockOpen = useSystemStore((state) => state.ui.rightDockOpen);
   const [isMaximized, setIsMaximized] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
   const { t } = useTranslation();
@@ -150,6 +151,16 @@ const TitleBar: React.FC<{ onGlobalSearch: () => void }> = ({ onGlobalSearch }) 
           onClick={handleTogglePin}
         >
           {isPinned ? <PinOff size={15} /> : <Pin size={15} />}
+        </button>
+        <button
+          type="button"
+          className={`btn btn-icon btn-sm titlebar-help${rightDockOpen ? ' active' : ''}`}
+          title={t('pluginDock.toggle')}
+          aria-label={t('pluginDock.toggle')}
+          aria-pressed={rightDockOpen}
+          onClick={() => setUIState({ rightDockOpen: !rightDockOpen })}
+        >
+          {rightDockOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
         </button>
         <button
           type="button"

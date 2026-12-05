@@ -1,5 +1,5 @@
 export type PluginViewInput = 'bytes' | 'lines' | 'none';
-export type PluginViewPlacement = 'serial-content' | 'workspace-tab';
+export type PluginViewPlacement = 'serial-content' | 'workspace-tab' | 'right-dock' | 'quick-send-panel';
 
 export interface PluginViewDeclaration {
   id: string;
@@ -28,6 +28,7 @@ export interface PluginViewBinding extends PluginViewPreference {
   placement: PluginViewPlacement;
   boundPortId: string | null;
   portMode: 'trx' | 'tty' | null;
+  hostWindow?: 'main' | 'quick-send';
   tabSessionId: string;
   viewInstanceId: string;
   /** 0 means an independent local page: no Worker peer for this document. */

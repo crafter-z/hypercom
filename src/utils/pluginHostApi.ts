@@ -32,6 +32,8 @@ import { PluginLogQuota } from './pluginLogQuota';
 import type { PluginManifestView } from '../types';
 import { exportPluginPanel } from './pluginPanelExport';
 import { executePluginViewApi } from './pluginViewRuntime';
+import { executePluginCommandWorkspaceApi, isPluginCommandWorkspaceOp } from './pluginCommandsApi';
+import { removePluginRuntimeStatusItem, setPluginRuntimeStatusItem } from './pluginStatusBarRegistry';
 import { executePluginHttp } from './pluginHttp';
 import { executePluginShell } from './pluginShell';
 import {
@@ -252,6 +254,18 @@ export async function executeHostApi(
     if (fileOp) return tasks.files.dispatch(op, args, assertAuthority);
     if (serialOp) return tasks.serial.execute(op, args, manifest, assertAuthority, handleId => tasks.files.readSource(handleId));
     if (processOp) return executePluginProcessApi(tasks.process, op, args, assertAuthority, manifest);
+  }
+  if (isPluginCommandWorkspaceOp(op)) {
+    const config = useAppStore.getState().config.pluginConfigs?.find(entry => entry.id === pluginId);
+    if (!config?.enabled) throw new Error('plugin disabled');
+    beforeSend?.();
+    const result = await executePluginCommandWorkspaceApi(op, args, {
+      pluginId,
+      manifest,
+      grantedPermissions: config.grantedPermissions,
+    });
+    beforeSend?.();
+    return result;
   }
   switch (op) {
     case 'fs.readRange':
@@ -711,6 +725,15 @@ export async function executeHostApi(
     case 'ui.panel.export': {
       await exportPluginPanel(pluginId, getPluginPanelSnapshot()[pluginId]?.buffer ?? '', beforeSend);
       return null;
+    }
+    case 'ui.statusBar.set': {
+      const item = setPluginRuntimeStatusItem(pluginId, manifest?.name ?? pluginId, args);
+      return { id: item.id };
+    }
+    case 'ui.statusBar.remove': {
+      const id = requireString(args, 'id');
+      const removed = removePluginRuntimeStatusItem(pluginId, id);
+      return { removed };
     }
     case 'rx.onLine':
     case 'rx.onBytes':

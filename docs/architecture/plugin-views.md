@@ -1,6 +1,6 @@
 # 插件隔离 UI 与工作区标签
 
-本模块是当前实现契约。支持在原始串口标签替换内容，或额外创建独立插件标签；独立标签可以绑定端口，也可以是无端口工具页面。作者接口、manifest 和打包说明只维护在[插件开发指南](../plugin-development.md#隔离-ui-与工作区标签)。
+本模块是当前实现契约。支持在原始串口标签替换内容（`serial-content`）、额外创建独立插件标签（`workspace-tab`，可绑定端口或作为无端口工具页）、停靠主窗口右侧停靠栏（`right-dock`），以及接管快捷发送弹出窗（`quick-send-panel`）。作者接口、manifest 和打包说明只维护在[插件开发指南](../plugin-development.md#隔离-ui-与工作区标签)。
 
 ## 承载与平台边界
 
@@ -12,7 +12,7 @@
 
 ## 原生安全执行点
 
-`plugin/view_runtime/mod.rs` 的 create/update/send/destroy 检查真实来源 WebView 为 main。create 在 plugin_io 中验证启用、installGeneration、声明视图/placement/input、授权、当前端口/mode及资源，随后进入 UI 线程创建控件。状态提交和原生调用不跨 await 持有 config mutex。
+`plugin/view_runtime/mod.rs` 的 create/update/send/destroy 检查真实来源 WebView 为 main。create 在 plugin_io 中验证启用、installGeneration、声明视图/placement/input、授权、当前端口/mode及资源，随后进入 UI 线程创建控件。`validate_binding` 与 `resolve_host_window` 按 `binding.host_window` 路由承载窗口：`quick-send-panel` 必须绑定 `hostWindow: "quick-send"` 并附着至已打开的 `"quick-send"` 弹出窗；其余放置方式仅允许缺省或 `"main"`。状态提交和原生调用不跨 await 持有 config mutex。
 
 资源快照只包含 entry/styles/assets 及隔离模式的宿主 shell/SDK，拒绝 data/、保留命名空间（`__host/` 不可被插件声明覆盖）、路径别名、链接/reparse/hardlinks、非普通文件及额度越界。插件脚本为普通 bundle，不直接拼入主窗 React DOM。Native send 只接受 `init`/`state`/`environment`/`binary-chunk`/`binary-ack`/`timeline-seek`/`timeline-cancel` JSON：按类型分别限制信封大小并转义为 SDK dispatcher（`__hypercomViewDispatch`）的固定调用，不接受源码 eval；未知类型、缺失文档身份或分片非法直接拒绝。
 
@@ -80,6 +80,16 @@ preview 150ms / commit 2s 超时只结算协调器等待者并显示slow，不�
 
 `pluginViewRuntime` 负责授权、候选视图、唯一键、动作票据、实例、native 生命周期及状态发布。`useAppStore` 只保存轻量标签描述/偏好，不保存模型/控件。同一插件仍一个 PluginSession/Worker，由 Worker SDK按 viewInstanceId 串行派发各会话输入。
 
+### 停靠栏与快捷发送单实例宿主槽
+
+除动态工作区标签外，`pluginViewRuntime` 使用 `isVirtualSlotId` 管理两个单实例虚拟宿主槽位（仍共享每插件/全局实例上限并按 `slotIdentity` 去重）：
+
+- **`right-dock`（`RIGHT_DOCK_SLOT_ID`）**：`hostWindow: 'main'`，选中视图持久化在 `config.rightDockView`（`PluginViewPreference | null`），展开状态与宽度由 `ui.rightDockOpen` / `ui.rightDockWidth`（`RightDockResizeHandle`）控制，由主窗 `PluginRightDock`（`App.tsx`）承载；当视图声明 `portBinding: 'required'` 或 `input !== 'none'` 时，`resolveRightDockBoundPortId` 将绑定端口解析为当前活动工作区串口（`getActivePortId`）；参与主窗 `overlayBlocked` 与 `currentOcclusions` 裁剪。
+- **`quick-send-panel`（`QUICK_SEND_SLOT_ID`）**：`hostWindow: 'quick-send'`，选中视图持久化在 `config.quickSendView`（`PluginViewPreference | null`）。
+  - **主窗托管创建与退休**：快捷发送弹出窗不运行 `PluginSession`，也不直接调用原生视图命令；主窗 `usePopoutBridge` 向弹出窗同步候选提供方、`selected`、`PluginViewState`，并接收弹出窗发来的几何矩形（`placeQuickSendPluginView` 携带弹出窗局部 `occlusions`）与重试意图，由主窗 `pluginViewRuntime` 独占创建、更新和退休原生控件。`isOverlayBlockedFor` 对 `hostWindow: 'quick-send'` 豁免主窗模态遮罩抑制。
+  - **关窗自动销毁**：`src-tauri/src/lib.rs` 在 `"quick-send"` 窗口触发 `WindowEvent::Destroyed` 时调用 `plugin::view_runtime::retire_host_window` 自动销毁托管的原生子 WebView，主窗同时通过 `setQuickSendPopoutActive(false)` 退休 `QUICK_SEND_SLOT_ID`。
+  - **优雅回退内置 Command Deck**：`QuickSendPanel`（`QuickSendPluginHost`）在所选视图处于 `unavailable` 时渲染内联失败提示条（本地化 `PluginViewFailureCode` 原因、设置入口、可重试故障的重试按钮及切回内置入口），并自动回退显示内置 `QuickSendList` / `QuickSendText` Command Deck，确保快捷发送可用。
+
 ## 打开动作与会话
 
 宿主“显示方式”只能替换当前 serial 标签；“在新标签打开”及工具页选择器创建独立 plugin 标签。Worker tabs.* 另需 ui:tabs，只管理自身标签，固定标签由用户关闭。
@@ -133,7 +143,7 @@ environment 按值去重并在页内 SDK 合并为最新一条，不逐条排队
 
 ## 持久化
 
-serial替换偏好 displayView保存在portMeta，走已有 CAS 安全元数据保存链。plugin 独立标签布局描述在 session.json，只恢复 `restoreOnStartup` 声明；不保存 params、模型、句柄或票据。恢复后的标签按显式 `TabItem.kind`、当前安装代次和权限重新校验。
+serial替换偏好 displayView保存在portMeta，单实例宿主槽偏好保存在 `config.rightDockView` 与 `config.quickSendView`，均走已有 CAS 安全元数据保存链；plugin 独立标签布局描述在 session.json，只恢复 `restoreOnStartup` 声明；不保存 params、模型、句柄或票据。恢复后的标签与槽位按显式 `TabItem.kind` / 槽位身份、`migrateRememberedPages`、当前安装代次和权限重新校验。
 
 恢复等待权威manifest/代次/启用/授权/placement/mode；缺失/禁用只恢复宿主占位，不执行代码或恢复授权。
 

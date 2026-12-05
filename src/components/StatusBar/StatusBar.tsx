@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useSyncExternalStore } from 'react';
 import { useOutsideDismiss } from '../shared/useOutsideDismiss';
 import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
 import { useTranslation } from 'react-i18next';
@@ -10,6 +10,14 @@ import { Cpu, MemoryStick, ArrowUpCircle, ArrowDownCircle, PlugZap, Timer, Info 
 import { useSystemStatus } from '../../hooks';
 import { readJsHeapMb } from '../../utils/jsHeap';
 import { trafficStats } from '../../utils/trafficStats';
+import { safeCssColor } from '../../utils/cssColor';
+import {
+  dispatchPluginStatusBarClick,
+  getPluginStatusBarSnapshot,
+  subscribePluginStatusBar,
+  type RegisteredStatusBarItem,
+} from '../../utils/pluginStatusBarRegistry';
+import { pluginIcon } from '../Sidebar/pluginIcon';
 import DisconnectBanner from './DisconnectBanner';
 import NotificationCenter from './NotificationCenter';
 
@@ -43,7 +51,54 @@ interface RateDisplay {
   peakTx: number;
 }
 
+const SEMANTIC_STATUS_COLOR_CLASSES: Record<string, string> = {
+  accent: 'is-color-accent',
+  success: 'is-color-success',
+  warning: 'is-color-warning',
+  error: 'is-color-error',
+  muted: 'is-color-muted',
+};
+
+const PluginStatusBarItem: React.FC<{ item: RegisteredStatusBarItem }> = ({ item }) => {
+  const colorClass = item.colorKind === 'semantic' && item.color
+    ? SEMANTIC_STATUS_COLOR_CLASSES[item.color] ?? ''
+    : '';
+  const inlineColor = item.colorKind === 'css' ? safeCssColor(item.color) : null;
+  const className = [
+    'statusbar-item',
+    'statusbar-plugin-item',
+    item.clickable ? 'is-clickable' : '',
+    colorClass,
+  ].filter(Boolean).join(' ');
+  const style = inlineColor ? { color: inlineColor } : undefined;
+  const title = item.tooltip || `${item.pluginName}: ${item.text}`;
+
+  if (item.clickable) {
+    return (
+      <button
+        type="button"
+        className={className}
+        style={style}
+        title={title}
+        aria-label={title}
+        onClick={() => dispatchPluginStatusBarClick(item.pluginId, item.id)}
+      >
+        {item.icon ? pluginIcon(item.icon, 12) : null}
+        <span className="statusbar-plugin-item-text">{item.text}</span>
+      </button>
+    );
+  }
+
+  return (
+    <span className={className} style={style} title={title}>
+      {item.icon ? pluginIcon(item.icon, 12) : null}
+      <span className="statusbar-plugin-item-text">{item.text}</span>
+    </span>
+  );
+};
+
 const StatusBar: React.FC = () => {
+  const pluginStatus = useSyncExternalStore(subscribePluginStatusBar, getPluginStatusBarSnapshot);
   const systemStatus = useSystemStore((s) => s.systemStatus);
   const activePortId = useAppStore((s) => getActivePortId(s));
   // Subscribe only to the active port's counters. Subscribing to the whole map
@@ -198,6 +253,9 @@ const StatusBar: React.FC = () => {
           {t('statusBar.processMem')} {systemStatus.memoryUsedMb}MB
           <Cpu size={12} /> {systemStatus.cpuUsage.toFixed(1)}%
         </span>
+        {pluginStatus.left.map((item) => (
+          <PluginStatusBarItem key={item.key} item={item} />
+        ))}
       </div>
 
       <div className="statusbar-right">
@@ -238,6 +296,9 @@ const StatusBar: React.FC = () => {
         ) : (
           <span className="statusbar-item statusbar-primary">{t('statusBar.noPortSelected')}</span>
         )}
+        {pluginStatus.right.map((item) => (
+          <PluginStatusBarItem key={item.key} item={item} />
+        ))}
         <div className="statusbar-details" ref={detailsRef}>
           <button type="button" className="icon-btn" aria-expanded={detailsOpen}
             title={t('statusBar.details')} aria-label={t('statusBar.details')}

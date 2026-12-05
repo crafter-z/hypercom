@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { checkOpAllowed, OP_PERMISSIONS, checkPortScope, SENSITIVE_PERMISSIONS, PLUGIN_SERIAL_TASK_OPS } from './pluginRpc';
 import { PLUGIN_FILE_HANDLE_OPS } from './pluginFileHandle';
 import { PLUGIN_PROCESS_OPS } from './pluginProcess';
+import { PLUGIN_COMMAND_WORKSPACE_OPS } from './pluginCommandsApi';
 import { PLUGIN_BRIDGE_CODE } from './pluginBridge';
 import hostApiSource from './pluginHostApi.ts?raw';
 
@@ -17,7 +18,7 @@ describe('权限过滤矩阵（调用时校验，评审 v2 P7）', () => {
   it('covers every dispatched API operation with an explicit permission policy', () => {
     const dispatched = [...hostApiSource.matchAll(/case '([^']+)':/g)].map(match => match[1]);
     expect(dispatched.length).toBeGreaterThan(0);
-    const all = [...dispatched, ...PLUGIN_FILE_HANDLE_OPS, ...PLUGIN_SERIAL_TASK_OPS, ...PLUGIN_PROCESS_OPS];
+    const all = [...dispatched, ...PLUGIN_FILE_HANDLE_OPS, ...PLUGIN_SERIAL_TASK_OPS, ...PLUGIN_PROCESS_OPS, ...PLUGIN_COMMAND_WORKSPACE_OPS];
     expect([...new Set(all)].sort()).toEqual(Object.keys(OP_PERMISSIONS).sort());
   });
 
@@ -181,6 +182,24 @@ describe('权限过滤矩阵（调用时校验，评审 v2 P7）', () => {
     expect(checkOpAllowed('host.info', [])).toBeNull();
     expect(checkOpAllowed('host.info', ['serial:control'])).toBeNull();
   });
+
+  it('separates commands:read, commands:write, workspace:read and keeps statusBar permission-free', () => {
+    expect(checkOpAllowed('commands.listSets', [])).toContain('commands:read');
+    expect(checkOpAllowed('commands.getActiveSet', ['commands:write'])).toContain('commands:read');
+    expect(checkOpAllowed('commands.listSets', ['commands:read'])).toBeNull();
+    expect(checkOpAllowed('commands.getActiveSet', ['commands:read'])).toBeNull();
+
+    expect(checkOpAllowed('commands.sendSaved', ['commands:read'])).toContain('commands:write');
+    expect(checkOpAllowed('commands.saveSets', ['commands:read'])).toContain('commands:write');
+    expect(checkOpAllowed('commands.sendSaved', ['commands:write'])).toBeNull();
+    expect(checkOpAllowed('commands.saveSets', ['commands:write'])).toBeNull();
+
+    expect(checkOpAllowed('workspace.activePort', [])).toContain('workspace:read');
+    expect(checkOpAllowed('workspace.activePort', ['workspace:read'])).toBeNull();
+
+    expect(checkOpAllowed('ui.statusBar.set', [])).toBeNull();
+    expect(checkOpAllowed('ui.statusBar.remove', [])).toBeNull();
+  });
 });
 
 describe('serial.send per-port 作用域（评审 v2 P10 / 复审补强）', () => {
@@ -201,7 +220,7 @@ describe('serial.send per-port 作用域（评审 v2 P10 / 复审补强）', () 
   });
 
   it('敏感确认列出已交付的高风险能力', () => {
-    expect(SENSITIVE_PERMISSIONS).toEqual(['serial:control', 'serial:send', 'http:request', 'shell:open', 'shell:execute', 'fs:export-dir', 'fs:save', 'fs:write-dir']);
+    expect(SENSITIVE_PERMISSIONS).toEqual(['serial:control', 'serial:send', 'commands:write', 'http:request', 'shell:open', 'shell:execute', 'fs:export-dir', 'fs:save', 'fs:write-dir']);
   });
 });
 

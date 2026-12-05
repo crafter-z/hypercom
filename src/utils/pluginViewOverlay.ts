@@ -67,7 +67,7 @@ export function startPluginViewOverlayGuard(): () => void {
     if (event.button !== 0) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest('.pane-resize-handle, .operation-panel-resize-handle, .sidebar-resize-handle, .tab-item')) {
+    if (target.closest('.pane-resize-handle, .operation-panel-resize-handle, .sidebar-resize-handle, .right-dock-resize-handle, .tab-item')) {
       dragActive = true; updateObservedOverlay();
     }
   };

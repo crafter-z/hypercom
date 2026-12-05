@@ -14,8 +14,19 @@ import { getRxPipeline } from '../utils/rxPipeline';
 import { snapshotTerminalLines } from '../utils/terminal/viewportManager';
 import { discardEntityDraft, getEntityEditorSnapshot, replaceEntityDraft, saveEntityDraft, subscribeEntityEditor } from '../utils/entityEditor';
 import type { SendCommandSet } from '../types';
-import type { CommandEditorClientIdentity, CommandEditorSnapshot } from '../services/tauri';
+import type { CommandEditorClientIdentity, CommandEditorSnapshot, QuickSendProviderOption } from '../services/tauri';
 import { registerEditorParticipant } from '../utils/editorLeave';
+import { subscribePluginViews } from '../utils/pluginConfigSnapshot';
+import {
+  getAvailablePluginViews,
+  getPluginViewState,
+  placeQuickSendPluginView,
+  QUICK_SEND_SLOT_ID,
+  retryPluginView,
+  selectQuickSendView,
+  setQuickSendPopoutActive,
+  subscribePluginViewState,
+} from '../utils/pluginViewRuntime';
 
 /**
  * 终端快照行数上限（R3）：缓冲接近 memoryLimitMb 时整包快照载荷过大，
@@ -68,6 +79,20 @@ export function usePopoutBridge() {
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
     let cancelled = false;
+    const emitQuickSendProviderState = () => {
+      if (cancelled || typeof popoutEventService.emitQuickSendProviders !== 'function') return;
+      const providers: QuickSendProviderOption[] = getAvailablePluginViews(null, 'quick-send-panel').map((item) => ({
+        pluginId: item.preference.pluginId,
+        pluginName: item.pluginName,
+        installGeneration: item.preference.installGeneration,
+        viewId: item.preference.viewId,
+        label: item.declaration.label,
+      }));
+      const selected = useAppStore.getState().config.quickSendView ?? null;
+      const state = getPluginViewState(QUICK_SEND_SLOT_ID);
+      void Promise.resolve(popoutEventService.emitQuickSendProviders({ providers, selected, state }))
+        .catch((e) => console.debug('[usePopoutBridge] emitQuickSendProviders failed:', e));
+    };
     // Native destruction need not run the client's React cleanup. Do not wait
     // 15 seconds for a reply from a WebView that no longer exists.
     const leaveClient = async (action: 'save' | 'discard'): Promise<boolean> => {
@@ -323,12 +348,68 @@ export function usePopoutBridge() {
             useAppStore.getState().ports.map((p) => ({ portId: p.id, status: p.status }))
           )
           .catch((e) => console.debug('[usePopoutBridge] emitPortStatusesSync failed:', e));
+        setQuickSendPopoutActive(true);
+        emitQuickSendProviderState();
       })
       .then((u) => {
         if (cancelled) u();
         else unlisteners.push(u);
       })
       .catch((e) => console.debug('[usePopoutBridge] onRequestSync failed:', e));
+
+    if (typeof popoutEventService.onQuickSendSelectView === 'function') {
+      Promise.resolve(
+        popoutEventService.onQuickSendSelectView(({ preference }) => {
+          if (cancelled) return;
+          if (preference !== null) setQuickSendPopoutActive(true);
+          selectQuickSendView(preference);
+        }),
+      )
+        .then((u) => {
+          if (typeof u === 'function') {
+            if (cancelled) u();
+            else unlisteners.push(u);
+          }
+        })
+        .catch((e) => console.debug('[usePopoutBridge] onQuickSendSelectView failed:', e));
+    }
+
+    if (typeof popoutEventService.onQuickSendViewRect === 'function') {
+      Promise.resolve(
+        popoutEventService.onQuickSendViewRect(({ rect, visible, occlusions }) => {
+          if (cancelled) return;
+          const active = visible || rect.width > 0 || rect.height > 0;
+          setQuickSendPopoutActive(active);
+          if (active) {
+            placeQuickSendPluginView(rect, visible, occlusions);
+          }
+        }),
+      )
+        .then((u) => {
+          if (typeof u === 'function') {
+            if (cancelled) u();
+            else unlisteners.push(u);
+          }
+        })
+        .catch((e) => console.debug('[usePopoutBridge] onQuickSendViewRect failed:', e));
+    }
+
+    if (typeof popoutEventService.onQuickSendRetryView === 'function') {
+      Promise.resolve(
+        popoutEventService.onQuickSendRetryView(() => {
+          if (cancelled) return;
+          setQuickSendPopoutActive(true);
+          retryPluginView(QUICK_SEND_SLOT_ID);
+        }),
+      )
+        .then((u) => {
+          if (typeof u === 'function') {
+            if (cancelled) u();
+            else unlisteners.push(u);
+          }
+        })
+        .catch((e) => console.debug('[usePopoutBridge] onQuickSendRetryView failed:', e));
+    }
 
     // 终端弹窗请求历史快照：终端行是主窗内存态（不在 SQLite），故由主窗一次性
     // 回推当前缓冲 + 显示态。request→reply 保证快照晚于弹窗监听器注册到达。
@@ -390,12 +471,27 @@ export function usePopoutBridge() {
         .catch(error => console.debug('[usePopoutBridge] editor snapshot failed:', error));
     });
 
+    const unsubscribePluginViews = subscribePluginViews(() => {
+      emitQuickSendProviderState();
+    });
+    const unsubscribePluginViewState = subscribePluginViewState(() => {
+      emitQuickSendProviderState();
+    });
+
     // 活动标签变更 → 广播新 portId，弹窗更新发送目标指示。
     const unsubscribeApp = useAppStore.subscribe((state, prevState) => {
-      if (cancelled || getActivePortId(state) === getActivePortId(prevState)) return;
-      popoutEventService
-        .emitActiveTabChanged({ portId: getActivePortId(state) })
-        .catch((e) => console.debug('[usePopoutBridge] emitActiveTabChanged failed:', e));
+      if (cancelled) return;
+      if (getActivePortId(state) !== getActivePortId(prevState)) {
+        popoutEventService
+          .emitActiveTabChanged({ portId: getActivePortId(state) })
+          .catch((e) => console.debug('[usePopoutBridge] emitActiveTabChanged failed:', e));
+      }
+      if (
+        !jsonEqual(state.config.quickSendView ?? null, prevState.config.quickSendView ?? null) ||
+        !jsonEqual(state.config.pluginConfigs, prevState.config.pluginConfigs)
+      ) {
+        emitQuickSendProviderState();
+      }
     });
 
     return () => {
@@ -404,7 +500,10 @@ export function usePopoutBridge() {
       unregisterClient();
       unsubscribeRules();
       unsubscribeEditor();
+      unsubscribePluginViews();
+      unsubscribePluginViewState();
       unsubscribeApp();
+      setQuickSendPopoutActive(false);
     };
   }, [t]);
 }

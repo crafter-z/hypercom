@@ -1,7 +1,12 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useAppStore } from '../../stores/useAppStore';
 import { fileService } from '../../services/tauri';
 import { CONFIG_BOUNDS } from '../../utils/bounds';
+import {
+  findPluginTheme,
+  getPluginThemesSnapshot,
+  subscribePluginThemes,
+} from '../../utils/pluginThemeRegistry';
 
 /** 把已在 store 里的值收敛到配置边界（来源见 `CONFIG_BOUNDS`，与设置页同一张表）。 */
 function clampToBounds(value: number, bounds: readonly [number, number]): number {
@@ -18,6 +23,10 @@ function clampToBounds(value: number, bounds: readonly [number, number]): number
  */
 const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const theme = useAppStore((s) => s.config.theme);
+  const pluginThemeId = useAppStore((s) => s.config.pluginThemeId ?? null);
+  useSyncExternalStore(subscribePluginThemes, getPluginThemesSnapshot);
+  const activePluginTheme = findPluginTheme(pluginThemeId);
+  const appliedTokensRef = useRef<string[]>([]);
   const terminalFontSize = useAppStore((s) => s.config.terminalFontSize);
   const terminalFont = useAppStore((s) => s.config.terminalFont);
   const uiFont = useAppStore((s) => s.config.uiFont);
@@ -29,6 +38,27 @@ const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   useEffect(() => {
     const root = document.documentElement;
+    for (const token of appliedTokensRef.current) {
+      root.style.removeProperty(token);
+    }
+    appliedTokensRef.current = [];
+
+    if (activePluginTheme) {
+      root.setAttribute('data-theme', activePluginTheme.base);
+      const applied: string[] = [];
+      for (const [token, value] of Object.entries(activePluginTheme.tokens)) {
+        root.style.setProperty(token, value);
+        applied.push(token);
+      }
+      appliedTokensRef.current = applied;
+      return () => {
+        for (const token of appliedTokensRef.current) {
+          root.style.removeProperty(token);
+        }
+        appliedTokensRef.current = [];
+      };
+    }
+
     if (theme === 'system') {
       const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
       const applySystemTheme = () => {
@@ -40,7 +70,7 @@ const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     } else {
       root.setAttribute('data-theme', theme);
     }
-  }, [theme]);
+  }, [theme, activePluginTheme]);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--font-size-terminal', `${terminalFontSize}px`);

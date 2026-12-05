@@ -16,6 +16,8 @@ const defaultUIState: UIState = {
   isConfigOpen: false,
   configActiveTab: 'general',
   sidebarWidth: 260,
+  rightDockWidth: 340,
+  rightDockOpen: false,
   // 200px 无法完整展示「发送区 + 参数区」两行控件（issue #2-6），
   // 提高到 280px 保证首次启动即完整可见（可拖拽范围仍为 [160, 600]）。
   operationPanelHeight: 280,

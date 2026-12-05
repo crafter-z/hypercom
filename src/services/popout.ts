@@ -13,6 +13,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import type { SendCommand, SendCommandSet, TerminalLine, TerminalState } from '../types';
+import type { PluginViewPreference, PluginViewRect, PluginViewportRect, PluginViewState } from '../types/pluginViews';
 import type { EntityEditorSnapshot } from '../utils/entityEditor';
 
 
@@ -269,6 +270,29 @@ export interface UiScaleChangedPayload {
   percent: number;
 }
 
+/** Quick-Send 弹出窗可切换的插件面板提供方描述。 */
+export interface QuickSendProviderOption {
+  pluginId: string;
+  pluginName: string;
+  installGeneration: string;
+  viewId: string;
+  label: string;
+}
+
+/** 主窗 → Quick-Send 弹窗：当前可用插件面板列表、已选视图与状态。 */
+export interface QuickSendProvidersPayload {
+  providers: QuickSendProviderOption[];
+  selected: PluginViewPreference | null;
+  state: PluginViewState;
+}
+
+/** Quick-Send 弹窗 → 主窗：宿主容器边界与可见性（供主窗放置原生插件视图）。 */
+export interface QuickSendViewRectPayload {
+  rect: PluginViewRect;
+  visible: boolean;
+  occlusions?: PluginViewportRect[];
+}
+
 export const popoutEventService = {
   /** 弹窗 → 主窗：请求发送。 */
   onSendCommand: (callback: (payload: PopoutSendCommandPayload) => void) => {
@@ -368,6 +392,34 @@ export const popoutEventService = {
     });
   },
 
+  /** 主窗 → Quick-Send 弹窗：同步可用插件面板提供方、选中视图与视图状态。 */
+  onQuickSendProviders: (callback: (payload: QuickSendProvidersPayload) => void) => {
+    return listen<QuickSendProvidersPayload>('popout:quick-send-providers', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** Quick-Send 弹窗 → 主窗：切换当前选中的快捷发送视图（null 为内置命令面板）。 */
+  onQuickSendSelectView: (callback: (payload: { preference: PluginViewPreference | null }) => void) => {
+    return listen<{ preference: PluginViewPreference | null }>('popout:quick-send-select-view', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** Quick-Send 弹窗 → 主窗：上报宿主容器几何矩形与可见性。 */
+  onQuickSendViewRect: (callback: (payload: QuickSendViewRectPayload) => void) => {
+    return listen<QuickSendViewRectPayload>('popout:quick-send-view-rect', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** Quick-Send 弹窗 → 主窗：请求重试当前失败的插件视图。 */
+  onQuickSendRetryView: (callback: () => void) => {
+    return listen('popout:quick-send-retry-view', () => {
+      callback();
+    });
+  },
+
   emitSendCommand: (payload: PopoutSendCommandPayload): Promise<void> => {
     return emit('popout:send-command', payload);
   },
@@ -407,5 +459,25 @@ export const popoutEventService = {
 
   emitUiScaleChanged: (percent: number): Promise<void> => {
     return emit('ui-scale:changed', { percent });
+  },
+
+  /** 主窗 → Quick-Send 弹窗：推送可用插件面板列表、选中视图与状态。 */
+  emitQuickSendProviders: (payload: QuickSendProvidersPayload): Promise<void> => {
+    return emit('popout:quick-send-providers', payload);
+  },
+
+  /** Quick-Send 弹窗 → 主窗：请求切换插件面板视图。 */
+  emitQuickSendSelectView: (preference: PluginViewPreference | null): Promise<void> => {
+    return emit('popout:quick-send-select-view', { preference });
+  },
+
+  /** Quick-Send 弹窗 → 主窗：上报插件视图宿主区域矩形。 */
+  emitQuickSendViewRect: (payload: QuickSendViewRectPayload): Promise<void> => {
+    return emit('popout:quick-send-view-rect', payload);
+  },
+
+  /** Quick-Send 弹窗 → 主窗：请求重试插件视图。 */
+  emitQuickSendRetryView: (): Promise<void> => {
+    return emit('popout:quick-send-retry-view', {});
   },
 };

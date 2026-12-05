@@ -2,6 +2,14 @@ import { useAppStore } from '../stores/useAppStore';
 import type { PluginStateSnapshot, PluginListResponse, PluginView } from '../types';
 import { pluginKv } from './pluginKv';
 import { rebuildPluginUi } from './pluginUiRegistry';
+import { rebuildPluginThemes } from './pluginThemeRegistry';
+import { rebuildPluginManifestStatusItems } from './pluginStatusBarRegistry';
+
+function rebuildPluginRegistries(views: PluginView[]): void {
+  rebuildPluginUi(views);
+  rebuildPluginThemes(views);
+  rebuildPluginManifestStatusItems(views);
+}
 
 let acceptedRevision = -1;
 let pluginViews: PluginView[] = [];
@@ -23,7 +31,7 @@ export function syncStorePluginConfigs(snapshot: PluginStateSnapshot): boolean {
     return [{ ...view, enabled: entry.enabled, grantedPermissions: entry.grantedPermissions, trustedWebGranted: entry.trustedWebGranted === true }];
   });
   state.setConfig({ revision: snapshot.revision, pluginConfigs: snapshot.pluginConfigs });
-  rebuildPluginUi(pluginViews);
+  rebuildPluginRegistries(pluginViews);
   for (const listener of viewListeners) listener();
   return true;
 }
@@ -32,7 +40,7 @@ export function syncStorePluginConfigs(snapshot: PluginStateSnapshot): boolean {
 export function syncPluginListSnapshot(snapshot: PluginListResponse): boolean {
   if (!syncStorePluginConfigs(snapshot)) return false;
   pluginViews = snapshot.plugins;
-  rebuildPluginUi(pluginViews);
+  rebuildPluginRegistries(pluginViews);
   for (const listener of viewListeners) listener();
   return true;
 }

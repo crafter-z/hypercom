@@ -1,4 +1,4 @@
-import { useAppStore, getTabPortId } from '../stores/useAppStore';
+import { useAppStore, getActivePortId, getTabPortId } from '../stores/useAppStore';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { PluginConfigEntry, PluginManifestView, PluginTabItem, PluginView, PortMetaEntry, TabItem } from '../types';
 import { RETRIABLE_PLUGIN_VIEW_FAILURES } from '../types/pluginViews';
@@ -16,7 +16,10 @@ import { sendToPort } from '../hooks/useSerialSend';
 import { checkPortScope } from './pluginRpc';
 import { boundedPluginViewJson } from './pluginViewJson';
 import { releaseUnusedPortState } from '../stores/releaseTerminalState';
-import { collectPortMeta, saveCurrentPortMeta } from '../hooks/useConfigPersistence';
+import { collectPortMeta, saveCurrentPortMeta, savePluginSlotPreference } from '../hooks/useConfigPersistence';
+
+export const RIGHT_DOCK_SLOT_ID = '00000000-0000-4000-8000-000000000001';
+export const QUICK_SEND_SLOT_ID = '00000000-0000-4000-8000-000000000002';
 
 const MAX_PER_PLUGIN = 8;
 const MAX_ALL = 16;
@@ -35,6 +38,8 @@ let runtimeGeneration = 0;
 let reconcileQueued = false;
 let overlayBlocked = false;
 let currentOcclusions: PluginViewportRect[] = [];
+let quickSendPopoutActive = false;
+let pendingQuickSendPlacement: { rect: PluginViewRect; visible: boolean; occlusions?: PluginViewportRect[] } | null = null;
 let nativeUnlisten: (() => void) | null = null;
 const records = new Map<string, ViewRecord>();
 const failures = new Map<string, string>();
@@ -77,6 +82,7 @@ interface ViewRecord {
   retirement: Promise<void> | null;
   visible: boolean;
   rect: PluginViewRect | null;
+  occlusions?: PluginViewportRect[];
   layoutRevision: number;
   revision: number;
   inFlight: { revision: number; bytes: number } | null;
@@ -300,6 +306,33 @@ function migrateRememberedPages(tabs: TabItem[]): boolean {
     else if (tab.kind === 'serial') persistSerialDisplayView(tab.portId, resolution.preference);
     migrated = true;
   }
+  const slotConfigs: Array<{ slotId: string; active: boolean; key: 'rightDockView' | 'quickSendView'; preference: PluginViewPreference | null | undefined }> = [
+    { slotId: RIGHT_DOCK_SLOT_ID, active: useSystemStore.getState().ui.rightDockOpen, key: 'rightDockView', preference: useAppStore.getState().config.rightDockView },
+    { slotId: QUICK_SEND_SLOT_ID, active: quickSendPopoutActive, key: 'quickSendView', preference: useAppStore.getState().config.quickSendView },
+  ];
+  for (const slot of slotConfigs) {
+    if (!slot.active || !slot.preference) continue;
+    const boundPortId = slot.slotId === RIGHT_DOCK_SLOT_ID ? resolveRightDockBoundPortId(slot.preference) : null;
+    const key = slotIdentity(slot.slotId, slot.preference, boundPortId, null);
+    present.add(key);
+    const resolution = reResolveInstallGeneration(slot.preference);
+    if (resolution.status === 'current') continue;
+    if (resolution.status === 'rejected') {
+      if (reportedRejections.get(key) === resolution.reason) continue;
+      reportedRejections.set(key, resolution.reason);
+      console.warn(`[pluginViewRuntime] remembered slot not restored: ${resolution.reason}`, {
+        slotId: slot.slotId, pluginId: slot.preference.pluginId, viewId: slot.preference.viewId,
+        storedGeneration: slot.preference.installGeneration,
+        currentGeneration: useAppStore.getState().config.pluginConfigs.find(item => item.id === slot.preference!.pluginId)?.installGeneration ?? null,
+      });
+      continue;
+    }
+    failures.delete(key);
+    reportedRejections.delete(key);
+    useAppStore.getState().setConfig({ [slot.key]: resolution.preference });
+    void savePluginSlotPreference(slot.key).catch(error => console.debug(`[pluginViewRuntime] persist ${slot.key} failed:`, error));
+    migrated = true;
+  }
   // Closed tabs must not accumulate rejection bookkeeping for the whole session.
   for (const key of reportedRejections.keys()) if (!present.has(key)) reportedRejections.delete(key);
   return migrated;
@@ -312,8 +345,39 @@ export function getAvailablePluginViews(portId: string | null, placement: Plugin
   }
   return result;
 }
+function isVirtualSlotId(id: string): boolean {
+  return id === RIGHT_DOCK_SLOT_ID || id === QUICK_SEND_SLOT_ID;
+}
+function isOverlayBlockedFor(record: ViewRecord): boolean {
+  return record.binding.hostWindow !== 'quick-send' && overlayBlocked;
+}
+function slotIdentity(
+  slotId: string,
+  preference: PluginViewPreference,
+  boundPortId: string | null,
+  remoteProfileId: string | null = null,
+): string {
+  return JSON.stringify([slotId, preference.pluginId, preference.installGeneration, preference.viewId, boundPortId, remoteProfileId]);
+}
+function resolveRightDockBoundPortId(preference: PluginViewPreference): string | null {
+  const view = getPluginViews()
+    .find(item => item.id === preference.pluginId && item.installGeneration === preference.installGeneration)
+    ?.manifest?.ui?.views?.find(item => item.id === preference.viewId);
+  if (view && (view.portBinding === 'required' || view.input !== 'none')) {
+    return getActivePortId(useAppStore.getState());
+  }
+  return null;
+}
+function clearSlotFailures(slotId: string): void {
+  for (const key of [...failures.keys()]) {
+    try {
+      const parts = JSON.parse(key) as unknown;
+      if (Array.isArray(parts) && parts[0] === slotId) failures.delete(key);
+    } catch { failures.delete(key); }
+  }
+}
 function identity(tab: TabItem, preference: PluginViewPreference): string {
-  return JSON.stringify([tab.id, preference.pluginId, preference.installGeneration, preference.viewId, getTabPortId(tab), tab.kind === 'plugin' ? (tab.remoteProfileId ?? null) : null]);
+  return slotIdentity(tab.id, preference, getTabPortId(tab), tab.kind === 'plugin' ? (tab.remoteProfileId ?? null) : null);
 }
 function live(record: ViewRecord): boolean { return record.alive && records.get(record.binding.tabId) === record; }
 function environment(record: ViewRecord): PluginViewEnvironment {
@@ -321,7 +385,7 @@ function environment(record: ViewRecord): PluginViewEnvironment {
   return {
     theme: state.config.theme === 'light' ? 'light' : 'dark', language: state.config.language,
     fontFamily: state.config.uiFont, fontSize: state.config.uiFontSize, zoomPercent: state.config.uiScalePercent,
-    visible: record.visible && !overlayBlocked, focused: state.activeTabId === record.binding.tabId,
+    visible: record.visible && !isOverlayBlockedFor(record), focused: state.activeTabId === record.binding.tabId,
     portStatus: record.binding.boundPortId ? state.ports.find(port => port.id === record.binding.boundPortId)?.status ?? 'disconnected' : null,
   };
 }
@@ -501,14 +565,23 @@ function retire(record: ViewRecord, reason: string | Error | null): void {
   record.latest = null; record.retained = null; record.inFlight = null; record.documentId = null;
   if (reason) {
     const code = failureCode(reason);
-    const tab = useAppStore.getState().tabs.find(item => item.id === record.binding.tabId);
-    const preference = tab && preferenceFor(tab);
-    // Latch only failures that already consumed a native instance and could
-    // immediately recur (mount/fail loop). A structural rejection is deterministic
-    // given the current install, so reconcile re-evaluates it cheaply every pass —
-    // latching it would mean re-enabling the plugin, re-granting the view or
-    // freeing an instance slot could never bring the page back.
-    if (tab && preference && LATCHED_PLUGIN_VIEW_FAILURES.has(code)) failures.set(identity(tab, preference), errorText(reason));
+    if (isVirtualSlotId(record.binding.tabId)) {
+      const preference = record.binding.tabId === RIGHT_DOCK_SLOT_ID
+        ? useAppStore.getState().config.rightDockView ?? null
+        : useAppStore.getState().config.quickSendView ?? null;
+      if (preference && LATCHED_PLUGIN_VIEW_FAILURES.has(code)) {
+        failures.set(slotIdentity(record.binding.tabId, preference, record.binding.boundPortId, null), errorText(reason));
+      }
+    } else {
+      const tab = useAppStore.getState().tabs.find(item => item.id === record.binding.tabId);
+      const preference = tab && preferenceFor(tab);
+      // Latch only failures that already consumed a native instance and could
+      // immediately recur (mount/fail loop). A structural rejection is deterministic
+      // given the current install, so reconcile re-evaluates it cheaply every pass —
+      // latching it would mean re-enabling the plugin, re-granting the view or
+      // freeing an instance slot could never bring the page back.
+      if (tab && preference && LATCHED_PLUGIN_VIEW_FAILURES.has(code)) failures.set(identity(tab, preference), errorText(reason));
+    }
     setState(record.binding.tabId, { status: 'unavailable', error: errorText(reason), instanceId: null, code });
   }
 }
@@ -517,7 +590,7 @@ export function failPluginViewInstance(pluginId: string, instanceId: string, rea
   if (record) fail(record, reason);
 }
 function updateTimelineVisibility(record: ViewRecord): void {
-  record.timeline?.setVisible(live(record) && record.nativeReady && record.workerReady && record.visible && !overlayBlocked);
+  record.timeline?.setVisible(live(record) && record.nativeReady && record.workerReady && record.visible && !isOverlayBlockedFor(record));
 }
 function updateReadyState(record: ViewRecord): void {
   updateTimelineVisibility(record);
@@ -537,7 +610,7 @@ export function markPluginViewWorkerReady(pluginId: string, instanceId: string):
 function fail(record: ViewRecord, error: unknown): void { if (live(record)) retire(record, error instanceof Error ? error : errorText(error)); }
 function armAck(record: ViewRecord): void {
   clearTimer(record, 'ackTimer');
-  if (record.inFlight && record.visible && !overlayBlocked) record.ackTimer = setTimeout(() => fail(record, failure('runtime', 'plugin UI did not acknowledge state')), 5000);
+  if (record.inFlight && record.visible && !isOverlayBlockedFor(record)) record.ackTimer = setTimeout(() => fail(record, failure('runtime', 'plugin UI did not acknowledge state')), 5000);
 }
 async function sendEnvironment(record: ViewRecord): Promise<void> {
   if (!live(record) || !record.nativeReady || !record.documentId) return;
@@ -560,7 +633,7 @@ function pendingBytes(pluginId: string): number {
   return total;
 }
 function flush(record: ViewRecord): void {
-  if ((!record.usesWorker && !record.remote) || !live(record) || !record.nativeReady || !record.workerReady || !record.visible || overlayBlocked || record.inFlight || !record.latest || !record.documentId) return;
+  if ((!record.usesWorker && !record.remote) || !live(record) || !record.nativeReady || !record.workerReady || !record.visible || isOverlayBlockedFor(record) || record.inFlight || !record.latest || !record.documentId) return;
   const remaining = 34 - (Date.now() - record.lastSentAt);
   if (remaining > 0) {
     if (record.flushTimer === null) record.flushTimer = setTimeout(() => { record.flushTimer = null; flush(record); }, remaining);
@@ -574,26 +647,81 @@ function flush(record: ViewRecord): void {
   void pluginViewService.send(record.binding.viewInstanceId, { type: 'state', documentId, revision, snapshot: next.snapshot })
     .catch(error => { if (live(record) && record.documentId === documentId) fail(record, error); });
 }
-async function createRecord(tab: TabItem, preference: PluginViewPreference, view: PluginViewDeclaration, plugin: PluginView): Promise<void> {
+async function createRecordForTarget(
+  target: {
+    id: string;
+    placement: PluginViewBinding['placement'];
+    boundPortId: string | null;
+    hostWindow?: 'main' | 'quick-send';
+  },
+  preference: PluginViewPreference,
+  view: PluginViewDeclaration,
+  plugin: PluginView,
+): Promise<void> {
   const usesWorker = view.worker !== false && (plugin.manifest?.entry?.length ?? 0) > 0;
   const worker = usesWorker ? pluginHost.get(preference.pluginId) : null;
   if (usesWorker && !worker?.loaded) {
     // Worker is restarting/disabled: never leave a stale `ready` state with a
     // dead instance id (the stock terminal would stay hidden). Reconcile runs
     // again when the session starts. Independent local pages never wait here.
-    setState(tab.id, unavailableState(failure('worker-unavailable', 'plugin Worker unavailable')));
+    setState(target.id, unavailableState(failure('worker-unavailable', 'plugin Worker unavailable')));
     return;
   }
   if (records.size >= MAX_ALL || [...records.values()].filter(record => record.binding.pluginId === preference.pluginId).length >= MAX_PER_PLUGIN) {
     // No latch: closing another plugin view frees a slot and the next pass mounts
     // this page. Retrying is still offered by the surface.
-    setState(tab.id, unavailableState(failure('capacity', 'plugin view instance capacity exceeded'))); return;
+    setState(target.id, unavailableState(failure('capacity', 'plugin view instance capacity exceeded'))); return;
   }
-  const tabSessionId = tabSessions.get(tab.id) ?? crypto.randomUUID(); tabSessions.set(tab.id, tabSessionId);
-  const portId = getTabPortId(tab);
-  const binding: PluginViewBinding = { ...preference, tabId: tab.id, placement: tab.kind === 'serial' ? 'serial-content' : 'workspace-tab', boundPortId: portId, portMode: portId ? useAppStore.getState().ports.find(port => port.id === portId)?.mode ?? 'trx' : null, tabSessionId, viewInstanceId: crypto.randomUUID(), workerEpoch: usesWorker ? worker!.epoch : 0, streamEpoch: 0 };
-  const record: ViewRecord = { binding, declaration: view, usesWorker, documentId: null, binarySender: null, binaryReceiver: null, timeline: null, alive: true, nativeCreated: false, nativeReady: false, nativeInitializing: false, workerReady: !usesWorker, retirement: null, visible: false, rect: null, layoutRevision: 0, revision: 0, inFlight: null, latest: null, retained: null, readyTimer: null, navigationReadyTimer: null, workerReadyTimer: null, ackTimer: null, flushTimer: null, lastSentAt: 0, unsubscribeInput: null, interactionTokens: 32, interactionTime: Date.now(), interactionDocumentRouted: false, lastEnvironment: '' };
-  records.set(tab.id, record); setState(tab.id, { status: 'loading', error: null, instanceId: binding.viewInstanceId, code: null });
+  const tabSessionId = tabSessions.get(target.id) ?? crypto.randomUUID(); tabSessions.set(target.id, tabSessionId);
+  const portId = target.boundPortId;
+  const binding: PluginViewBinding = {
+    ...preference,
+    tabId: target.id,
+    placement: target.placement,
+    boundPortId: portId,
+    portMode: portId ? useAppStore.getState().ports.find(port => port.id === portId)?.mode ?? 'trx' : null,
+    ...(target.hostWindow ? { hostWindow: target.hostWindow } : {}),
+    tabSessionId,
+    viewInstanceId: crypto.randomUUID(),
+    workerEpoch: usesWorker ? worker!.epoch : 0,
+    streamEpoch: 0,
+  };
+  const initialQuickSend = target.id === QUICK_SEND_SLOT_ID ? pendingQuickSendPlacement : null;
+  const record: ViewRecord = {
+    binding,
+    declaration: view,
+    usesWorker,
+    documentId: null,
+    binarySender: null,
+    binaryReceiver: null,
+    timeline: null,
+    alive: true,
+    nativeCreated: false,
+    nativeReady: false,
+    nativeInitializing: false,
+    workerReady: !usesWorker,
+    retirement: null,
+    visible: initialQuickSend?.visible ?? false,
+    rect: initialQuickSend?.rect ?? null,
+    ...(initialQuickSend?.occlusions ? { occlusions: initialQuickSend.occlusions } : {}),
+    layoutRevision: 0,
+    revision: 0,
+    inFlight: null,
+    latest: null,
+    retained: null,
+    readyTimer: null,
+    navigationReadyTimer: null,
+    workerReadyTimer: null,
+    ackTimer: null,
+    flushTimer: null,
+    lastSentAt: 0,
+    unsubscribeInput: null,
+    interactionTokens: 32,
+    interactionTime: Date.now(),
+    interactionDocumentRouted: false,
+    lastEnvironment: '',
+  };
+  records.set(target.id, record); setState(target.id, { status: 'loading', error: null, instanceId: binding.viewInstanceId, code: null });
   try {
     await pluginViewService.create(binding);
     if (!live(record)) { await pluginViewService.destroy(binding.viewInstanceId); return; }
@@ -602,7 +730,7 @@ async function createRecord(tab: TabItem, preference: PluginViewPreference, view
     // genuine native load/process failure still arrives as a native error.
     if (!record.nativeReady && !record.nativeInitializing && view.mode !== 'trusted-web') record.readyTimer = setTimeout(() => fail(record, failure('init-timeout', 'plugin UI initialization timed out')), 5000);
     if (usesWorker) {
-      if (!worker!.post({ type: 'view.open', payload: { context: binding, params: openParams.get(tab.id) ?? null, documentId: record.documentId } })) throw new Error('plugin Worker control capacity exceeded');
+      if (!worker!.post({ type: 'view.open', payload: { context: binding, params: openParams.get(target.id) ?? null, documentId: record.documentId } })) throw new Error('plugin Worker control capacity exceeded');
       if (!record.workerReady) record.workerReadyTimer = window.setTimeout(() => fail(record, failure('init-timeout', 'plugin parser initialization timed out')), 10000);
       record.unsubscribeInput = subscribePluginViewInput(binding, view.input, {
         onInput: (batch, streamEpoch, gapBefore) => {
@@ -617,6 +745,18 @@ async function createRecord(tab: TabItem, preference: PluginViewPreference, view
     }
     if (record.rect) await place(record);
   } catch (error) { fail(record, error); }
+}
+async function createRecord(tab: TabItem, preference: PluginViewPreference, view: PluginViewDeclaration, plugin: PluginView): Promise<void> {
+  return createRecordForTarget(
+    {
+      id: tab.id,
+      placement: tab.kind === 'serial' ? 'serial-content' : 'workspace-tab',
+      boundPortId: getTabPortId(tab),
+    },
+    preference,
+    view,
+    plugin,
+  );
 }
 
 async function handleRemoteArtifactPick(
@@ -858,8 +998,51 @@ function reconcile(): void {
   // current reviewed install first; the store write re-queues this pass, which
   // then mounts the page against the current manifest.
   if (migrateRememberedPages(state.tabs)) return;
-  const tabIds = new Set(state.tabs.map(tab => tab.id));
+  const slotTargets: Array<{
+    slotId: string;
+    preference: PluginViewPreference;
+    placement: 'right-dock' | 'quick-send-panel';
+    hostWindow: 'main' | 'quick-send';
+    boundPortId: string | null;
+  }> = [];
+  if (useSystemStore.getState().ui.rightDockOpen && state.config.rightDockView) {
+    slotTargets.push({
+      slotId: RIGHT_DOCK_SLOT_ID,
+      preference: state.config.rightDockView,
+      placement: 'right-dock',
+      hostWindow: 'main',
+      boundPortId: resolveRightDockBoundPortId(state.config.rightDockView),
+    });
+  }
+  if (quickSendPopoutActive && state.config.quickSendView) {
+    slotTargets.push({
+      slotId: QUICK_SEND_SLOT_ID,
+      preference: state.config.quickSendView,
+      placement: 'quick-send-panel',
+      hostWindow: 'quick-send',
+      boundPortId: null,
+    });
+  }
+  const activeIds = new Set([...state.tabs.map(tab => tab.id), ...slotTargets.map(target => target.slotId)]);
   for (const record of [...records.values()]) {
+    if (isVirtualSlotId(record.binding.tabId)) {
+      const target = slotTargets.find(item => item.slotId === record.binding.tabId);
+      if (!target) { retire(record, null); continue; }
+      try {
+        eligible(target.preference, target.boundPortId, target.placement);
+        if (slotIdentity(target.slotId, target.preference, target.boundPortId, null) !==
+          slotIdentity(record.binding.tabId, record.binding, record.binding.boundPortId, null)) {
+          retire(record, null);
+          continue;
+        }
+        if (record.usesWorker) {
+          const worker = pluginHost.get(target.preference.pluginId);
+          if (!worker?.loaded || worker.epoch !== record.binding.workerEpoch) { retire(record, failure('worker-stopped', 'plugin Worker stopped')); continue; }
+        }
+        void sendEnvironment(record).catch(error => fail(record, error));
+      } catch (error) { fail(record, error); }
+      continue;
+    }
     const tab = state.tabs.find(item => item.id === record.binding.tabId);
     const preference = tab && preferenceFor(tab);
     if (!tab || !preference) { retire(record, null); continue; }
@@ -882,11 +1065,14 @@ function reconcile(): void {
       void sendEnvironment(record).catch(error => fail(record, error));
     } catch (error) { fail(record, error); }
   }
-  for (const tabId of [...tabSessions.keys()]) if (!tabIds.has(tabId)) { tabSessions.delete(tabId); openParams.delete(tabId); }
-  const liveIdentityKeys = new Set(state.tabs.flatMap(tab => { const preference = preferenceFor(tab); return preference ? [identity(tab, preference)] : []; }));
+  for (const tabId of [...tabSessions.keys()]) if (!activeIds.has(tabId)) { tabSessions.delete(tabId); openParams.delete(tabId); }
+  const liveIdentityKeys = new Set([
+    ...state.tabs.flatMap(tab => { const preference = preferenceFor(tab); return preference ? [identity(tab, preference)] : []; }),
+    ...slotTargets.map(target => slotIdentity(target.slotId, target.preference, target.boundPortId, null)),
+  ]);
   for (const key of failures.keys()) if (!liveIdentityKeys.has(key)) failures.delete(key);
   let removed = false;
-  for (const tabId of Object.keys(states)) if (!tabIds.has(tabId)) { const copy = { ...states }; delete copy[tabId]; states = copy; removed = true; }
+  for (const tabId of Object.keys(states)) if (!activeIds.has(tabId)) { const copy = { ...states }; delete copy[tabId]; states = copy; removed = true; }
   if (removed) emit();
   for (const tab of state.tabs) {
     const preference = preferenceFor(tab);
@@ -905,10 +1091,33 @@ function reconcile(): void {
       setState(tab.id, unavailableState(error));
     }
   }
+  for (const target of slotTargets) {
+    if (records.has(target.slotId)) continue;
+    const key = slotIdentity(target.slotId, target.preference, target.boundPortId, null);
+    if (failures.has(key)) continue;
+    try {
+      const { plugin, view } = eligible(target.preference, target.boundPortId, target.placement);
+      void createRecordForTarget(
+        { id: target.slotId, placement: target.placement, boundPortId: target.boundPortId, hostWindow: target.hostWindow },
+        target.preference,
+        view,
+        plugin,
+      );
+    } catch (error) {
+      setState(target.slotId, unavailableState(error));
+    }
+  }
 }
 async function place(record: ViewRecord): Promise<void> {
   if (!live(record) || !record.nativeCreated || !record.rect) return;
-  await pluginViewService.update(record.binding.viewInstanceId, record.rect, record.visible && !overlayBlocked && record.nativeReady && record.workerReady, ++record.layoutRevision, currentOcclusions);
+  const occlusions = record.binding.hostWindow === 'quick-send' ? (record.occlusions ?? []) : currentOcclusions;
+  await pluginViewService.update(
+    record.binding.viewInstanceId,
+    record.rect,
+    record.visible && !isOverlayBlockedFor(record) && record.nativeReady && record.workerReady,
+    ++record.layoutRevision,
+    occlusions,
+  );
 }
 export function placePluginView(tabId: string, rect: PluginViewRect, visible: boolean): void {
   const record = records.get(tabId);
@@ -923,23 +1132,79 @@ export function placePluginView(tabId: string, rect: PluginViewRect, visible: bo
   void place(record).catch(error => fail(record, error));
   void sendEnvironment(record).catch(error => fail(record, error));
 }
+export function placeQuickSendPluginView(rect: PluginViewRect, visible: boolean, occlusions?: PluginViewportRect[]): void {
+  const normalized = occlusions !== undefined ? normalizeOcclusions(occlusions) : undefined;
+  if (quickSendPopoutActive) {
+    pendingQuickSendPlacement = { rect, visible, ...(normalized !== undefined ? { occlusions: normalized } : {}) };
+  }
+  const record = records.get(QUICK_SEND_SLOT_ID);
+  if (!record) return;
+  if (normalized !== undefined) record.occlusions = normalized;
+  placePluginView(QUICK_SEND_SLOT_ID, rect, visible);
+}
 export async function suppressPluginViews(suppressed: boolean, occlusions: PluginViewportRect[] = []): Promise<void> {
   currentOcclusions = normalizeOcclusions(occlusions);
   overlayBlocked = suppressed;
-  await Promise.all([...records.values()].map(async record => {
-    updateTimelineVisibility(record);
-    if (suppressed) clearTimer(record, 'ackTimer'); else { armAck(record); flush(record); }
-    try { await place(record); await sendEnvironment(record); } catch (error) {
-      fail(record, error);
-      // A failed visibility or exclusion update cannot authorize host overlays until the child is destroyed.
-      await record.retirement;
-    }
-  }));
+  await Promise.all([...records.values()]
+    .filter(record => record.binding.hostWindow !== 'quick-send')
+    .map(async record => {
+      updateTimelineVisibility(record);
+      if (suppressed) clearTimer(record, 'ackTimer'); else { armAck(record); flush(record); }
+      try { await place(record); await sendEnvironment(record); } catch (error) {
+        fail(record, error);
+        // A failed visibility or exclusion update cannot authorize host overlays until the child is destroyed.
+        await record.retirement;
+      }
+    }));
 }
 export function retryPluginView(tabId: string): void {
+  if (isVirtualSlotId(tabId)) {
+    const preference = tabId === RIGHT_DOCK_SLOT_ID
+      ? useAppStore.getState().config.rightDockView ?? null
+      : useAppStore.getState().config.quickSendView ?? null;
+    if (!preference) return;
+    clearSlotFailures(tabId);
+    const record = records.get(tabId);
+    if (record) retire(record, null);
+    queueReconcile();
+    return;
+  }
   const tab = useAppStore.getState().tabs.find(item => item.id === tabId); const preference = tab && preferenceFor(tab);
   if (!tab || !preference) return;
   failures.delete(identity(tab, preference)); const record = records.get(tabId); if (record) retire(record, null);
+  queueReconcile();
+}
+export function selectRightDockView(preference: PluginViewPreference | null): void {
+  const record = records.get(RIGHT_DOCK_SLOT_ID);
+  if (record) retire(record, null);
+  clearSlotFailures(RIGHT_DOCK_SLOT_ID);
+  useAppStore.getState().setConfig({ rightDockView: preference });
+  void savePluginSlotPreference('rightDockView').catch(error => console.debug('[pluginViewRuntime] persist rightDockView failed:', error));
+  if (preference !== null) {
+    useSystemStore.getState().setUIState({ rightDockOpen: true });
+  } else {
+    setState(RIGHT_DOCK_SLOT_ID, EMPTY_STATE);
+  }
+  queueReconcile();
+}
+export function selectQuickSendView(preference: PluginViewPreference | null): void {
+  const record = records.get(QUICK_SEND_SLOT_ID);
+  if (record) retire(record, null);
+  clearSlotFailures(QUICK_SEND_SLOT_ID);
+  useAppStore.getState().setConfig({ quickSendView: preference });
+  void savePluginSlotPreference('quickSendView').catch(error => console.debug('[pluginViewRuntime] persist quickSendView failed:', error));
+  if (preference === null) {
+    setState(QUICK_SEND_SLOT_ID, EMPTY_STATE);
+  }
+  queueReconcile();
+}
+export function setQuickSendPopoutActive(active: boolean): void {
+  quickSendPopoutActive = active;
+  if (!active) {
+    pendingQuickSendPlacement = null;
+    const record = records.get(QUICK_SEND_SLOT_ID);
+    if (record) retire(record, null);
+  }
   queueReconcile();
 }
 /** Reload installed code: retire that plugin's native pages and remount open
@@ -1120,8 +1385,12 @@ function ownedRecord(pluginId: string, args: unknown): { record: ViewRecord; obj
   const object = requireObject(args); const instanceId = requireString(object, 'instanceId');
   const record = [...records.values()].find(item => item.binding.viewInstanceId === instanceId);
   if (!record || !live(record) || record.binding.pluginId !== pluginId) throw new Error('plugin view session expired');
-  const tab = useAppStore.getState().tabs.find(item => item.id === record.binding.tabId);
-  if (!tab) throw new Error('plugin view tab closed');
+  const slotActive = record.binding.tabId === RIGHT_DOCK_SLOT_ID
+    ? useSystemStore.getState().ui.rightDockOpen && !!useAppStore.getState().config.rightDockView
+    : record.binding.tabId === QUICK_SEND_SLOT_ID
+      ? quickSendPopoutActive && !!useAppStore.getState().config.quickSendView
+      : useAppStore.getState().tabs.some(item => item.id === record.binding.tabId);
+  if (!slotActive) throw new Error('plugin view tab closed');
   eligible(record.binding, record.binding.boundPortId, record.binding.placement);
   if (record.usesWorker && pluginHost.get(pluginId)?.epoch !== record.binding.workerEpoch) throw new Error('plugin Worker changed');
   return { record, object };
@@ -1269,7 +1538,15 @@ async function handleNative(message: PluginNativeMessage): Promise<void> {
       if (!record.nativeReady || record.inFlight?.revision !== message.revision) return;
       clearTimer(record, 'ackTimer'); record.inFlight = null; flush(record);
     } else if (message.type === 'error') fail(record, message.error ?? 'plugin UI failed');
-    else if (message.type === 'focus') { if (record.visible && !overlayBlocked) useAppStore.getState().setActiveTab(record.binding.tabId); }
+    else if (message.type === 'focus') {
+      if (
+        record.visible &&
+        !isOverlayBlockedFor(record) &&
+        (record.binding.placement === 'serial-content' || record.binding.placement === 'workspace-tab')
+      ) {
+        useAppStore.getState().setActiveTab(record.binding.tabId);
+      }
+    }
     else if (message.type === 'message' || message.type === 'interaction-busy') handleUiInteraction(record, documentId, message);
     else if (message.type === 'binary') {
       if (!record.nativeReady) return;
@@ -1337,7 +1614,9 @@ export function startPluginViewRuntime(): () => void {
     else markPluginViewWorkerReady(pluginId, instanceId);
   }), subscribePluginViews(queueReconcile), subscribePluginSessions(queueReconcile), useAppStore.subscribe((state, previous) => {
     if (state.tabs !== previous.tabs || state.ports !== previous.ports || state.config !== previous.config || state.activeTabId !== previous.activeTabId) queueReconcile();
-  }), useSystemStore.subscribe((state, previous) => { if (state.ui.configReady !== previous.ui.configReady) queueReconcile(); })];
+  }), useSystemStore.subscribe((state, previous) => {
+    if (state.ui.configReady !== previous.ui.configReady || state.ui.rightDockOpen !== previous.ui.rightDockOpen) queueReconcile();
+  })];
   void pluginViewService.onMessage(message => {
     if (started && runtimeGeneration === generation) void handleNative(message);
   }).then(unlisten => {
@@ -1347,7 +1626,7 @@ export function startPluginViewRuntime(): () => void {
     if (!started || runtimeGeneration !== generation) return;
     started = false; for (const unsubscribe of unsubscribers) unsubscribe(); nativeUnlisten?.(); nativeUnlisten = null;
     for (const record of [...records.values()]) retire(record, null);
-    overlayBlocked = false; currentOcclusions = [];
+    overlayBlocked = false; currentOcclusions = []; quickSendPopoutActive = false; pendingQuickSendPlacement = null;
     states = {}; failures.clear(); tabSessions.clear(); openParams.clear(); dismissed.clear(); rates.clear(); actionTokens.clear(); reportedRejections.clear(); emit();
   };
 }

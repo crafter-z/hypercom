@@ -6,7 +6,7 @@ const permissionReviewGroups: Readonly<Record<string, readonly string[]>> = {
   device: ['serial:send', 'serial:control'],
   files: ['fs:assets', 'fs:storage', 'fs:open', 'fs:open-dir', 'fs:export-dir', 'fs:save', 'fs:write-dir'],
   external: ['http:request', 'shell:open', 'shell:execute', 'clipboard', 'control:expose'],
-  workspace: ['terminal:write', 'notify', 'storage', 'ui:view', 'ui:tabs'],
+  workspace: ['terminal:write', 'notify', 'storage', 'ui:view', 'ui:tabs', 'commands:read', 'commands:write', 'workspace:read'],
 };
 
 export const LOCAL_EXECUTION_PERMISSION = 'shell:execute';

@@ -18,11 +18,12 @@ import {
 } from '../utils/pluginConfigSnapshot';
 import { reloadPluginViews } from '../utils/pluginViewRuntime';
 import { startPluginControlBridge } from '../utils/pluginControlBridge';
+import { registerStatusBarClickDispatcher } from '../utils/pluginStatusBarRegistry';
 import {
   effectivePermissions, hasTrustedViews, permissionDelta, reviewablePermissions, reviewStillApplies,
   type PluginPermissionDecision,
 } from '../utils/pluginPermissionReview';
-import { useAppStore } from '../stores/useAppStore';
+import { getActivePortId, useAppStore } from '../stores/useAppStore';
 import { useSystemStore } from '../stores/useSystemStore';
 import { extractErrorMessage, notifyError, notifySuccess } from '../stores/useToastStore';
 import type { AppConfig, MarketplaceIndex, MarketplaceUpdate, PluginView } from '../types';
@@ -86,6 +87,25 @@ function attachRxForPlugin(pluginId: string): () => void {
 
 function pluginConfigsSig(config: AppConfig): string {
   return JSON.stringify(config.pluginConfigs ?? []);
+}
+
+function readActivePortSummary(state: ReturnType<typeof useAppStore.getState>): {
+  portId: string | null;
+  tabId: string | null;
+  tabKind: 'serial' | 'plugin' | 'replay' | null;
+  connected: boolean;
+  mode: 'trx' | 'tty' | null;
+} {
+  const activeTab = state.activeTabId ? state.tabs.find((tab) => tab.id === state.activeTabId) ?? null : null;
+  const portId = getActivePortId(state);
+  const port = portId ? state.ports.find((item) => item.id === portId) ?? null : null;
+  return {
+    portId,
+    tabId: activeTab?.id ?? null,
+    tabKind: activeTab?.kind ?? null,
+    connected: port?.status === 'connected',
+    mode: port ? (port.mode === 'tty' ? 'tty' : 'trx') : null,
+  };
 }
 
 export function rxEligiblePluginIds(): Set<string> {
@@ -188,10 +208,35 @@ export function usePluginHost(): void {
       pluginHost.syncWithConfig();
     });
     pluginHost.setCallbacks({ onPluginCrashed: () => void refresh() });
+    registerStatusBarClickDispatcher((pluginId, itemId) => {
+      pluginHost.get(pluginId)?.post({ type: 'ui.statusItemClick', payload: { itemId } });
+    });
+    let lastActivePort = readActivePortSummary(useAppStore.getState());
+    const unsubscribeActivePort = useAppStore.subscribe((state) => {
+      const next = readActivePortSummary(state);
+      if (
+        next.portId === lastActivePort.portId &&
+        next.tabId === lastActivePort.tabId &&
+        next.tabKind === lastActivePort.tabKind &&
+        next.connected === lastActivePort.connected &&
+        next.mode === lastActivePort.mode
+      ) {
+        return;
+      }
+      lastActivePort = next;
+      const configs = state.config.pluginConfigs ?? [];
+      for (const plugin of configs) {
+        if (plugin.enabled && plugin.grantedPermissions.includes('workspace:read')) {
+          pluginHost.get(plugin.id)?.post({ type: 'workspace.activePortChanged', payload: next });
+        }
+      }
+    });
     const stopControlBridge = startPluginControlBridge();
 
     return () => {
       active = false;
+      registerStatusBarClickDispatcher(null);
+      unsubscribeActivePort();
       stopControlBridge();
       unsubscribeReady();
       unsubscribeConfig();

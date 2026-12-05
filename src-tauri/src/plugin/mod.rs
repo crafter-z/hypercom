@@ -59,6 +59,55 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "ui:view",
     "ui:tabs",
     "control:expose",
+    "commands:read",
+    "commands:write",
+    "workspace:read",
+];
+
+/// 允许插件主题覆盖的 `base.css` 安全设计 token 白名单。
+pub const ALLOWED_THEME_TOKENS: &[&str] = &[
+    "--bg-primary",
+    "--bg-secondary",
+    "--bg-tertiary",
+    "--bg-elevated",
+    "--bg-hover",
+    "--bg-active",
+    "--bg-input",
+    "--bg-border",
+    "--bg-titlebar",
+    "--bg-sidebar",
+    "--bg-panel",
+    "--bg-dialog",
+    "--bg-dialog-muted",
+    "--accent-color",
+    "--accent-emphasis",
+    "--accent-emphasis-hover",
+    "--text-primary",
+    "--text-secondary",
+    "--text-tertiary",
+    "--text-active",
+    "--text-link",
+    "--text-error",
+    "--text-warning",
+    "--text-success",
+    "--text-on-accent",
+    "--status-connected",
+    "--status-connecting",
+    "--status-disconnected",
+    "--status-error",
+    "--terminal-tx-color",
+    "--terminal-rx-color",
+    "--terminal-tool-color",
+    "--terminal-tool-stderr-color",
+    "--border-color",
+    "--border-subtle",
+    "--border-radius",
+    "--radius-sm",
+    "--radius-lg",
+    "--space-1",
+    "--space-2",
+    "--space-3",
+    "--space-4",
 ];
 
 // ==================== Manifest 结构 ====================
@@ -174,6 +223,34 @@ pub fn web_data_dir(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct UiStatusItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub alignment: Option<String>, // "left" | "right"
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub clickable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTheme {
+    pub id: String,
+    pub name: String,
+    pub base: String, // "dark" | "light"
+    pub tokens: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct UiDecl {
     #[serde(default)]
     pub buttons: Vec<UiButton>,
@@ -181,6 +258,10 @@ pub struct UiDecl {
     pub menu_items: Vec<UiMenuItem>,
     #[serde(default)]
     pub views: Vec<UiView>,
+    #[serde(default)]
+    pub status_items: Vec<UiStatusItem>,
+    #[serde(default)]
+    pub themes: Vec<UiTheme>,
 }
 
 fn default_tool_access() -> String {
@@ -372,21 +453,20 @@ impl PluginManifest {
         }
 
         if self.entry.trim().is_empty() {
-            // 纯 HTML 插件：没有根 Worker，但必须有独立的本地可信网页。
+            // 无根 Worker 时，仅允许纯本地可信网页（trusted-web + input:none）或纯主题包（仅 ui.themes）。
             let ui = self
                 .ui
                 .as_ref()
-                .ok_or_else(|| "manifest 缺少 entry，且未声明纯网页 ui.views".to_string())?;
-            if !ui.buttons.is_empty() || !ui.menu_items.is_empty() {
-                return Err("manifest 缺少 entry 时不得声明 Worker 按钮/菜单".into());
+                .ok_or_else(|| "manifest 缺少 entry，且未声明纯网页 ui.views 或 ui.themes".to_string())?;
+            if !ui.buttons.is_empty() || !ui.menu_items.is_empty() || !ui.status_items.is_empty() {
+                return Err("manifest 缺少 entry 时不得声明 Worker 按钮/菜单/状态栏项".into());
             }
-            if ui.views.is_empty()
-                || ui.views.iter().any(|view| {
-                    !view.is_trusted_web() || view.input != "none"
-                })
-            {
+            let is_theme_only = !ui.themes.is_empty() && ui.views.is_empty();
+            let is_pure_trusted_web = !ui.views.is_empty()
+                && ui.views.iter().all(|view| view.is_trusted_web() && view.input == "none");
+            if !is_theme_only && !is_pure_trusted_web {
                 return Err(
-                    "manifest 缺少 entry 时 ui.views 必须非空且全部为 trusted-web、input:none".into(),
+                    "manifest 缺少 entry 时必须为纯主题包（仅 ui.themes）或 ui.views 非空且全部为 trusted-web、input:none".into(),
                 );
             }
         } else {
@@ -420,8 +500,16 @@ impl PluginManifest {
         }
         let mut capabilities = std::collections::HashSet::new();
         for required in &self.requires {
-            if !["isolated-tab-view@1", "trusted-web-view@1", "plugin-workspace-tabs@1"].contains(&required.as_str())
-                || !capabilities.insert(required) {
+            if ![
+                "isolated-tab-view@1",
+                "trusted-web-view@1",
+                "plugin-workspace-tabs@1",
+                "plugin-dock-views@1",
+                "plugin-popout-views@1",
+            ]
+            .contains(&required.as_str())
+                || !capabilities.insert(required)
+            {
                 return Err(format!("未知或重复的必需能力: {required}"));
             }
         }
@@ -474,15 +562,124 @@ impl PluginManifest {
                 || (view.input != "none" && view.port_binding == "none") {
                 return Err("视图 portBinding 与 input 不兼容".into());
             }
-            if view.placements.is_empty() || view.placements.len() > 2
-                || view.placements.iter().any(|p| !["serial-content", "workspace-tab"].contains(&p.as_str()))
-                || (view.placements.len() == 2 && view.placements[0] == view.placements[1])
-                || (view.placements.iter().any(|p| p == "serial-content") && view.port_binding == "none") {
+            let mut placement_set = HashSet::new();
+            if view.placements.is_empty()
+                || view.placements.len() > 4
+                || view.placements.iter().any(|p| {
+                    !["serial-content", "workspace-tab", "right-dock", "quick-send-panel"]
+                        .contains(&p.as_str())
+                        || !placement_set.insert(p.as_str())
+                })
+                || (view.placements.iter().any(|p| p == "serial-content")
+                    && view.port_binding == "none")
+            {
                 return Err("视图 placements 非法".into());
             }
             if view.placements.iter().any(|p| p == "workspace-tab")
-                && !self.requires.iter().any(|r| r == "plugin-workspace-tabs@1") {
+                && !self.requires.iter().any(|r| r == "plugin-workspace-tabs@1")
+            {
                 return Err("独立标签须声明 plugin-workspace-tabs@1".into());
+            }
+            if view.placements.iter().any(|p| p == "right-dock")
+                && !self.requires.iter().any(|r| r == "plugin-dock-views@1")
+            {
+                return Err("右侧停靠视图须声明 plugin-dock-views@1".into());
+            }
+            if view.placements.iter().any(|p| p == "quick-send-panel")
+                && !self.requires.iter().any(|r| r == "plugin-popout-views@1")
+            {
+                return Err("快捷发送弹出视图须声明 plugin-popout-views@1".into());
+            }
+        }
+        let status_items = self
+            .ui
+            .as_ref()
+            .map(|ui| ui.status_items.as_slice())
+            .unwrap_or_default();
+        if status_items.len() > 8 {
+            return Err("每插件最多声明 8 个状态栏项".into());
+        }
+        let mut status_ids = HashSet::new();
+        for item in status_items {
+            if item.id.is_empty()
+                || item.id.len() > 64
+                || !item
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                || !status_ids.insert(&item.id)
+            {
+                return Err(format!("状态栏项 id 非法或重复: {}", item.id));
+            }
+            if item.text.trim().is_empty() || item.text.chars().count() > 64 {
+                return Err(format!("状态栏项 {} 的 text 非法", item.id));
+            }
+            if item
+                .tooltip
+                .as_ref()
+                .is_some_and(|tooltip| tooltip.chars().count() > 256)
+            {
+                return Err(format!("状态栏项 {} 的 tooltip 超过 256 字符", item.id));
+            }
+            if item
+                .icon
+                .as_ref()
+                .is_some_and(|icon| icon.chars().count() > 64)
+            {
+                return Err(format!("状态栏项 {} 的 icon 超过 64 字符", item.id));
+            }
+            if let Some(alignment) = &item.alignment {
+                if !matches!(alignment.as_str(), "left" | "right") {
+                    return Err(format!(
+                        "状态栏项 {} 的 alignment 非法: {alignment}",
+                        item.id
+                    ));
+                }
+            }
+            if let Some(color) = &item.color {
+                if !matches!(
+                    color.as_str(),
+                    "accent" | "success" | "warning" | "error" | "muted"
+                ) && validate_theme_token_value("--text-primary", color).is_err()
+                {
+                    return Err(format!("状态栏项 {} 的 color 非法: {color}", item.id));
+                }
+            }
+        }
+        let themes = self
+            .ui
+            .as_ref()
+            .map(|ui| ui.themes.as_slice())
+            .unwrap_or_default();
+        if themes.len() > 8 {
+            return Err("每插件最多声明 8 个主题".into());
+        }
+        let mut theme_ids = HashSet::new();
+        for theme in themes {
+            if theme.id.is_empty()
+                || theme.id.len() > 64
+                || !theme
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                || !theme_ids.insert(&theme.id)
+            {
+                return Err(format!("主题 id 非法或重复: {}", theme.id));
+            }
+            if theme.name.trim().is_empty() || theme.name.chars().count() > 64 {
+                return Err(format!("主题 {} 的 name 非法", theme.id));
+            }
+            if !matches!(theme.base.as_str(), "dark" | "light") {
+                return Err(format!("主题 {} 的 base 非法: {}", theme.id, theme.base));
+            }
+            if theme.tokens.is_empty() || theme.tokens.len() > 64 {
+                return Err(format!("主题 {} 的 tokens 数量非法", theme.id));
+            }
+            for (key, value) in &theme.tokens {
+                if !ALLOWED_THEME_TOKENS.contains(&key.as_str()) {
+                    return Err(format!("主题 {} 含未允许的 token: {key}", theme.id));
+                }
+                validate_theme_token_value(key, value)?;
             }
         }
         if let Some(host_kind) = &self.host_kind {
@@ -527,6 +724,93 @@ impl PluginManifest {
     pub fn api_major(&self) -> u32 {
         semver_major(&self.api_version)
     }
+}
+
+fn validate_bounded_css_number(key: &str, num: &str, max: f64) -> Result<(), String> {
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(format!("主题尺寸 token {key} 数值非法: {num}"));
+    }
+    let parsed = num
+        .parse::<f64>()
+        .map_err(|_| format!("主题尺寸 token {key} 数值非法: {num}"))?;
+    if !parsed.is_finite() || parsed < 0.0 || parsed > max {
+        return Err(format!("主题尺寸 token {key} 超出范围 0..={max}: {num}"));
+    }
+    Ok(())
+}
+
+/// 校验主题 token 值（防 CSS 注入、限定合法尺寸或颜色语法）。
+pub fn validate_theme_token_value(key: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || value.len() > 64 {
+        return Err(format!("主题 token {key} 值长度非法"));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, ';' | '{' | '}' | '\\'))
+    {
+        return Err(format!("主题 token {key} 含非法字符"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("url")
+        || lower.contains("expression")
+        || lower.contains("import")
+        || lower.contains("javascript:")
+    {
+        return Err(format!("主题 token {key} 含危险 CSS 表达式"));
+    }
+
+    if matches!(key, "--border-radius" | "--radius-sm" | "--radius-lg") || key.starts_with("--space-")
+    {
+        if trimmed == "0" {
+            return Ok(());
+        }
+        if let Some(num) = trimmed.strip_suffix("px") {
+            return validate_bounded_css_number(key, num, 48.0);
+        }
+        if let Some(num) = trimmed.strip_suffix("rem") {
+            return validate_bounded_css_number(key, num, 3.0);
+        }
+        return Err(format!("主题尺寸 token {key} 格式非法: {value}"));
+    }
+
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        return Err(format!("主题颜色 token {key} 十六进制格式非法: {value}"));
+    }
+
+    if let Some(inner) = ["rgba(", "rgb(", "hsla(", "hsl("]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(')')))
+    {
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        let mut has_digit = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                has_digit = true;
+                i += 1;
+            } else if matches!(b, b' ' | b',' | b'.' | b'%' | b'/' | b'-' | b'+') {
+                i += 1;
+            } else if bytes[i..].starts_with(b"deg")
+                && i > 0
+                && bytes[i - 1].is_ascii_digit()
+                && !bytes.get(i + 3).is_some_and(u8::is_ascii_alphanumeric)
+            {
+                i += 3;
+            } else {
+                return Err(format!("主题颜色 token {key} 含非法字符: {value}"));
+            }
+        }
+        if has_digit {
+            return Ok(());
+        }
+    }
+
+    Err(format!("主题颜色 token {key} 格式非法: {value}"))
 }
 
 pub fn validate_view_resource_path(path: &str) -> Result<(), String> {
@@ -1787,6 +2071,174 @@ mod tests {
                 "tools": too_many
             }).to_string()
         ).is_err());
+    }
+
+    #[test]
+    fn manifest_includes_new_workspace_and_commands_permissions() {
+        for perm in ["commands:read", "commands:write", "workspace:read"] {
+            assert!(KNOWN_PERMISSIONS.contains(&perm), "missing {perm}");
+        }
+    }
+
+    #[test]
+    fn manifest_validates_dock_and_popout_placements_and_requires_guards() {
+        let mut value: serde_json::Value = serde_json::from_str(&valid_manifest_json()).unwrap();
+        value["permissions"] = serde_json::json!(["ui:view"]);
+        value["requires"] = serde_json::json!(["isolated-tab-view@1", "plugin-dock-views@1"]);
+        value["ui"]["views"] = serde_json::json!([{
+            "id": "dock",
+            "label": "Dock",
+            "entry": "ui/dock.js",
+            "modes": ["trx"],
+            "input": "none",
+            "placements": ["right-dock"],
+            "portBinding": "optional"
+        }]);
+        assert!(parse_manifest(&value.to_string()).is_ok());
+
+        // right-dock without plugin-dock-views@1 fails
+        value["requires"] = serde_json::json!(["isolated-tab-view@1"]);
+        assert!(parse_manifest(&value.to_string()).is_err());
+
+        // quick-send-panel requires plugin-popout-views@1
+        value["requires"] = serde_json::json!(["isolated-tab-view@1", "plugin-popout-views@1"]);
+        value["ui"]["views"][0]["placements"] = serde_json::json!(["quick-send-panel"]);
+        assert!(parse_manifest(&value.to_string()).is_ok());
+
+        value["requires"] = serde_json::json!(["isolated-tab-view@1"]);
+        assert!(parse_manifest(&value.to_string()).is_err());
+
+        // All 4 placements allowed together when all required capabilities declared; duplicates rejected
+        value["requires"] = serde_json::json!([
+            "isolated-tab-view@1",
+            "plugin-workspace-tabs@1",
+            "plugin-dock-views@1",
+            "plugin-popout-views@1"
+        ]);
+        value["ui"]["views"][0]["placements"] = serde_json::json!([
+            "serial-content",
+            "workspace-tab",
+            "right-dock",
+            "quick-send-panel"
+        ]);
+        assert!(parse_manifest(&value.to_string()).is_ok());
+
+        value["ui"]["views"][0]["placements"] = serde_json::json!(["right-dock", "right-dock"]);
+        assert!(parse_manifest(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn manifest_validates_status_items() {
+        let mut value: serde_json::Value = serde_json::from_str(&valid_manifest_json()).unwrap();
+        value["ui"]["statusItems"] = serde_json::json!([
+            {
+                "id": "baud_rate-1",
+                "text": "115200",
+                "tooltip": "Current baud",
+                "icon": "activity",
+                "color": "accent",
+                "alignment": "right",
+                "priority": 10,
+                "clickable": true
+            },
+            {
+                "id": "custom_hex",
+                "text": "OK",
+                "color": "#4ec9b0",
+                "alignment": "left"
+            }
+        ]);
+        let parsed = parse_manifest(&value.to_string()).unwrap();
+        assert_eq!(parsed.ui.as_ref().unwrap().status_items.len(), 2);
+
+        // Duplicate id
+        let mut dup = value.clone();
+        dup["ui"]["statusItems"][1]["id"] = "baud_rate-1".into();
+        assert!(parse_manifest(&dup.to_string()).is_err());
+
+        // Bad alignment
+        let mut bad_align = value.clone();
+        bad_align["ui"]["statusItems"][0]["alignment"] = "center".into();
+        assert!(parse_manifest(&bad_align.to_string()).is_err());
+
+        // Bad color
+        let mut bad_color = value.clone();
+        bad_color["ui"]["statusItems"][0]["color"] = "red;background:url(evil)".into();
+        assert!(parse_manifest(&bad_color.to_string()).is_err());
+
+        // Status items require root entry
+        let mut no_entry = value.clone();
+        no_entry["entry"] = "".into();
+        no_entry["ui"]["buttons"] = serde_json::json!([]);
+        no_entry["ui"]["menuItems"] = serde_json::json!([]);
+        no_entry["ui"]["themes"] = serde_json::json!([{
+            "id": "t1", "name": "T1", "base": "dark", "tokens": { "--bg-primary": "#111111" }
+        }]);
+        assert!(parse_manifest(&no_entry.to_string()).is_err());
+    }
+
+    #[test]
+    fn manifest_validates_themes_and_token_security() {
+        // Theme-only plugin without entry
+        let theme_only = serde_json::json!({
+            "id": "com.example.theme",
+            "name": "Custom Theme",
+            "version": "1.0.0",
+            "apiVersion": "1.0",
+            "permissions": [],
+            "ui": {
+                "themes": [{
+                    "id": "nord-dark",
+                    "name": "Nord Dark",
+                    "base": "dark",
+                    "tokens": {
+                        "--bg-primary": "#2e3440",
+                        "--bg-active": "rgba(136, 192, 208, 0.16)",
+                        "--accent-color": "hsl(193deg, 43%, 67%)",
+                        "--border-radius": "6px",
+                        "--space-2": "0.5rem",
+                        "--space-1": "0"
+                    }
+                }]
+            }
+        });
+        let parsed = parse_manifest(&theme_only.to_string()).unwrap();
+        assert!(parsed.entry.is_empty());
+        assert_eq!(parsed.ui.as_ref().unwrap().themes.len(), 1);
+
+        // Disallowed token key rejected
+        let mut bad_key = theme_only.clone();
+        bad_key["ui"]["themes"][0]["tokens"]["--unknown-token"] = "#ffffff".into();
+        assert!(parse_manifest(&bad_key.to_string()).is_err());
+
+        // CSS injection rejected
+        for evil in [
+            "url(https://evil.test/x.png)",
+            "#fff; color: red",
+            "expression(alert(1))",
+            "rgb(0,0,0) /* ; */",
+            "javascript:alert(1)",
+            "100px",
+            "-4px",
+            "4rem",
+        ] {
+            let mut bad_val = theme_only.clone();
+            let key = if evil.ends_with("px") || evil.ends_with("rem") {
+                "--border-radius"
+            } else {
+                "--bg-primary"
+            };
+            bad_val["ui"]["themes"][0]["tokens"][key] = evil.into();
+            assert!(
+                parse_manifest(&bad_val.to_string()).is_err(),
+                "should reject {key}: {evil}"
+            );
+        }
+
+        // Invalid base rejected
+        let mut bad_base = theme_only;
+        bad_base["ui"]["themes"][0]["base"] = "sepia".into();
+        assert!(parse_manifest(&bad_base.to_string()).is_err());
     }
 
 }

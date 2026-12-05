@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { executePluginViewApi, issuePluginActionToken, openPluginTabForUser, dismissPluginTab, getAvailablePluginViews, startPluginViewRuntime, selectSerialPluginView, getTabViewPreference, isRawSerialDisplay, getPluginViewState, isRetriablePluginViewFailure, markPluginViewWorkerReady, placePluginView, suppressPluginViews, TRUSTED_READY_TIMEOUT_MS } from './pluginViewRuntime';
+import {
+  executePluginViewApi, issuePluginActionToken, openPluginTabForUser, dismissPluginTab,
+  getAvailablePluginViews, startPluginViewRuntime, selectSerialPluginView, getTabViewPreference,
+  isRawSerialDisplay, getPluginViewState, isRetriablePluginViewFailure, markPluginViewWorkerReady,
+  placePluginView, suppressPluginViews, TRUSTED_READY_TIMEOUT_MS,
+  RIGHT_DOCK_SLOT_ID, QUICK_SEND_SLOT_ID, selectRightDockView, selectQuickSendView,
+  setQuickSendPopoutActive, placeQuickSendPluginView,
+} from './pluginViewRuntime';
 import { useAppStore, getActivePortId } from '../stores/useAppStore';
 import { resetStoresForTests } from '../stores/resetStores';
 import { resetPluginSnapshotForTest, syncPluginListSnapshot } from './pluginConfigSnapshot';
@@ -996,6 +1003,129 @@ describe('remembered plugin pages survive a plugin reinstall', () => {
         filters: [{ name: 'Bin', extensions: ['bin'] }],
       });
       expect(result).toEqual(staged);
+    } finally { stop(); }
+  });
+
+  it('reconciles RIGHT_DOCK_SLOT_ID when rightDockOpen is true and retires when closed', async () => {
+    const dockPlugin: PluginView = {
+      ...plugin,
+      manifest: {
+        ...plugin.manifest!,
+        ui: {
+          buttons: [],
+          menuItems: [],
+          views: [
+            { ...declaration, id: 'dock-deck', label: 'Dock Deck', input: 'none', portBinding: 'none', placements: ['right-dock'] },
+          ],
+        },
+      },
+    };
+    armNative([dockPlugin], [entry('install-a')]);
+    const stop = startPluginViewRuntime();
+    try {
+      const pref = { pluginId: dockPlugin.id, installGeneration: 'install-a', viewId: 'dock-deck' };
+      expect(getAvailablePluginViews(null, 'right-dock').map(item => item.preference)).toEqual([pref]);
+      selectRightDockView(pref);
+      expect(useSystemStore.getState().ui.rightDockOpen).toBe(true);
+      await settle(60);
+      expect(vi.mocked(pluginViewService.create)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(pluginViewService.create).mock.calls[0][0]).toMatchObject({
+        tabId: RIGHT_DOCK_SLOT_ID,
+        placement: 'right-dock',
+        hostWindow: 'main',
+        boundPortId: null,
+        viewId: 'dock-deck',
+      });
+      expect(getPluginViewState(RIGHT_DOCK_SLOT_ID).status).toBe('loading');
+
+      useSystemStore.getState().setUIState({ rightDockOpen: false });
+      await settle(60);
+      expect(vi.mocked(pluginViewService.destroy)).toHaveBeenCalledTimes(1);
+      expect(getPluginViewState(RIGHT_DOCK_SLOT_ID).instanceId).toBeNull();
+    } finally { stop(); }
+  });
+
+  it('reconciles QUICK_SEND_SLOT_ID with hostWindow=quick-send and ignores main-window overlayBlocked', async () => {
+    const quickPlugin: PluginView = {
+      ...plugin,
+      manifest: {
+        ...plugin.manifest!,
+        ui: {
+          buttons: [],
+          menuItems: [],
+          views: [
+            { ...declaration, id: 'qs-deck', label: 'Quick Deck', input: 'none', portBinding: 'optional', placements: ['quick-send-panel'] },
+          ],
+        },
+      },
+    };
+    armNative([quickPlugin], [entry('install-a')]);
+    let nativeHandler!: (message: PluginNativeMessage) => void;
+    vi.mocked(pluginViewService.onMessage).mockImplementation(async (handler) => {
+      nativeHandler = handler;
+      return () => {};
+    });
+    const stop = startPluginViewRuntime();
+    try {
+      const pref = { pluginId: quickPlugin.id, installGeneration: 'install-a', viewId: 'qs-deck' };
+      expect(getAvailablePluginViews(null, 'quick-send-panel').map(item => item.preference)).toEqual([pref]);
+
+      selectQuickSendView(pref);
+      await settle(60);
+      // Popout is inactive until explicitly activated.
+      expect(vi.mocked(pluginViewService.create)).not.toHaveBeenCalled();
+
+      setQuickSendPopoutActive(true);
+      await settle(60);
+      expect(vi.mocked(pluginViewService.create)).toHaveBeenCalledTimes(1);
+      const createdBinding = vi.mocked(pluginViewService.create).mock.calls[0][0];
+      expect(createdBinding).toMatchObject({
+        tabId: QUICK_SEND_SLOT_ID,
+        placement: 'quick-send-panel',
+        hostWindow: 'quick-send',
+        boundPortId: null,
+        viewId: 'qs-deck',
+      });
+
+      const instanceId = createdBinding.viewInstanceId;
+      nativeHandler({ instanceId, type: 'ready', documentId: 'doc-qs-1' });
+      markPluginViewWorkerReady(quickPlugin.id, instanceId);
+      await settle(60);
+
+      placeQuickSendPluginView({ x: 8, y: 40, width: 320, height: 400, zoomPercent: 100 }, true);
+      await settle(60);
+      expect(vi.mocked(pluginViewService.update)).toHaveBeenLastCalledWith(
+        instanceId,
+        { x: 8, y: 40, width: 320, height: 400, zoomPercent: 100 },
+        true,
+        expect.any(Number),
+        [],
+      );
+
+      // Main-window overlay suppression must NOT hide or occlude a quick-send hosted view.
+      vi.mocked(pluginViewService.update).mockClear();
+      await suppressPluginViews(true, [{ x: 0, y: 0, width: 500, height: 500 }]);
+      expect(vi.mocked(pluginViewService.update)).not.toHaveBeenCalled();
+
+      placeQuickSendPluginView({ x: 8, y: 40, width: 320, height: 400, zoomPercent: 100 }, true);
+      await settle(60);
+      expect(vi.mocked(pluginViewService.update)).toHaveBeenLastCalledWith(
+        instanceId,
+        { x: 8, y: 40, width: 320, height: 400, zoomPercent: 100 },
+        true,
+        expect.any(Number),
+        [],
+      );
+
+      // Focus inside quick-send or right-dock must never overwrite activeTabId.
+      const serialTabId = useAppStore.getState().openTab('COM3');
+      nativeHandler({ instanceId, type: 'focus', documentId: 'doc-qs-1' });
+      expect(useAppStore.getState().activeTabId).toBe(serialTabId);
+
+      // Deactivating the popout retires the quick-send view immediately.
+      setQuickSendPopoutActive(false);
+      await settle(60);
+      expect(vi.mocked(pluginViewService.destroy)).toHaveBeenCalledWith(instanceId);
     } finally { stop(); }
   });
 });

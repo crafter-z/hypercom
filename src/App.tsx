@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { emit, listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-shell';
 import i18n from './i18n';
@@ -6,6 +6,7 @@ import TitleBar from './components/TitleBar/TitleBar';
 import Sidebar from './components/Sidebar/Sidebar';
 import MainDisplay from './components/MainDisplay/MainDisplay';
 import GlobalTerminalSearchPanel from './components/MainDisplay/GlobalTerminalSearchPanel';
+import PluginRightDock from './components/MainDisplay/PluginRightDock';
 import OperationPanel from './components/OperationPanel/OperationPanel';
 import StatusBar from './components/StatusBar/StatusBar';
 import ConfigModal from './components/ConfigModal/ConfigModal';
@@ -16,17 +17,29 @@ import AboutDialog from './components/shared/AboutDialog';
 import UpdateDialog from './components/shared/UpdateDialog';
 import PluginPanel from './components/shared/PluginPanel';
 import SidebarResizeHandle from './components/shared/SidebarResizeHandle';
+import RightDockResizeHandle from './components/shared/RightDockResizeHandle';
 import OperationPanelResizeHandle from './components/shared/OperationPanelResizeHandle';
 import ThemeProvider from './components/shared/ThemeProvider';
 import { useAppInit, useSerialReceive, useToolOutput, usePopoutBridge, useAutoUpdate, useHotkeys, usePowerManagement, usePluginHost } from './hooks';
-import { useAppStore } from './stores/useAppStore';
+import { getActivePortId, useAppStore } from './stores/useAppStore';
 import { useSystemStore } from './stores/useSystemStore';
 import { saveSessionSnapshot, subscribeSessionDescriptors } from './utils/sessionSnapshot';
 import { setupDiagLogCapture, setDiagLogForwardEnabled } from './utils/diagLog';
 import { computeBufferLimits, getManagerPortIds, getViewportManager } from './utils/terminal/viewportManager';
 import { applyUiScale } from './utils/uiScale';
 import { DEFAULT_TERMINAL_FONT } from './utils/fontDefaults';
-import { startPluginViewRuntime } from './utils/pluginViewRuntime';
+import { getPluginViews, subscribePluginViews } from './utils/pluginConfigSnapshot';
+import {
+  getAvailablePluginViews,
+  getPluginViewState,
+  placePluginView,
+  retryPluginView,
+  RIGHT_DOCK_SLOT_ID,
+  selectRightDockView,
+  startPluginViewRuntime,
+  subscribePluginViewState,
+} from './utils/pluginViewRuntime';
+import type { PluginViewPreference, PluginViewRect } from './types/pluginViews';
 import { startPluginViewOverlayGuard } from './utils/pluginViewOverlay';
 import { startHostUiBridge } from './utils/hostUiBridge';
 import { EditorLeaveDialog, useEditorWindowClose } from './components/shared/EditorLeaveDialog';
@@ -66,6 +79,61 @@ class AppErrorBoundary extends React.Component<{ children: React.ReactNode }, Er
     return this.props.children;
   }
 }
+
+const RightDockHost: React.FC = () => {
+  const rightDockOpen = useSystemStore((s) => s.ui.rightDockOpen);
+  const rightDockWidth = useSystemStore((s) => s.ui.rightDockWidth);
+  const preference = useAppStore((s) => s.config.rightDockView ?? null);
+  const zoomPercent = useAppStore((s) => s.config.uiScalePercent);
+  const activePortId = useAppStore((s) => getActivePortId(s));
+  useSyncExternalStore(subscribePluginViews, getPluginViews);
+  const state = useSyncExternalStore(subscribePluginViewState, () => getPluginViewState(RIGHT_DOCK_SLOT_ID));
+
+  const handleSelect = useCallback((next: PluginViewPreference | null) => {
+    selectRightDockView(next);
+  }, []);
+  const handleClose = useCallback(() => {
+    useSystemStore.getState().setUIState({ rightDockOpen: false });
+  }, []);
+  const handleRetry = useCallback(() => {
+    retryPluginView(RIGHT_DOCK_SLOT_ID);
+  }, []);
+  const handleOpenSettings = useCallback(() => {
+    const ui = useSystemStore.getState();
+    ui.setConfigActiveTab('plugins');
+    ui.toggleConfigModal(true);
+  }, []);
+  const handlePlace = useCallback((rect: PluginViewRect, visible: boolean) => {
+    placePluginView(RIGHT_DOCK_SLOT_ID, rect, visible);
+  }, []);
+
+  if (!rightDockOpen) return null;
+
+  const portChoices = activePortId ? getAvailablePluginViews(activePortId, 'right-dock') : [];
+  const choices = [...getAvailablePluginViews(null, 'right-dock'), ...portChoices]
+    .filter((choice, index, all) => all.findIndex((item) =>
+      `${item.preference.pluginId}/${item.preference.installGeneration}/${item.preference.viewId}` ===
+      `${choice.preference.pluginId}/${choice.preference.installGeneration}/${choice.preference.viewId}`) === index)
+    .sort((a, b) => `${a.pluginName}/${a.declaration.label}`.localeCompare(`${b.pluginName}/${b.declaration.label}`));
+
+  return (
+    <>
+      <RightDockResizeHandle />
+      <PluginRightDock
+        width={rightDockWidth}
+        choices={choices}
+        preference={preference}
+        state={state}
+        zoomPercent={zoomPercent}
+        onSelect={handleSelect}
+        onClose={handleClose}
+        onRetry={handleRetry}
+        onOpenSettings={handleOpenSettings}
+        onPlace={handlePlace}
+      />
+    </>
+  );
+};
 
 const App: React.FC = () => {
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
@@ -253,6 +321,7 @@ const App: React.FC = () => {
               <OperationPanel />
               <PluginPanel />
             </div>
+            <RightDockHost />
           </main>
 
           <StatusBar />

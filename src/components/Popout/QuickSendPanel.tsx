@@ -1,10 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check } from 'lucide-react';
+import { AlertTriangle, Check } from 'lucide-react';
 import { popoutEventService } from '../../services/tauri';
+import { useAppStore } from '../../stores/useAppStore';
 import { LINE_ENDING_VALUES, lineEndingLabelKey } from '../../utils/sendUtils';
 import { clampInterval, clampRoundInterval } from '../../utils/textSend';
 import { getCommandStepKind, isExecutableCommand } from '../../utils/commandSteps';
+import { RETRIABLE_PLUGIN_VIEW_FAILURES } from '../../types/pluginViews';
+import type { PluginViewFailureCode, PluginViewRect, PluginViewState } from '../../types/pluginViews';
 import { NumericInput } from '../shared/NumericInput';
 import { SegmentedControl } from '../shared/SegmentedControl';
 import { usePopoutSync } from './usePopoutSync';
@@ -25,6 +28,72 @@ interface LastSentInfo {
   label: string;
   count: number;
 }
+
+const DEFAULT_PLUGIN_VIEW_STATE: PluginViewState = {
+  status: 'unavailable',
+  error: null,
+  instanceId: null,
+  code: null,
+};
+
+function isRetriablePluginViewFailure(code: PluginViewFailureCode | null): boolean {
+  return code !== null && RETRIABLE_PLUGIN_VIEW_FAILURES.has(code);
+}
+
+interface QuickSendPluginHostProps {
+  status: PluginViewState['status'];
+  instanceId: string | null;
+  reportRect: (rect: PluginViewRect, visible: boolean) => void;
+}
+
+/** Hosts the native plugin child view surface inside the Quick-Send popout and reports geometry to main. */
+const QuickSendPluginHost: React.FC<QuickSendPluginHostProps> = ({ status, instanceId, reportRect }) => {
+  const { t } = useTranslation();
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const zoomPercent = useAppStore((s) => s.config.uiScalePercent);
+
+  useLayoutEffect(() => {
+    const element = bodyRef.current;
+    if (!element) return;
+    let frame = 0;
+    const update = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const rect = element.getBoundingClientRect();
+        reportRect(
+          {
+            x: rect.x ?? rect.left,
+            y: rect.y ?? rect.top,
+            width: rect.width,
+            height: rect.height,
+            zoomPercent,
+          },
+          true,
+        );
+      });
+    };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+    observer?.observe(element);
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    update();
+    return () => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+      reportRect({ x: 0, y: 0, width: 0, height: 0, zoomPercent }, false);
+    };
+  }, [reportRect, zoomPercent, instanceId]);
+
+  return (
+    <div ref={bodyRef} className="quicksend-plugin-host">
+      {status === 'loading' && (
+        <div className="quicksend-plugin-loading">{t('pluginViews.loading')}</div>
+      )}
+    </div>
+  );
+};
 
 function commandDisplayLabel(cmd: SendCommand): string {
   if (cmd.name.trim()) return cmd.name.trim();
@@ -47,6 +116,13 @@ const QuickSendPanel: React.FC = () => {
   const { t } = useTranslation();
   const editor = usePopoutSync();
   const { sets, activePortId, ports, connectedPortIds, openSetEditor } = editor;
+  const quickSendProviders = editor.quickSendProviders ?? [];
+  const selectedQuickSendView = editor.selectedQuickSendView ?? null;
+  const quickSendViewState = editor.quickSendViewState ?? DEFAULT_PLUGIN_VIEW_STATE;
+  const selectQuickSendView = editor.selectQuickSendView ?? (() => {});
+  const retryQuickSendView = editor.retryQuickSendView ?? (() => {});
+  const reportQuickSendViewRect = editor.reportQuickSendViewRect ?? (() => {});
+  const openPluginSettings = editor.openPluginSettings ?? (() => {});
   const { config, patchConfig } = usePanelTextConfig();
 
   // Keep both modes mounted so expanded editors, search, and active text loops survive tab switches.
@@ -118,124 +194,225 @@ const QuickSendPanel: React.FC = () => {
     [effectivePortId, selectedSet, editor.ready, editor.saving, editor.pending, editor.dirtyIds, flashRow],
   );
 
+  const pluginSelected = selectedQuickSendView !== null;
+  const pluginEffective = pluginSelected && quickSendViewState.status !== 'unavailable';
+  const pluginFallback = pluginSelected && quickSendViewState.status === 'unavailable';
+  const showProviderSwitcher = quickSendProviders.length > 0 || pluginSelected;
+  const selectedProviderKey = selectedQuickSendView
+    ? `${selectedQuickSendView.pluginId}/${selectedQuickSendView.viewId}`
+    : '';
+  const hasSelectedProviderOption = selectedQuickSendView !== null && quickSendProviders.some(
+    (p) => p.pluginId === selectedQuickSendView.pluginId && p.viewId === selectedQuickSendView.viewId,
+  );
+  const canRetryPluginView = isRetriablePluginViewFailure(quickSendViewState.code);
+
   return (
     <div className="quicksend-panel">
-      {/* 紧凑顶栏：模式切换 + 目标串口与实时状态 */}
+      {/* 紧凑顶栏：可选插件提供方切换 + 模式切换 + 目标串口与实时状态 */}
       <div className="quicksend-header quicksend-params">
-        <div className="quicksend-header-main">
-          <div className="quicksend-mode-tabs" role="tablist" aria-label={t('quickSend.setLabel')}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'list'}
-              className={`quicksend-mode-tab${mode === 'list' ? ' active' : ''}`}
-              onClick={() => setMode('list')}
-            >
-              {t('quickSend.mode.list')}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'text'}
-              className={`quicksend-mode-tab${mode === 'text' ? ' active' : ''}`}
-              onClick={() => setMode('text')}
-            >
-              {t('quickSend.mode.text')}
-            </button>
-          </div>
-
-          <div
-            className={`quicksend-port-pill${isConnected ? ' is-connected' : ''}${!effectivePortId ? ' is-empty' : ''}`}
-          >
-            <span
-              className={`quicksend-dot${isConnected ? ' is-connected' : ''}`}
-              aria-hidden="true"
-            />
+        {showProviderSwitcher && (
+          <div className="quicksend-provider-row">
             <select
-              className="quicksend-port-select"
-              value={config.portId}
-              disabled={ports.length === 0 && !config.portId && !activePortId}
-              onChange={(e) => patchConfig({ portId: e.target.value })}
-              title={t('quickSend.targetPort')}
-              aria-label={t('quickSend.targetPort')}
+              className="select quicksend-provider-select"
+              value={selectedProviderKey}
+              aria-label={t('quickSend.providerLabel')}
+              title={t('quickSend.providerLabel')}
+              onChange={(e) => {
+                const nextKey = e.target.value;
+                if (!nextKey) {
+                  selectQuickSendView(null);
+                  return;
+                }
+                const match = quickSendProviders.find((p) => `${p.pluginId}/${p.viewId}` === nextKey);
+                if (match) {
+                  selectQuickSendView({
+                    pluginId: match.pluginId,
+                    installGeneration: match.installGeneration,
+                    viewId: match.viewId,
+                  });
+                }
+              }}
             >
-              <option value="">
-                {activePortId
-                  ? t('quickSend.followActivePort', { port: activePortId })
-                  : t('quickSend.followActivePortNone')}
-              </option>
-              {config.portId && !ports.some((port) => port.id === config.portId) && (
-                <option value={config.portId}>{config.portId}</option>
+              <option value="">{t('quickSend.providerBuiltin')}</option>
+              {selectedQuickSendView && !hasSelectedProviderOption && (
+                <option value={selectedProviderKey}>{selectedProviderKey}</option>
               )}
-              {ports.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
+              {quickSendProviders.map((p) => {
+                const key = `${p.pluginId}/${p.viewId}`;
+                return (
+                  <option key={key} value={key}>
+                    {`${p.label} (${p.pluginName})`}
+                  </option>
+                );
+              })}
             </select>
           </div>
-        </div>
+        )}
 
-        {/* 文本模式紧凑参数条：格式 / 行尾 / 行间 / 轮间 全部压缩在单行（窄窗自动换行） */}
-        {mode === 'text' && (
-          <div className="quicksend-text-params">
-            <SegmentedControl
-              className="quicksend-format-toggle"
-              aria-label={t('quickSend.format')}
-              value={config.isHex ? 'hex' : 'string'}
-              options={[
-                { value: 'string', label: 'STR' },
-                { value: 'hex', label: 'HEX' },
-              ]}
-              onChange={(format) => patchConfig({ isHex: format === 'hex' })}
-            />
-            <select
-              className="select quicksend-compact-select"
-              value={config.lineEnding}
-              aria-label={t('quickSend.lineEnding')}
-              title={config.isHex ? t('sendSection.lineEnding.disabledInHex') : t('quickSend.lineEnding')}
-              disabled={config.isHex}
-              onChange={(e) => patchConfig({ lineEnding: e.target.value as LineEnding })}
-            >
-              {LINE_ENDING_VALUES.map((v) => (
-                <option key={v} value={v}>
-                  {t(lineEndingLabelKey(v, 'sendSection'))}
-                </option>
-              ))}
-            </select>
-            <label className="quicksend-inline-metric" title={t('quickSend.sendInterval')}>
-              <span className="quicksend-metric-label">{t('quickSend.sendIntervalShort')}</span>
-              <NumericInput
-                className="input quicksend-metric-input"
-                aria-label={t('quickSend.sendInterval')}
-                min={1}
-                max={SEND_INTERVAL_MAX}
-                step={1}
-                value={config.sendIntervalMs}
-                onCommit={(value) => patchConfig({ sendIntervalMs: clampInterval(value) })}
-              />
-              <span className="quicksend-metric-unit">ms</span>
-            </label>
-            <label className="quicksend-inline-metric" title={t('quickSend.roundInterval')}>
-              <span className="quicksend-metric-label">{t('quickSend.roundIntervalShort')}</span>
-              <NumericInput
-                className="input quicksend-metric-input"
-                aria-label={t('quickSend.roundInterval')}
-                min={0}
-                max={ROUND_INTERVAL_MAX}
-                step={1}
-                value={config.roundIntervalMs}
-                onCommit={(value) => patchConfig({ roundIntervalMs: clampRoundInterval(value) })}
-              />
-              <span className="quicksend-metric-unit">ms</span>
-            </label>
-          </div>
+        {!pluginEffective && (
+          <>
+            <div className="quicksend-header-main">
+              <div className="quicksend-mode-tabs" role="tablist" aria-label={t('quickSend.setLabel')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'list'}
+                  className={`quicksend-mode-tab${mode === 'list' ? ' active' : ''}`}
+                  onClick={() => setMode('list')}
+                >
+                  {t('quickSend.mode.list')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'text'}
+                  className={`quicksend-mode-tab${mode === 'text' ? ' active' : ''}`}
+                  onClick={() => setMode('text')}
+                >
+                  {t('quickSend.mode.text')}
+                </button>
+              </div>
+
+              <div
+                className={`quicksend-port-pill${isConnected ? ' is-connected' : ''}${!effectivePortId ? ' is-empty' : ''}`}
+              >
+                <span
+                  className={`quicksend-dot${isConnected ? ' is-connected' : ''}`}
+                  aria-hidden="true"
+                />
+                <select
+                  className="quicksend-port-select"
+                  value={config.portId}
+                  disabled={ports.length === 0 && !config.portId && !activePortId}
+                  onChange={(e) => patchConfig({ portId: e.target.value })}
+                  title={t('quickSend.targetPort')}
+                  aria-label={t('quickSend.targetPort')}
+                >
+                  <option value="">
+                    {activePortId
+                      ? t('quickSend.followActivePort', { port: activePortId })
+                      : t('quickSend.followActivePortNone')}
+                  </option>
+                  {config.portId && !ports.some((port) => port.id === config.portId) && (
+                    <option value={config.portId}>{config.portId}</option>
+                  )}
+                  {ports.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* 文本模式紧凑参数条：格式 / 行尾 / 行间 / 轮间 全部压缩在单行（窄窗自动换行） */}
+            {mode === 'text' && (
+              <div className="quicksend-text-params">
+                <SegmentedControl
+                  className="quicksend-format-toggle"
+                  aria-label={t('quickSend.format')}
+                  value={config.isHex ? 'hex' : 'string'}
+                  options={[
+                    { value: 'string', label: 'STR' },
+                    { value: 'hex', label: 'HEX' },
+                  ]}
+                  onChange={(format) => patchConfig({ isHex: format === 'hex' })}
+                />
+                <select
+                  className="select quicksend-compact-select"
+                  value={config.lineEnding}
+                  aria-label={t('quickSend.lineEnding')}
+                  title={config.isHex ? t('sendSection.lineEnding.disabledInHex') : t('quickSend.lineEnding')}
+                  disabled={config.isHex}
+                  onChange={(e) => patchConfig({ lineEnding: e.target.value as LineEnding })}
+                >
+                  {LINE_ENDING_VALUES.map((v) => (
+                    <option key={v} value={v}>
+                      {t(lineEndingLabelKey(v, 'sendSection'))}
+                    </option>
+                  ))}
+                </select>
+                <label className="quicksend-inline-metric" title={t('quickSend.sendInterval')}>
+                  <span className="quicksend-metric-label">{t('quickSend.sendIntervalShort')}</span>
+                  <NumericInput
+                    className="input quicksend-metric-input"
+                    aria-label={t('quickSend.sendInterval')}
+                    min={1}
+                    max={SEND_INTERVAL_MAX}
+                    step={1}
+                    value={config.sendIntervalMs}
+                    onCommit={(value) => patchConfig({ sendIntervalMs: clampInterval(value) })}
+                  />
+                  <span className="quicksend-metric-unit">ms</span>
+                </label>
+                <label className="quicksend-inline-metric" title={t('quickSend.roundInterval')}>
+                  <span className="quicksend-metric-label">{t('quickSend.roundIntervalShort')}</span>
+                  <NumericInput
+                    className="input quicksend-metric-input"
+                    aria-label={t('quickSend.roundInterval')}
+                    min={0}
+                    max={ROUND_INTERVAL_MAX}
+                    step={1}
+                    value={config.roundIntervalMs}
+                    onCommit={(value) => patchConfig({ roundIntervalMs: clampRoundInterval(value) })}
+                  />
+                  <span className="quicksend-metric-unit">ms</span>
+                </label>
+              </div>
+            )}
+          </>
         )}
       </div>
 
-      <div style={{ display: mode === 'list' ? 'contents' : 'none' }}>
+      {pluginFallback && (
+        <div className="quicksend-provider-alert" role="alert">
+          <span className="quicksend-provider-alert-text" title={quickSendViewState.error ?? ''}>
+            <AlertTriangle size={13} aria-hidden="true" />
+            <span>
+              {quickSendViewState.code
+                ? t(`pluginViews.failure.${quickSendViewState.code}`)
+                : t('quickSend.providerFallback')}
+            </span>
+          </span>
+          <div className="quicksend-provider-alert-actions">
+            <button
+              type="button"
+              className="quicksend-chip-btn"
+              onClick={openPluginSettings}
+            >
+              {t('pluginViews.openSettings')}
+            </button>
+            {canRetryPluginView && (
+              <button
+                type="button"
+                className="quicksend-chip-btn"
+                onClick={retryQuickSendView}
+              >
+                {t('pluginViews.retry')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="quicksend-chip-btn"
+              onClick={() => selectQuickSendView(null)}
+            >
+              {t('quickSend.providerSwitchBuiltin')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pluginEffective && (
+        <QuickSendPluginHost
+          status={quickSendViewState.status}
+          instanceId={quickSendViewState.instanceId}
+          reportRect={reportQuickSendViewRect}
+        />
+      )}
+
+      <div style={{ display: !pluginEffective && mode === 'list' ? 'contents' : 'none' }}>
         <QuickSendList
-          active={mode === 'list'}
+          active={!pluginEffective && mode === 'list'}
           sets={sets}
           selectedSet={selectedSet}
           onSelectSet={setSelectedSetId}
@@ -260,7 +437,7 @@ const QuickSendPanel: React.FC = () => {
       </div>
 
       {/* Keep QuickSendText mounted so switching tabs does not silently abort a running text sequence. */}
-      <div style={{ display: mode === 'text' ? 'contents' : 'none' }}>
+      <div style={{ display: !pluginEffective && mode === 'text' ? 'contents' : 'none' }}>
         <QuickSendText
           text={text}
           onTextChange={setText}
@@ -271,47 +448,49 @@ const QuickSendPanel: React.FC = () => {
         />
       </div>
 
-      <div className="quicksend-footer">
-        {effectivePortId ? (
-          <span className="quicksend-target">
-            <span
-              className={`quicksend-dot${isConnected ? ' is-connected' : ''}`}
-              aria-hidden="true"
-            />
-            <span className="quicksend-target-port">{effectivePortId}</span>
-            <span className={`quicksend-target-status${isConnected ? ' is-connected' : ''}`}>
-              {isConnected
-                ? t('sidebar.port.status.connected')
-                : t('sidebar.port.status.disconnected')}
-            </span>
-            {mode === 'text' && (
-              <span className="quicksend-target-meta">
-                {config.isHex ? 'HEX' : `STR · ${t(lineEndingLabelKey(config.lineEnding, 'sendSection'))}`}
+      {!pluginEffective && (
+        <div className="quicksend-footer">
+          {effectivePortId ? (
+            <span className="quicksend-target">
+              <span
+                className={`quicksend-dot${isConnected ? ' is-connected' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="quicksend-target-port">{effectivePortId}</span>
+              <span className={`quicksend-target-status${isConnected ? ' is-connected' : ''}`}>
+                {isConnected
+                  ? t('sidebar.port.status.connected')
+                  : t('sidebar.port.status.disconnected')}
               </span>
-            )}
-          </span>
-        ) : (
-          <span className="quicksend-target quicksend-target-muted">
-            {ports.length === 0 ? t('quickSend.noPorts') : t('quickSend.noActivePort')}
-          </span>
-        )}
-
-        {mode === 'list' && (
-          <span className="quicksend-footer-right">
-            {lastSent ? (
-              <span className="quicksend-last-sent" title={lastSent.label}>
-                <Check size={11} aria-hidden="true" />
-                <span className="quicksend-last-sent-label">
-                  {t('quickSend.lastSent', { name: lastSent.label })}
+              {mode === 'text' && (
+                <span className="quicksend-target-meta">
+                  {config.isHex ? 'HEX' : `STR · ${t(lineEndingLabelKey(config.lineEnding, 'sendSection'))}`}
                 </span>
-                {lastSent.count > 1 && <span className="quicksend-last-sent-count">×{lastSent.count}</span>}
-              </span>
-            ) : (
-              <span className="quicksend-shortcut-hint">{t('quickSend.shortcutHint')}</span>
-            )}
-          </span>
-        )}
-      </div>
+              )}
+            </span>
+          ) : (
+            <span className="quicksend-target quicksend-target-muted">
+              {ports.length === 0 ? t('quickSend.noPorts') : t('quickSend.noActivePort')}
+            </span>
+          )}
+
+          {mode === 'list' && (
+            <span className="quicksend-footer-right">
+              {lastSent ? (
+                <span className="quicksend-last-sent" title={lastSent.label}>
+                  <Check size={11} aria-hidden="true" />
+                  <span className="quicksend-last-sent-label">
+                    {t('quickSend.lastSent', { name: lastSent.label })}
+                  </span>
+                  {lastSent.count > 1 && <span className="quicksend-last-sent-count">×{lastSent.count}</span>}
+                </span>
+              ) : (
+                <span className="quicksend-shortcut-hint">{t('quickSend.shortcutHint')}</span>
+              )}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 };

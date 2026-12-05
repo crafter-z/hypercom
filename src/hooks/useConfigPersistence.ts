@@ -92,12 +92,31 @@ export function saveCurrentPortGroups(): Promise<void> {
   });
 }
 
+/** Persist a live plugin slot view preference via the serialized revision-CAS queue. */
+export function savePluginSlotPreference(
+  key: 'rightDockView' | 'quickSendView',
+): Promise<void> {
+  return enqueueConfigWrite(async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const persisted = await configService.getConfig();
+      if (persisted.revision === undefined) throw new Error('Backend config revision is missing');
+      const value = useAppStore.getState().config[key] ?? null;
+      if (await configService.setConfig({ ...persisted, [key]: value }, false, persisted.revision)) {
+        const currentRevision = useAppStore.getState().config.revision ?? 0;
+        useAppStore.getState().setConfig({ revision: Math.max(currentRevision, persisted.revision + 1) });
+        return;
+      }
+    }
+    throw new Error('Config changed during plugin slot preference save; please try again');
+  });
+}
+
 const ENTITY_KEYS: readonly EntityKey[] = [
   'sendCommandSets', 'highlightRuleSets', 'protocolTemplates', 'triggerRules', 'portToolConfigs',
 ];
 
 let ordinaryBaseline: AppConfig | null = null;
-const NON_ORDINARY = new Set<string>([...ENTITY_KEYS, 'portGroups', 'portMeta', 'portPresets', 'pluginConfigs', 'revision']);
+const NON_ORDINARY = new Set<string>([...ENTITY_KEYS, 'portGroups', 'portMeta', 'portPresets', 'pluginConfigs', 'rightDockView', 'quickSendView', 'revision']);
 const ORDINARY_KEYS = Object.keys(useAppStore.getInitialState().config).filter(key => !NON_ORDINARY.has(key)) as Array<keyof AppConfig>;
 const ordinaryConflicts = new Set<keyof AppConfig>();
 let publishingRecovery = false;
@@ -190,6 +209,8 @@ export function discardOrdinaryConfigDraft(): void {
     portMeta: current.portMeta,
     portPresets: current.portPresets,
     pluginConfigs: current.pluginConfigs,
+    rightDockView: current.rightDockView,
+    quickSendView: current.quickSendView,
   });
   recordOrdinaryRecovery();
 }

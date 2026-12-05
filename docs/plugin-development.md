@@ -99,14 +99,16 @@ api['ui.panel.append']({ text: 'Hello HyperCom ready\n' })
 | `version` | 是 | 写 `x`、`x.y` 或 `x.y.z` 纯数字（缺省段按 0）；比较按数字元组，不按字符串。当前不支持 `-preview.1`、`+build` 等后缀或第四段 |
 | `description` | 否 | 设置页显示的说明，建议交代用途和权限原因 |
 | `apiVersion` | 是 | 当前写 `"1.0"`；宿主校验主版本为 1，不是最低软件版本字段，也不按次版本自动提供未来能力 |
-| `entry` | 纯网页插件可省 | 插件内现存普通脚本文件的相对路径，如 main.js 或 dist/main.js；不能是绝对路径、`..` 穿越或 data/ 内文件。省略表示没有根 Worker：此时 `ui.views` 必须非空且**全部**为 `trusted-web` + `input:"none"` 视图，并不得声明 Worker 专用的 `ui.buttons`/`ui.menuItems` |
+| `entry` | 纯网页或纯主题插件可省 | 插件内现存普通脚本文件的相对路径，如 main.js 或 dist/main.js；不能是绝对路径、`..` 穿越或 data/ 内文件。省略表示没有根 Worker：此时不得声明 Worker 专用的 `ui.buttons`/`ui.menuItems`/`ui.statusItems`，且必须为**纯主题包**（`ui.themes` 非空且 `ui.views` 为空）或`ui.views` 非空且**全部**为 `trusted-web` + `input:"none"` 视图 |
 | `permissions` | 是 | 所需权限字符串数组；可为空，不能含重复或空项。声明不等于用户授权；可以声明宿主尚未实现的权限，但安装时只能授予当前已支持的能力 |
 | `serial.portWhitelist` | 否 | serial.open/close/send 共用的精确端口 ID 数组，语义见下一节 |
 | `http.urlWhitelist` | 否 | 可选的 HTTP URL 作用域：缺失或空数组表示不限制；非空时初始 URL 与每个重定向目标都必须匹配 |
 | `ui.buttons` | 否 | 侧边栏按钮数组：`{id, label, icon?, target?}`；target 缺省或 sidebar 才显示 |
 | `ui.menuItems` | 否 | 端口菜单数组：`{id, label, target?}`；target 缺省或 port-context 才显示 |
 | `ui.views` | 否 | 视图声明；`mode` 缺省为 `isolated`，显式 `trusted-web` 加载包内 HTML 文档；`worker:false` 表示该可信页不依附 Worker（仅允许 `input:"none"`），见下文 |
-| `requires` | 有视图时必需 | 每个 `ui.views` 项必须声明对应能力：隔离视图 `isolated-tab-view@1`、可信网页 `trusted-web-view@1`；声明 workspace-tab 放置时另需 `plugin-workspace-tabs@1`。未知或重复能力拒绝 |
+| `ui.statusItems` | 否 | 静态状态栏项数组（每插件最多 8 项，与运行时 `ui.statusBar.set` 合计上限 8 项）：`{id, text, tooltip?, icon?, color?, alignment?, priority?, clickable?}`；`id` 1–64 个 ASCII `[A-Za-z0-9_-]`、`text` 1–64 字符、`tooltip` ≤256 字符、`icon` ≤64 字符、`alignment` 为 `left`/`right`（缺省 `right`）、`color` 为语义色（`accent`/`success`/`warning`/`error`/`muted`）或合法 CSS 颜色、`priority` 整数、`clickable` 布尔值；省略 `entry` 时不得声明 |
+| `ui.themes` | 否 | 设计 token 主题数组（每插件最多 8 个）：`{id, name, base, tokens}`；`id` 1–64 个 ASCII `[A-Za-z0-9_-]`、`name` 1–64 字符、`base` 为 `dark`/`light`，`tokens` 含 1–64 个允许白名单内的 CSS 设计 token（42 个安全 token，尺寸与颜色值经严格语法校验，拒绝任意 CSS 注入） |
+| `requires` | 有视图时必需 | 每个 `ui.views` 项必须声明对应能力：隔离视图 `isolated-tab-view@1`、可信网页 `trusted-web-view@1`；按放置方式另需 `plugin-workspace-tabs@1`（`workspace-tab`）、`plugin-dock-views@1`（`right-dock`）、`plugin-popout-views@1`（`quick-send-panel`）。未知或重复能力拒绝 |
 | `hostKind` | 否 | 可选声明插件运行宿主定位：`"workbench"`、`"host"` 或 `"both"`；缺省时不限 |
 | `tools` | 否 | 暴露给 `ControlHub` / `hypercomctl` CLI / MCP Server 的工具声明数组（每插件最多 128 项），每项为 `{name, description, access?, mode?, portScoped?, acceptsArtifacts?, inputSchema?}`，配合 `control:expose` 权限使用 |
 | `shell.executableWhitelist` | 否 | 兼容保留字段，不限制 `shell.execute`；也不约束 `shell.openExternal`。当前版本不需要声明它来执行程序 |
@@ -139,9 +141,12 @@ manifest 不能超过 1 MiB；包内路径统一使用 `/`。包不应包含符�
 | `storage` | 通过 get/set 访问专属 JSON KV；只覆盖 data/state.json，不等于整个 data/ 的文件权限 |
 | `ui:view` | 显示声明的隔离页面、发布 JSON 模型及接收本页面交互，不隐含其他权限 |
 | `ui:tabs` | Worker 打开/激活/关闭/改标题/列出自身独立标签；不能管理其他插件或原始串口标签 |
+| `commands:read` | 读取已保存的快捷发送指令集（`commands.listSets` / `commands.getActiveSet`） |
+| `commands:write` | **敏感**：修改/保存快捷发送指令集（`commands.saveSets`）或触发已保存指令（`commands.sendSaved`，执行时仍需匹配 `serial:send` 或 `serial:control` 及串口白名单） |
+| `workspace:read` | 只读查询工作区当前活动标签与绑定串口摘要（`workspace.activePort`），并接收 `workspace.activePortChanged` 事件 |
 | `control:expose` | 向本机 `hypercomctl` CLI / MCP Server 或已配对且授予 `device_plugins` 的远端工作台暴露 `manifest.tools` |
 
-`ports.list`、`ports.status`、`host.info`、log 和自身 ui.panel 操作无需声明额外权限，但插件必须已启用。授权在调用时检查；运行中撤权后，旧 API 引用也不能继续使用该能力。RX 事件同样受当前读取权限控制。
+`ports.list`、`ports.status`、`host.info`、log、自身 `ui.panel` 及自身 `ui.statusBar` 操作无需声明额外权限，但插件必须已启用。授权在调用时检查；运行中撤权后，旧 API 引用也不能继续使用该能力。RX 事件同样受当前读取权限控制。
 
 ### 串口作用域
 
@@ -203,7 +208,7 @@ manifest 不能超过 1 MiB；包内路径统一使用 `/`。包不应包含符�
 
 | 调用 | 权限 | 参数与结果 |
 |---|---|---|
-| `api['host.info']()` / `plugin.host.info()` | 无 | 返回 `{apiVersion, features}` 的宿主 Worker 能力描述；当前 `apiVersion` 为 1，`features` 包含 `serialLoan`（`shell.start` 的 `serialLoan`）、`portLease`（`plugin.serial.loan` 显式串口租约）、`pluginTools`（`plugin.tools.register`）、`remotePorts`（端口列表与视图支持 `remote::` 远端端口）与 `artifacts`（Artifact 文件流式传递与 `view.pickClientArtifact`）布尔值 |
+| `api['host.info']()` / `plugin.host.info()` | 无 | 返回 `{apiVersion, features}` 的宿主 Worker 能力描述；当前 `apiVersion` 为 1，`features` 包含 `serialLoan`（`shell.start` 的 `serialLoan`）、`portLease`（`plugin.serial.loan` 显式串口租约）、`pluginTools`（`plugin.tools.register`）、`remotePorts`（端口列表与视图支持 `remote::` 远端端口）、`artifacts`（Artifact 文件流式传递与 `view.pickClientArtifact`）、`rightDock`（`right-dock` 右侧停靠视图）、`quickSendPanel`（`quick-send-panel` 快捷发送接管视图）、`statusBarItems`（状态栏声明与动态更新）、`pluginThemes`（插件主题）、`commandSets`（快捷指令集读写与触发）与 `workspaceActivePort`（活动串口查询与变更事件）布尔值 |
 
 `host.info` 返回**稳定的能力字段，不是宿主应用版本字符串**：插件应按 `features` 分支探测可选 API，不要解析或比较宿主版本号（版本号会随发布漂移，同一版本也可能来自不同构建）。`apiVersion` 只是载荷形状版本，新能力以新字段增量加入；插件应检查具体能力字段。该调用只读、无副作用，不启动进程，也不访问串口、文件或网络。
 
@@ -292,8 +297,20 @@ const result = await task.done;
 | `api['ui.panel.append']({text})` | 无 | 向自身面板追加文本；仅文本显示，不解析成自定义 DOM |
 | `api['ui.panel.clear']()` | 无 | 清空自身面板，截断累计不重置 |
 | `api['ui.panel.export']()` | 无 | 经原生另存为导出当前面板；用户取消不写文件 |
+| `api['ui.statusBar.set'](item)` | 无 | 新增或更新当前插件的运行时状态栏项：`{id, text, tooltip?, icon?, color?, alignment?, priority?, clickable?}`（字段校验同 `ui.statusItems`；manifest 与运行时合计每插件最多 8 项，同 `id` 运行时项覆盖展示），返回 `{id}`；Worker 停止或禁用插件时自动清理运行时项 |
+| `api['ui.statusBar.remove']({id})` | 无 | 移除运行时通过 `ui.statusBar.set` 添加的状态栏项（不删除 manifest 静态 `ui.statusItems`），返回 `{removed: boolean}` |
 | `api['notify']({title?, body?, level?, durationMs?})` | notify | level 用 info/warn/error；受速率与积压限制，超额静默丢弃；resolve 不保证通知已显示 |
 | `api['log']({msg, level?})` | 无 | level 用 info/warn/error，经宿主诊断日志通道限流记录，带插件 ID 前缀 |
+
+### 快捷指令集与工作区上下文
+
+| 调用 | 权限 | 参数与结果 |
+|---|---|---|
+| `api['commands.listSets']()` | commands:read | 返回已保存快捷发送指令集数组 `SendCommandSet[]`（按 `order` 排序的克隆副本） |
+| `api['commands.getActiveSet']()` | commands:read | 返回 `{activeSetId: string \| null, set: SendCommandSet \| null}` |
+| `api['commands.sendSaved']({setId, commandId, portId?})` | commands:write + 串口执行权限 | 触发已保存指令（`send` 步骤另需 `serial:send`，`setParams` 步骤另需 `serial:control`，且目标 `portId` 须通过 `serial.portWhitelist`）；省略 `portId` 时取当前活动标签绑定端口；返回 `{executed, portId, setId, commandId}` |
+| `api['commands.saveSets']({sets})` | commands:write | 校验并持久化替换指令集列表（最多 100 组、合计最多 2000 条指令；若设置页当前存在未保存的指令集草稿则拒绝）；返回 `{saved: true, count}` |
+| `api['workspace.activePort']()` | workspace:read | 只读返回当前活动工作区串口摘要：`{portId, tabId, tabKind, connected, mode}`（无活动串口或工具页时 `portId`/`mode` 为 `null`） |
 
 ### KV、文件与剪贴板
 
@@ -505,6 +522,8 @@ try {
 | `plugin.rx.onDetached(cb)` | `{portId, reason}` | 有对应 RX 授权时的断流提示；reason 为 mode-tty 或 port-disconnected；字节观察不因 TTY 失效 |
 | `plugin.rx.onDropped(cb)` | `{reason, portId?, count?}` | queue-overflow / oversized-frame / worker-backpressure；不能假定所有原因都有端口和数量 |
 | `plugin.on('ui.buttonClick', cb)` | `{buttonId, context?, actionToken?}` | 端口菜单携带 context.portId 及端口作用域动作票据；侧边栏可带活动端口信息，但票据不因此限定目标端口 |
+| `plugin.on('ui.statusItemClick', cb)` | `{itemId}` | 用户点击该插件设置了 `clickable: true` 的状态栏项时触发（无需额外权限） |
+| `plugin.on('workspace.activePortChanged', cb)` | `{portId, tabId, tabKind, connected, mode}` | 需要 `workspace:read`；当活动标签、绑定端口、连接状态或串口模式变化时推送最新摘要 |
 | `plugin.on('lifecycle', cb)` | `{state: 'enabled'}` | Worker 创建后的启用通知；禁用会直接终止 Worker，不保证 disable/dispose 回调 |
 
 seq 不是跨应用会话的持久数据 ID；ts 为毫秒时间戳。不要把 RX 块当完整行，也不要按每块重新建解码器处理跨块 UTF-8 多字节字符。
@@ -606,7 +625,7 @@ self.plugin.tools.register('firmware.flash', async (args, ctx) => {
 
 ## 隔离 UI 与工作区标签
 
-隔离页面既可替换 serial 标签内容，也可额外打开 workspace-tab；两者共用 Worker 的解析会话。独立页面可以不绑定串口，例如插件配置器；原始标签、表格和波形可以同时关联一个端口，关闭其中一个不停止其他输入。
+隔离页面可放置在四种宿主位置：替换 `serial-content`（原始串口标签内容）、打开独立 `workspace-tab`、停靠主窗口 `right-dock`（右侧停靠栏），或接管 `quick-send-panel`（快捷发送弹出窗）；它们共用 Worker 的解析会话。独立页面可以不绑定串口，例如插件配置器；原始标签、表格和波形可以同时关联一个端口，关闭其中一个不停止其他输入。
 
 ### 声明与打包
 
@@ -633,7 +652,7 @@ self.plugin.tools.register('firmware.flash', async (args, ctx) => {
 
 这是隔离模式的字段片段，完整包仍需 id/name/version/apiVersion/entry。`mode` 缺省或为 `isolated` 时，ui entry 为单个普通脚本 bundle；框架及第三方依赖必须打包进脚本，不加载 CDN 或任意页面。宿主 shell 提供 `#plugin-root`，脚本创建本页面 DOM。styles/assets 可省略，默认空数组；需要的静态文件必须明确列入。路径使用普通包内文件，禁止 data/、链接、穿越、URL、宿主保留命名空间和 ADS。
 
-声明约束：视图 `id` 由 ASCII 字母/数字/`-`/`_` 组成且 ≤128 字符、插件内唯一；`label` 非空且 ≤128 字符。`modes` 至少一个、至多 `trx`/`tty` 各一次，绑定端口的当前模式必须匹配。`placements` 至少一个、至多两项；`serial-content` 不接受 `portBinding:"none"`。隔离视图 `entry` 必须以 `.js`、`styles` 项必须以 `.css` 结尾。每插件最多声明 32 个视图，每个视图的 styles+assets 最多 256 个文件，单个包内路径 ≤512 字符。声明任何视图必须同时声明 `ui:view`（运行时还需用户授予）；Worker 的 `tabs.*` 另需 `ui:tabs`。
+声明约束：视图 `id` 由 ASCII 字母/数字/`-`/`_` 组成且 ≤128 字符、插件内唯一；`label` 非空且 ≤128 字符。`modes` 至少一个、至多 `trx`/`tty` 各一次，绑定端口的当前模式必须匹配。`placements` 至少一个、至多四项（`serial-content`、`workspace-tab`、`right-dock`、`quick-send-panel` 去重）；`serial-content` 不接受 `portBinding:"none"`；声明 `workspace-tab` 须在 `requires` 含 `plugin-workspace-tabs@1`，声明 `right-dock` 须含 `plugin-dock-views@1`，声明 `quick-send-panel` 须含 `plugin-popout-views@1`。隔离视图 `entry` 必须以 `.js`、`styles` 项必须以 `.css` 结尾。每插件最多声明 32 个视图，每个视图的 styles+assets 最多 256 个文件，单个包内路径 ≤512 字符。声明任何视图必须同时声明 `ui:view`（运行时还需用户授予）；Worker 的 `tabs.*` 另需 `ui:tabs`。
 
 input 为 bytes/lines/none：分别需要 rx:bytes、terminal:read 或无 RX 权限；lines 仅 TRX。portBinding 为 required/optional/none，bytes/lines 必须绑定端口，serial-content 始终使用原标签端口。restoreOnStartup 默认 false；true 恢复描述和布局，不恢复 params、解析残帧或采样历史。
 
@@ -1052,6 +1071,8 @@ self.plugin.on('ui.buttonClick', async ({ buttonId, context }) => {
 | 工具暴露与远端投影 | `manifest.tools` 每插件最多 128 项（`name` ≤64 字符、`description` ≤2048 字符），需 `control:expose` 才同步至控制面；远端视图投影仅支持 `isolated` 模式（宿主机内联单资源 ≤16 MiB），`view.pickClientArtifact` 在投影视图代理超时为 10 分钟 |
 | 文件对话框 | 旧 `fs.openDialog` / `fs.openDirectoryDialog` / `fs.saveFile` / `ui.panel.export` 每插件同时最多 8 个；新单文件句柄另受每插件 4、全局 32 个句柄限制；均等待用户完成且不把路径交给插件作为长期授权 |
 | 插件面板 | 单次 append ≤65536 个 UTF-16 代码单元、约 200 条/s；面板总计 524288 个 UTF-16 代码单元，超限丢最旧文本；不是 UTF-8 字节数 |
+| 状态栏项与主题 | `ui.statusItems` 与运行时 `ui.statusBar.set` 合计每插件最多 8 项；`ui.themes` 每插件最多 8 个、每主题 1–64 个白名单 token；均随禁用/换代失效，运行时状态项在 Worker 停止时清除 |
+| 快捷指令集操作 | `commands.saveSets` 最多 100 组、合计最多 2000 条指令；若界面存在未保存草稿会拒绝；`commands.sendSaved` 仍按步骤类型检查 `serial:send` / `serial:control` 与 `serial.portWhitelist` |
 | KV | 无键长/值大小/节点数/文件大小上限；值须可无损 JSON 化 |
 | 剪贴板 | 读写文本无长度上限；空字符串清空剪贴板 |
 | notify | 突发 5 条、每秒补 1 条；积压每插件 20 条、全部插件合计 100 条；标题/正文 256/4096 个 UTF-16 单元（超长截断）；时长 2–30 秒，非有限值归一为 4 秒 |
