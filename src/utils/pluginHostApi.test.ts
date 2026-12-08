@@ -882,6 +882,11 @@ describe('host capability descriptor', () => {
         pluginThemes: true,
         commandSets: true,
         workspaceActivePort: true,
+        shellPackageScope: true,
+        shellStdinPipe: true,
+        shellProcessTree: true,
+        viewLocalService: true,
+        viewFastBinary: true,
       },
     });
     // Dispatched value is the frozen build-time descriptor: plugins can only
@@ -905,6 +910,11 @@ describe('host capability descriptor', () => {
         pluginThemes: true,
         commandSets: true,
         workspaceActivePort: true,
+        shellPackageScope: true,
+        shellStdinPipe: true,
+        shellProcessTree: true,
+        viewLocalService: true,
+        viewFastBinary: true,
       },
     });
   });

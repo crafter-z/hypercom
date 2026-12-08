@@ -678,6 +678,8 @@ export interface PluginShellRequest {
   args?: string[];
   /** Native working directory (absolute or relative); absent inherits the application's directory. */
   cwd?: string;
+  programScope?: 'system' | 'package';
+  cwdScope?: 'default' | 'package' | 'data';
   /** Variables overlaid on the application's inherited environment. */
   env?: Record<string, string>;
   /** UTF-8 input, closed after writing; absent closes stdin immediately. */

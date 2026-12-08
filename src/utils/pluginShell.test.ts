@@ -107,3 +107,9 @@ describe('plugin shell execution authority', () => {
     await expect(executePluginShell(entry.id, { program: 'git' })).rejects.toThrow('native timeout');
   });
 });
+
+it('validates package and cwd scope enums', () => {
+  expect(parsePluginShellRequest({ program: 'bin/tool', programScope: 'package', cwdScope: 'data' })).toEqual({ program: 'bin/tool', programScope: 'package', cwdScope: 'data' });
+  expect(() => parsePluginShellRequest({ program: 'tool', programScope: 'data' })).toThrow();
+  expect(() => parsePluginShellRequest({ program: 'tool', cwdScope: 'system' })).toThrow();
+});

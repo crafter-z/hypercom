@@ -91,6 +91,9 @@ struct Control {
 impl Drop for Control {
     fn drop(&mut self) {
         self.session.alive.store(false, Ordering::Release);
+        resource_response::cancel_pending_service_requests(&self.session.binding.view_instance_id);
+        self.session.fast_binary.clear();
+        self.session.local_services.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let pending = std::mem::take(&mut *self.pending_downloads.borrow_mut());
         for download in pending.into_values() { let _ = unsafe { download.args.SetCancel(true) }; }
         // Cancel may synchronously raise StateChanged, so never hold this borrow.
@@ -511,7 +514,7 @@ pub fn create(window: &tauri::Window, session: Arc<Session>, declaration: crate:
             }
             Ok(())
         })), &mut token).map_err(|e| e.to_string())?;
-        ResourceServer { origin, trusted, clipboard, resources, alive: session.alive.clone() }
+        ResourceServer { origin, trusted, clipboard, resources, alive: session.alive.clone(), projected: session.projected, view_instance_id: session.binding.view_instance_id.clone(), local_services: session.local_services.clone(), runtime_handle: None, ui_dispatch: { let app = window.app_handle().clone(); Arc::new(move |job| { let _ = app.run_on_main_thread(job); }) }, fast_binary: session.fast_binary.clone(), current_document: { let session = session.clone(); Arc::new(move || session.current_document()) } }
             .install(&core, env).map_err(|error| error.to_string())?;
     }
     if !trusted {
@@ -519,7 +522,6 @@ pub fn create(window: &tauri::Window, session: Arc<Session>, declaration: crate:
         cdp(&core, "Page.enable", "{}")?;
         cdp(&core, "Page.setInterceptFileChooserDialog", "{\"enabled\":true}")?;
         cdp(&core, "Network.enable", "{}")?;
-        cdp(&core, "Network.emulateNetworkConditions", "{\"offline\":true,\"latency\":0,\"downloadThroughput\":0,\"uploadThroughput\":0}")?;
         cdp(&core, "Network.setBlockedURLs", "{\"urls\":[\"http://*\",\"ws://*\",\"wss://*\",\"file://*\",\"ftp://*\",\"tauri://*\",\"ipc://*\",\"asset://*\"]}")?;
     }
     let control = Control { webview, parent, _context: context, _directory: directory_guard, profile_directory, downloads, pending_downloads, session: session.clone(), revision: None };

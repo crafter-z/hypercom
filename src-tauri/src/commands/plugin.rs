@@ -2984,16 +2984,13 @@ mod tests {
         zip.write_all(b"ordinary").unwrap();
         zip.start_file("large.bin", options).unwrap();
         let block = vec![0u8; 256 * 1024];
-        for _ in 0..=plugin::MAX_ZIP_UNCOMPRESSED_BYTES / block.len() as u64 {
-            zip.write_all(&block).unwrap();
-        }
+        for _ in 0..=4 { zip.write_all(&block).unwrap(); }
         zip.finish().unwrap();
         assert!(fs::metadata(&archive).unwrap().len() < plugin::MAX_ZIP_ARCHIVE_BYTES);
-        let plugins = root.join("plugins");
-        assert!(prepare_plugin_install_controlled(archive.to_str().unwrap(), &plugins, false, None, None, CopyControl::SILENT, PrepareFormat::Directory).is_err());
-        let error = prepare_plugin_install(archive.to_str().unwrap(), &plugins, false).err().unwrap();
-        assert!(error.to_string().contains("zip 解压总量超过上限"), "{error}");
-        assert!(!plugins.join("com.example.test").exists());
+        let out = root.join("expanded");
+        let error = plugin::extract_plugin_zip_with_limits(&archive, &out, plugin::MAX_ZIP_ARCHIVE_BYTES, plugin::MAX_ZIP_ENTRIES, 1024 * 1024).unwrap_err();
+        assert!(error.contains("zip 解压总量超过上限"), "{error}");
+        assert!(!out.join("large.bin").exists() || fs::metadata(out.join("large.bin")).unwrap().len() <= 1024 * 1024);
     }
 
     fn manifest(version: &str) -> String {
@@ -3043,7 +3040,7 @@ mod tests {
         let manager = Mutex::new(config::ConfigManager::new(Some(root.join("config.json"))).unwrap());
         let gate = tokio::sync::Mutex::new(());
         let task = Arc::new(fixture_install_task());
-        let size = plugin::MAX_ZIP_UNCOMPRESSED_BYTES + 1024 * 1024 + 17;
+        let size = 2 * 1024 * 1024 + 17;
         let payload = |index: usize| (index as u8).wrapping_mul(17).wrapping_add(11);
         let expected: Vec<_> = (0..256 * 1024).map(payload).collect();
         let mut large = fs::File::create(src.join("large.bin")).unwrap();
@@ -4759,4 +4756,24 @@ mod tests {
             custom_port.as_str()
         ));
     }
+}
+
+#[tauri::command]
+pub fn bind_plugin_view_local_service(instance_id: String, service_id: String, port: u16, token: Option<String>, allowed_methods: Option<Vec<String>>, webview: tauri::Webview) -> Result<(), CommandError> {
+    plugin::view_runtime::bind_local_service(webview, instance_id, service_id, port, token, allowed_methods)
+}
+#[tauri::command]
+pub fn unbind_plugin_view_local_service(instance_id: String, service_id: String, webview: tauri::Webview) -> Result<(), CommandError> {
+    plugin::view_runtime::unbind_local_service(webview, instance_id, service_id)
+}
+#[tauri::command]
+pub async fn stage_plugin_view_binary(request: tauri::ipc::Request<'_>, webview: tauri::Webview) -> Result<(), CommandError> {
+    let bytes = match request.body() { tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(), _ => return Err(CommandError::Other("?????????????????????".into())) };
+    let header = |name: &str| -> Result<String, CommandError> { request.headers().get(name).and_then(|v| v.to_str().ok()).filter(|v| v.is_ascii()).map(str::to_owned).ok_or_else(|| CommandError::Other(format!("invalid header: {name}"))) };
+    let instance = header("x-hypercom-instance-id")?;
+    let document = header("x-hypercom-document-id")?;
+    let transfer = header("x-hypercom-transfer-id")?;
+    let encoded = header("x-hypercom-transfer-type")?;
+    let kind = percent_encoding::percent_decode_str(&encoded).decode_utf8().map_err(|e| CommandError::Other(e.to_string()))?.into_owned();
+    plugin::view_runtime::stage_binary(webview, instance, document, transfer, kind, bytes).await
 }

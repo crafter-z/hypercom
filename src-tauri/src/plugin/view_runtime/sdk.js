@@ -208,6 +208,20 @@
     clearTimeout(state.timer); state.releases.forEach(release => release());
     state.chunks.length = 0; inboundTransfers.delete(id);
   };
+  const dispatchBinaryReady = async (message) => {
+    const ack = { transferId: message.transferId, seq: 0, done: true }; let release;
+    try {
+      if (typeof message.transferId !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(message.transferId) || !validType(message.transferType) || !Number.isSafeInteger(message.byteLength) || message.byteLength < 0 || message.byteLength > MAX_BINARY_TRANSFER_BYTES) throw new Error('invalid fast binary metadata');
+      release = reserveBinary(message.byteLength, 1);
+      const response = await deadline(globalThis.fetch('/__host/binary/' + encodeURIComponent(message.transferId), { cache: 'no-store' }), BINARY_ACK_MS, 'fast binary fetch timed out');
+      if (!response.ok) throw new Error('fast binary fetch failed');
+      const bytes = new Uint8Array(await deadline(response.arrayBuffer(), BINARY_ACK_MS, 'fast binary read timed out'));
+      if (bytes.length !== message.byteLength) throw new Error('fast binary length mismatch');
+      await deadline(Promise.all([...binaryCallbacks].map(callback => Promise.resolve().then(() => callback({ type: message.transferType, bytes })))), BINARY_ACK_MS, 'binary handler ACK timed out');
+      acknowledge(ack, true);
+    } catch (error) { acknowledge(ack, false, error); }
+    finally { if (release) release(); }
+  };
   const dispatchBinary = async (message) => {
     const transferId = message.transferId;
     if (typeof transferId !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(transferId)) return;
@@ -279,6 +293,9 @@
       if (!initialized) throw new Error('View not initialized');
       environment = freeze(message.environment);
       for (const callback of environmentCallbacks) await callback(environment);
+     } else if (message.type === 'binary-ready') {
+      if (!initialized) throw new Error('View not initialized');
+      await dispatchBinaryReady(message);
     } else if (message.type === 'binary-chunk') {
       if (!initialized) throw new Error('View not initialized');
       await dispatchBinary(message);
@@ -422,6 +439,14 @@
     });
   };
   const sdk = Object.freeze({
+    serviceFetch(serviceId, path = '/', init = undefined) {
+      if (typeof serviceId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(serviceId)) throw new TypeError('Invalid service id');
+      if (typeof path !== 'string' || /[\0\r\n]/.test(path)) throw new TypeError('Invalid service path');
+      const normalized = path.startsWith('/') ? path : '/' + path;
+      const decoded = decodeURIComponent(normalized.split(/[?#]/)[0]);
+      if (/[\0\r\n\\]/.test(decoded) || decoded.split('/').includes('..')) throw new TypeError('Invalid service path');
+      return globalThis.fetch('/__host/service/' + encodeURIComponent(serviceId) + normalized, init);
+    },
     timeline: Object.freeze({ register: registerTimeline }),
     get context() { return context; },
     get documentId() { return documentId; },
@@ -517,7 +542,7 @@
     if (message.type === 'timeline-seek' || message.type === 'timeline-cancel') { dispatchTimeline(message); return; }
     if (message.type === 'interaction-ack') { handleInteractionAck(message); return; }
     if (message.type === 'binary-ack') { handleBinaryAck(message); return; }
-    if (message.type === 'binary-chunk') {
+    if (message.type === 'binary-chunk' || message.type === 'binary-ready') {
       if (++pendingBinaryMessages > 16) { pendingBinaryMessages--; report(new Error('Host binary queue overflow')); return; }
       binarySequence = binarySequence.then(() => apply(message)).catch(report).finally(() => { pendingBinaryMessages--; });
       return;

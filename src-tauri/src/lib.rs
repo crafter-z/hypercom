@@ -498,6 +498,7 @@ fn request_shutdown(app: tauri::AppHandle) {
     }
     // Close approval has been consumed; freeze every renderer before any drain
     // work starts so no main/popout WebView can continue editing during shutdown.
+    state.plugin_shell.cancel_all();
     lock_windows_for_shutdown(&app);
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
@@ -551,6 +552,7 @@ fn wait_for_exit_cleanup(done: std::sync::mpsc::Receiver<()>, budget: std::time:
 
 fn cleanup_unavoidable_exit(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
+    state.plugin_shell.cancel_all();
     if state.shutdown_complete.load(std::sync::atomic::Ordering::Acquire) { return; }
     state.shutdown_started.store(true, std::sync::atomic::Ordering::Release);
     let handle = app.clone();
@@ -766,6 +768,8 @@ pub fn run() {
             commands::plugin_shell_execute,
             commands::plugin_shell_open_session,
             commands::plugin_shell_start,
+            commands::plugin_shell_write_stdin,
+            commands::plugin_shell_close_stdin,
             commands::plugin_shell_read,
             commands::plugin_shell_status,
             commands::plugin_shell_cancel,
@@ -785,6 +789,9 @@ pub fn run() {
             commands::create_plugin_view,
             commands::update_plugin_view,
             commands::send_plugin_view_message,
+            commands::bind_plugin_view_local_service,
+            commands::unbind_plugin_view_local_service,
+            commands::stage_plugin_view_binary,
             commands::destroy_plugin_view,
             // ===== 协作控制面 & 远端命令 =====
             commands::get_collaboration_status,

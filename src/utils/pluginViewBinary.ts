@@ -92,6 +92,7 @@ interface SenderJob {
 }
 interface AckWaiter { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; done: boolean }
 export interface ViewBinarySenderOptions {
+  sendFast?: (args: { documentId: string; transferId: string; transferType: string; bytes: Uint8Array }) => Promise<boolean>;
   documentId: () => string | null; ready: () => boolean; send: (message: ViewBinaryChunkMessage) => Promise<void>;
 }
 export interface ViewBinarySenderLimits {
@@ -182,6 +183,22 @@ export class ViewBinarySender {
   }
   private async transfer(job: SenderJob, documentId: string): Promise<void> {
     const transferId = crypto.randomUUID();
+    if (this.options.sendFast) {
+      const key = transferId + ':0';
+      let timer!: ReturnType<typeof setTimeout>;
+      const expired = new Promise<never>((_resolve, reject) => {
+        job.abort = reject;
+        timer = setTimeout(() => reject(new Error('view binary ACK timed out')), this.limits.ackMs ?? VIEW_BINARY_ACK_TIMEOUT_MS);
+      });
+      const acknowledged = new Promise<void>((resolve, reject) => {
+        this.waiters.set(key, { resolve, reject, timer, done: true });
+      });
+      void acknowledged.catch(() => {});
+      try {
+        const fast = await Promise.race([this.options.sendFast({ documentId, transferId, transferType: job.transferType, bytes: job.bytes }), expired]);
+        if (fast) { await Promise.race([acknowledged, expired]); return; }
+      } finally { clearTimeout(timer); this.waiters.delete(key); job.abort = undefined; }
+    }
     const total = Math.max(1, Math.ceil(job.bytes.length / VIEW_BINARY_CHUNK_BYTES));
     for (let seq = 0; seq < total; seq++) {
       if (this.closedError) throw this.closedError;

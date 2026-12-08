@@ -6,7 +6,7 @@ import { executePluginProcessApi, PluginProcessContext } from './pluginProcess';
 
 vi.mock('../services/pluginProcess', () => ({
   pluginProcessService: {
-    openSession: vi.fn(), start: vi.fn(), read: vi.fn(), status: vi.fn(), cancel: vi.fn(), release: vi.fn(), closeSession: vi.fn(),
+    writeStdin: vi.fn(), closeStdin: vi.fn(), openSession: vi.fn(), start: vi.fn(), read: vi.fn(), status: vi.fn(), cancel: vi.fn(), release: vi.fn(), closeSession: vi.fn(),
   },
 }));
 const service = vi.mocked(pluginProcessService);
@@ -144,4 +144,15 @@ describe('one shell process context per Worker epoch', () => {
     expect(service.status).not.toHaveBeenCalled();
     context.stop();
   });
+});
+
+it('routes interactive stdin and rejects conflicting input', async () => {
+  const context = makeContext();
+  await executePluginProcessApi(context, 'shell.start', { request, options: { stdin: 'pipe' } });
+  await executePluginProcessApi(context, 'shell.writeStdin', { taskId, data: 'hello' });
+  expect(service.writeStdin).toHaveBeenCalledWith(task, new TextEncoder().encode('hello'));
+  await executePluginProcessApi(context, 'shell.closeStdin', { taskId });
+  expect(service.closeStdin).toHaveBeenCalledWith(task);
+  await expect(executePluginProcessApi(context, 'shell.start', { request: { ...request, stdin: '' }, options: { stdin: 'pipe' } })).rejects.toThrow();
+  context.stop();
 });

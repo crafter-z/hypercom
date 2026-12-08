@@ -7,7 +7,7 @@ import { parsePluginSerialCloseRequest } from './serialPlugin';
 import { checkPortScope } from './pluginRpc';
 import { waitForToolOutputListener } from '../hooks/useToolOutput';
 
-export const PLUGIN_PROCESS_OPS = ['shell.start', 'shell.read', 'shell.status', 'shell.cancel', 'shell.release'] as const;
+export const PLUGIN_PROCESS_OPS = ['shell.start', 'shell.read', 'shell.status', 'shell.cancel', 'shell.release', 'shell.writeStdin', 'shell.closeStdin'] as const;
 export type PluginProcessOp = typeof PLUGIN_PROCESS_OPS[number];
 export function isPluginProcessOp(op: string): op is PluginProcessOp {
   return (PLUGIN_PROCESS_OPS as readonly string[]).includes(op);
@@ -27,8 +27,10 @@ function requestObject(value: unknown, allowed: string[]): Record<string, unknow
 }
 function parseOptions(value: unknown): PluginProcessOptions {
   if (value === undefined) return {};
-  const args = requestObject(value, ['stdout', 'stderr', 'serialLoan']);
+  const args = requestObject(value, ['stdout', 'stderr', 'stdin', 'serialLoan']);
   const options: PluginProcessOptions = {};
+  if (args.stdin !== undefined && args.stdin !== 'null' && args.stdin !== 'pipe') throw new Error('stdin 无效');
+  if (args.stdin !== undefined) options.stdin = args.stdin;
   if (args.serialLoan !== undefined) options.serialLoan = parsePluginSerialCloseRequest(args.serialLoan);
   for (const key of ['stdout', 'stderr'] as const) {
     const mode = args[key];
@@ -118,7 +120,7 @@ export class PluginProcessContext {
     return { taskId };
   }
 
-  async taskOperation(op: Exclude<PluginProcessOp, 'shell.start'>, taskId: string, options: { stream?: PluginProcessStream; wait?: boolean }, beforeSend?: () => void): Promise<unknown> {
+  async taskOperation(op: Exclude<PluginProcessOp, 'shell.start'>, taskId: string, options: { stream?: PluginProcessStream; wait?: boolean; bytes?: Uint8Array }, beforeSend?: () => void): Promise<unknown> {
     this.check(beforeSend);
     const session = this.session;
     if (!session || this.tasks.get(taskId) !== 'active') throw new Error('shell 流任务已失效');
@@ -135,6 +137,8 @@ export class PluginProcessContext {
       return;
     }
     const result = await this.request<unknown>(session, () => {
+      if (op === 'shell.writeStdin') return pluginProcessService.writeStdin(task, options.bytes!);
+      if (op === 'shell.closeStdin') return pluginProcessService.closeStdin(task);
       if (op === 'shell.read') return pluginProcessService.read(task, options.stream!);
       if (op === 'shell.status') return pluginProcessService.status(task, options.wait === true);
       return pluginProcessService.cancel(task);
@@ -158,11 +162,20 @@ export class PluginProcessContext {
 export async function executePluginProcessApi(context: PluginProcessContext, op: PluginProcessOp, args: unknown, beforeSend?: () => void, manifest?: Parameters<typeof checkPortScope>[0]): Promise<unknown> {
   if (op === 'shell.start') {
     const values = requestObject(args, ['request', 'options']);
-    return context.start(parsePluginShellRequest(values.request), parseOptions(values.options), beforeSend, manifest);
+    const request = parsePluginShellRequest(values.request); const options = parseOptions(values.options);
+    if (options.stdin === 'pipe' && request.stdin !== undefined) throw new Error("shell.start 的 stdin pipe 与 request.stdin 互斥");
+    return context.start(request, options, beforeSend, manifest);
   }
-  const values = requestObject(args, ['taskId', ...(op === 'shell.read' ? ['stream'] : op === 'shell.status' ? ['wait'] : [])]);
+  const values = requestObject(args, ['taskId', ...(op === 'shell.read' ? ['stream'] : op === 'shell.status' ? ['wait'] : op === 'shell.writeStdin' ? ['data'] : [])]);
   if (typeof values.taskId !== 'string' || !UUID.test(values.taskId)) throw new Error('shell 流任务标识无效');
-  const options: { stream?: PluginProcessStream; wait?: boolean } = {};
+  const options: { stream?: PluginProcessStream; wait?: boolean; bytes?: Uint8Array } = {};
+  if (op === 'shell.writeStdin') {
+    const data = values.data;
+    if (typeof data === 'string') options.bytes = new TextEncoder().encode(data);
+    else if (data instanceof Uint8Array) options.bytes = data.slice();
+    else if (data instanceof ArrayBuffer) options.bytes = new Uint8Array(data.slice(0));
+    else throw new Error('shell stdin data 无效');
+  }
   if (op === 'shell.read') {
     if (values.stream !== 'stdout' && values.stream !== 'stderr') throw new Error('shell 流名称无效');
     options.stream = values.stream;

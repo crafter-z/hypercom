@@ -17,11 +17,13 @@ export function parsePluginShellRequest(args: unknown): PluginShellRequest {
   }
   const a = args as Record<string, unknown>;
   for (const key of Object.keys(a)) {
-    if (!['program', 'args', 'cwd', 'env', 'stdin', 'timeoutMs'].includes(key)) {
+    if (!['program', 'args', 'cwd', 'env', 'stdin', 'timeoutMs', 'programScope', 'cwdScope'].includes(key)) {
       throw new Error(`shell.execute 不支持参数 ${key}`);
     }
   }
   const request: PluginShellRequest = { program: shellString(a.program, 'program') };
+  if (a.programScope !== undefined) { if (a.programScope !== 'system' && a.programScope !== 'package') throw new Error('programScope 无效'); request.programScope = a.programScope; }
+  if (a.cwdScope !== undefined) { if (a.cwdScope !== 'default' && a.cwdScope !== 'package' && a.cwdScope !== 'data') throw new Error('cwdScope 无效'); request.cwdScope = a.cwdScope; }
   if (a.args !== undefined) {
     if (!Array.isArray(a.args)) throw new Error('shell.execute args 必须为字符串数组');
     request.args = Array.from(a.args, (arg, index) => shellString(arg, `args[${index}]`, true));

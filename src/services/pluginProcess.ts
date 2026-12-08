@@ -5,6 +5,7 @@ export type PluginProcessStream = 'stdout' | 'stderr';
 export interface PluginProcessOptions {
   stdout?: 'pipe' | 'discard';
   stderr?: 'pipe' | 'discard';
+  stdin?: 'null' | 'pipe';
   serialLoan?: { portId: string; expectedConnectionGeneration: number };
 }
 export interface PluginProcessStatus {
@@ -44,5 +45,15 @@ export const pluginProcessService = {
   status: (task: PluginProcessTask, wait: boolean): Promise<PluginProcessStatus> => invoke('plugin_shell_status', { ...task, wait }),
   cancel: (task: PluginProcessTask): Promise<PluginProcessStatus> => invoke('plugin_shell_cancel', { ...task }),
   release: (task: PluginProcessTask): Promise<void> => invoke('plugin_shell_release', { ...task }),
+  async writeStdin(task: PluginProcessTask, bytes: Uint8Array): Promise<void> {
+    const chunkSize = 64 * 1024;
+    for (let offset = 0; offset < bytes.length || offset === 0; offset += chunkSize) {
+      const chunk = bytes.slice(offset, Math.min(offset + chunkSize, bytes.length));
+      let binary = ''; for (const value of chunk) binary += String.fromCharCode(value);
+      await invoke('plugin_shell_write_stdin', { ...task, base64: btoa(binary) });
+      if (bytes.length === 0) break;
+    }
+  },
+  closeStdin: (task: PluginProcessTask): Promise<void> => invoke('plugin_shell_close_stdin', { ...task }),
   closeSession: (session: PluginProcessSession): Promise<void> => invoke('plugin_shell_close_session', { ...session }),
 };

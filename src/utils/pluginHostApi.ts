@@ -302,6 +302,9 @@ export async function executeHostApi(
         ? fsContext.readRange(requestId, ranges[0], priority, assertAuthority)
         : fsContext.readRanges(requestId, ranges, priority, assertAuthority);
     }
+    case 'view.bindLocalService':
+    case 'view.unbindLocalService':
+      return executePluginViewApi(pluginId, op, args, manifest);
     case 'view.publish':
     case 'view.sendBinary':
     case 'view.pickClientArtifact': {

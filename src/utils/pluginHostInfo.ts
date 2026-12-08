@@ -28,7 +28,12 @@ export interface PluginHostInfo {
   /** 可选 Worker 能力声明；插件只读取自己关心的字段。 */
   readonly features: {
     /** `shell.start(request, {serialLoan})` 接受串口借用并报告原生归还结果。 */
+    readonly viewLocalService: boolean;
+    readonly viewFastBinary: boolean;
     readonly serialLoan: boolean;
+    readonly shellPackageScope: boolean;
+    readonly shellStdinPipe: boolean;
+    readonly shellProcessTree: boolean;
     /** `plugin.serial.loan` 显式串口租约控制（acquire / heartbeat / release）。 */
     readonly portLease: boolean;
     /** `plugin.tools.register` 声明与暴露 Control/MCP 工具。 */
@@ -57,7 +62,9 @@ export interface PluginHostInfo {
 export const PLUGIN_HOST_INFO: PluginHostInfo = Object.freeze({
   apiVersion: PLUGIN_HOST_API_VERSION,
   features: Object.freeze({
+    viewLocalService: true, viewFastBinary: true,
     serialLoan: true,
+    shellPackageScope: true, shellStdinPipe: true, shellProcessTree: true,
     portLease: true,
     pluginTools: true,
     remotePorts: true,

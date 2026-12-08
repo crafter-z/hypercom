@@ -1051,40 +1051,55 @@ pub fn scan_plugins(plugins_root: &Path) -> Vec<InstalledPlugin> {
 }
 
 /// zip 解压条目数上限（评审复审 zip bomb 加固：正常插件远小于此）。
-pub const MAX_ZIP_ENTRIES: usize = 2000;
+pub const MAX_ZIP_ENTRIES: usize = 20_000;
 /// 目录/zip 源的递归深度上限，避免深目录耗尽栈与路径处理资源。
 pub const MAX_PLUGIN_SOURCE_DEPTH: usize = 32;
 /// zip 解压总量（字节）上限。
-pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Central-directory limits are checked before `zip::ZipArchive::new`: zip 2.x
 /// materializes its index eagerly, so trusting its deduplicated `len()` is too late.
-const MAX_ZIP_CENTRAL_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ZIP_ENTRY_METADATA_BYTES: u64 = 64 * 1024;
 /// Immutable input budget, checked before central-directory parsing.
-pub const MAX_ZIP_ARCHIVE_BYTES: u64 = 96 * 1024 * 1024;
+pub const MAX_ZIP_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 // zip 2.x retries earlier footer signatures after malformed metadata. Its
 // indexing pass sees only our verified canonical footer; extraction then reads
 // the unchanged compressed snapshot. Masking is allocation-free per read.
 struct ValidatedZipReader {
-    bytes: Vec<u8>,
+    file: std::fs::File,
+    central_end: u64,
+    footer: [u8; 22],
     position: u64,
-    footer_start: usize,
     indexing: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Read for ValidatedZipReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let start = usize::try_from(self.position).unwrap_or(usize::MAX);
-        if start >= self.bytes.len() { return Ok(0); }
-        let count = out.len().min(self.bytes.len() - start);
-        out[..count].copy_from_slice(&self.bytes[start..start + count]);
-        if self.indexing.get() {
-            for offset in start.saturating_sub(3)..(start + count).min(self.footer_start) {
-                if offset + 4 <= self.footer_start && matches!(&self.bytes[offset..offset + 4], [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x06, 0x06] | [0x50, 0x4b, 0x06, 0x07]) {
-                    for absolute in offset.max(start)..(offset + 4).min(start + count) { out[absolute - start] = 0; }
+        if out.is_empty() || self.position >= self.central_end + 22 { return Ok(0); }
+        let count = out.len().min((self.central_end + 22 - self.position) as usize);
+        if self.position < self.central_end {
+            let file_count = count.min((self.central_end - self.position) as usize);
+            self.file.seek(SeekFrom::Start(self.position))?;
+            self.file.read_exact(&mut out[..file_count])?;
+            if self.indexing.get() {
+                let window_start = self.position.saturating_sub(3);
+                let window_end = (self.position + file_count as u64 + 3).min(self.central_end);
+                let mut window = vec![0u8; (window_end - window_start) as usize];
+                self.file.seek(SeekFrom::Start(window_start))?;
+                self.file.read_exact(&mut window)?;
+                for offset in 0..window.len().saturating_sub(3) {
+                    if matches!(&window[offset..offset + 4], [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x06, 0x06] | [0x50, 0x4b, 0x06, 0x07]) {
+                        let start = (window_start + offset as u64).max(self.position);
+                        let end = (window_start + offset as u64 + 4).min(self.position + file_count as u64);
+                        for absolute in start..end { out[(absolute - self.position) as usize] = 0; }
+                    }
                 }
             }
+            if file_count < count { out[file_count..count].copy_from_slice(&self.footer[..count - file_count]); }
+        } else {
+            let offset = (self.position - self.central_end) as usize;
+            out[..count].copy_from_slice(&self.footer[offset..offset + count]);
         }
         self.position += count as u64;
         Ok(count)
@@ -1095,7 +1110,7 @@ impl Seek for ValidatedZipReader {
     fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
         let next = match from {
             SeekFrom::Start(value) => value as i128,
-            SeekFrom::End(delta) => self.bytes.len() as i128 + delta as i128,
+            SeekFrom::End(delta) => (self.central_end + 22) as i128 + delta as i128,
             SeekFrom::Current(delta) => self.position as i128 + delta as i128,
         };
         self.position = u64::try_from(next).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "ZIP seek overflow"))?;
@@ -1119,7 +1134,7 @@ fn read_le_u64(bytes: &[u8], at: usize) -> u64 {
 /// allocating anything according to attacker-controlled entry counts.  In
 /// particular, count every record and reject duplicate raw names before the
 /// zip crate gets a chance to build its eager index.
-fn validate_zip_metadata(file: &mut std::io::Cursor<Vec<u8>>, max_entries: usize) -> Result<(usize, usize, u16), String> {
+fn validate_zip_metadata(file: &mut std::fs::File, max_entries: usize) -> Result<(u64, u64, u64), String> {
     const EOCD_SIGNATURE: u32 = 0x0605_4b50;
     const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
     const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
@@ -1127,7 +1142,7 @@ fn validate_zip_metadata(file: &mut std::io::Cursor<Vec<u8>>, max_entries: usize
     const EOCD_LEN: u64 = 22;
     const MAX_COMMENT: u64 =  u16::MAX as u64;
 
-    let file_len = file.get_ref().len() as u64;
+    let file_len = file.metadata().map_err(|e| format!("读取 zip 元数据失败: {e}"))?.len();
     if file_len < EOCD_LEN {
         return Err("zip 结构无效：缺少 EOCD".to_string());
     }
@@ -1228,6 +1243,9 @@ fn validate_zip_metadata(file: &mut std::io::Cursor<Vec<u8>>, max_entries: usize
     let mut central = vec![0u8; cd_size as usize];
     file.read_exact(&mut central)
         .map_err(|e| format!("读取 zip 中央目录失败: {e}"))?;
+    if central.windows(4).any(|marker| matches!(marker, [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x06, 0x06] | [0x50, 0x4b, 0x06, 0x07])) {
+        return Err("ZIP 中央目录包含歧义结束标记".into());
+    }
     let mut names = HashSet::<Vec<u8>>::with_capacity(entry_count as usize);
     let mut cursor = 0usize;
     let mut physical_count = 0u64;
@@ -1263,7 +1281,7 @@ fn validate_zip_metadata(file: &mut std::io::Cursor<Vec<u8>>, max_entries: usize
     if physical_count != entry_count {
         return Err("zip 结构无效：中央目录条目数与 EOCD 不一致".to_string());
     }
-    Ok((cd_offset as usize, cd_end as usize, entry_count as u16))
+    Ok((cd_offset, cd_end, entry_count))
 }
 
 
@@ -1293,31 +1311,31 @@ fn extract_plugin_zip_limited(
     max_entries: usize,
     max_total_bytes: u64,
 ) -> Result<(), String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("打开 zip 失败: {e}"))?;
+    extract_plugin_zip_with_limits(zip_path, dest_dir, MAX_ZIP_ARCHIVE_BYTES, max_entries, max_total_bytes)
+}
+
+pub(crate) fn extract_plugin_zip_with_limits(
+    zip_path: &Path,
+    dest_dir: &Path,
+    max_archive_bytes: u64,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let mut file = fs::File::open(zip_path).map_err(|e| format!("打开 zip 失败: {e}"))?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() { return Err("ZIP 源必须是普通文件".into()); }
-    if metadata.len() > MAX_ZIP_ARCHIVE_BYTES { return Err("ZIP 压缩包超过 96 MiB 上限".into()); }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_ZIP_ARCHIVE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_ZIP_ARCHIVE_BYTES { return Err("ZIP 压缩包超过 96 MiB 上限".into()); }
-    let mut snapshot = std::io::Cursor::new(bytes);
-    let (central_start, central_end, entries) = validate_zip_metadata(&mut snapshot, max_entries)?;
-    let mut bytes = snapshot.into_inner();
-    bytes.truncate(central_end);
-    if bytes[central_start..].windows(4).any(|marker| matches!(marker, [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x06, 0x06] | [0x50, 0x4b, 0x06, 0x07])) {
-        return Err("ZIP 中央目录包含歧义结束标记".into());
-    }
+    if metadata.len() > max_archive_bytes { return Err(format!("ZIP 压缩包超过 {} MiB 上限", max_archive_bytes / (1024 * 1024))); }
+    let (central_start, central_end, entries) = validate_zip_metadata(&mut file, max_entries)?;
     // Even ZIP64 packages fit classic footer fields within our input/count
     // budgets. Per-entry ZIP64 extra fields are retained without conversion.
     let mut footer = [0u8; 22];
     footer[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
-    footer[8..10].copy_from_slice(&entries.to_le_bytes());
-    footer[10..12].copy_from_slice(&entries.to_le_bytes());
+    footer[8..10].copy_from_slice(&(entries as u16).to_le_bytes());
+    footer[10..12].copy_from_slice(&(entries as u16).to_le_bytes());
     footer[12..16].copy_from_slice(&((central_end - central_start) as u32).to_le_bytes());
     footer[16..20].copy_from_slice(&(central_start as u32).to_le_bytes());
-    bytes.extend_from_slice(&footer);
     let indexing = std::rc::Rc::new(std::cell::Cell::new(true));
-    let reader = ValidatedZipReader { bytes, position: 0, footer_start: central_end, indexing: indexing.clone() };
+    let reader = ValidatedZipReader { file, central_end, footer, position: 0, indexing: indexing.clone() };
     let mut archive = zip::ZipArchive::with_config(zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0) }, reader)
         .map_err(|e| format!("读取 zip 失败（损坏或非 zip）: {e}"))?;
     indexing.set(false);
@@ -1830,8 +1848,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hypercom_zip_budget_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("package.zip");
-        fs::File::create(&path).unwrap().set_len(MAX_ZIP_ARCHIVE_BYTES + 1).unwrap();
-        assert!(extract_plugin_zip(&path, &dir.join("oversize")).unwrap_err().contains("96 MiB"));
+        fs::File::create(&path).unwrap().set_len(1024 * 1024 + 1).unwrap();
+        assert!(extract_plugin_zip_with_limits(&path, &dir.join("oversize"), 1024 * 1024, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES).unwrap_err().contains("1 MiB"));
         write_test_zip(&path, &[("com.example.demo/main.js", "payload")]);
         let mut bytes = fs::read(&path).unwrap();
         let footer = bytes.len() - 22;
@@ -1862,6 +1880,37 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         assert!(extract_plugin_zip(&path, &dir.join("out")).is_err());
         assert!(!dir.join("out").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_backed_reader_masks_split_footer_signature_and_extracts() {
+        let dir = std::env::temp_dir().join(format!("hypercom_zip_reader_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("payload.bin");
+        let mut bytes = b"prefix-PK".to_vec();
+        bytes.extend_from_slice(&[0x05, 0x06, 0x41, 0x42]);
+        fs::write(&path, &bytes).unwrap();
+        let indexing = std::rc::Rc::new(std::cell::Cell::new(true));
+        let mut reader = ValidatedZipReader {
+            file: fs::File::open(&path).unwrap(),
+            central_end: bytes.len() as u64,
+            footer: [0; 22],
+            position: 0,
+            indexing,
+        };
+        let mut first = [0u8; 9];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(&first[..7], b"prefix-");
+        assert_eq!(&first[7..9], &[0, 0]);
+        let mut second = [0u8; 3];
+        reader.read_exact(&mut second).unwrap();
+        assert_eq!(&second, &[0, 0, 0x41]);
+
+        let zip_path = dir.join("package.zip");
+        write_test_zip(&zip_path, &[("com.example.demo/main.js", "payload")]);
+        extract_plugin_zip(&zip_path, &dir.join("out")).unwrap();
+        assert_eq!(fs::read(dir.join("out/com.example.demo/main.js")).unwrap(), b"payload");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2285,3 +2334,4 @@ mod tests {
     }
 
 }
+

@@ -2,8 +2,9 @@
 //! has its own bounded queue and one reader; cancellation is independent of both.
 use super::{
     finish_process, plugin, require_shell_access, spawn_child_with_output, validate_request,
-    wait_cancel, AppState, AsyncRead, AsyncReadExt, Child, CommandError, HashMap, Instant, Mutex,
-    PluginShellRequest, ProcessFailure, ReaderFailure, Serialize, State, Stdio, WebviewWindow,
+    wait_cancel, AppState, AsyncRead, AsyncReadExt, CommandError, HashMap, Instant, ManagedChild,
+    Mutex, PluginShellRequest, ProcessFailure, ReaderFailure, Serialize, State, Stdio,
+    WebviewWindow,
 };
 use crate::commands::{plugin_serial, SerialWorkGuard};
 use crate::serial::ManagedPortLoan;
@@ -13,6 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -23,6 +25,15 @@ const MAX_SHELL_TASKS: usize = 64;
 const MAX_TASKS_PER_SESSION: usize = 8;
 const CHUNK_BYTES: usize = 16 * 1024;
 const BUFFER_CHUNKS: usize = 2;
+const MAX_STDIN_WRITE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StdinMode {
+    #[default]
+    Null,
+    Pipe,
+}
 
 type OutputChunk = Box<[u8]>;
 type OutputTx = mpsc::Sender<OutputChunk>;
@@ -46,6 +57,7 @@ impl OutputMode {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginShellOutputOptions {
+    stdin: StdinMode,
     stdout: OutputMode,
     stderr: OutputMode,
     serial_loan: Option<SerialLoanRequest>,
@@ -147,6 +159,7 @@ pub enum PluginShellRead {
 }
 
 struct ProcessTask {
+    stdin: AsyncMutex<Option<tokio::process::ChildStdin>>,
     stdout: AsyncMutex<mpsc::Receiver<OutputChunk>>,
     stderr: AsyncMutex<mpsc::Receiver<OutputChunk>>,
     cancel: watch::Sender<bool>,
@@ -157,6 +170,36 @@ struct ProcessTask {
     _permit: OwnedSemaphorePermit,
 }
 impl ProcessTask {
+    async fn write_input(
+        &self,
+        session: &ProcessSession,
+        bytes: &[u8],
+    ) -> Result<(), CommandError> {
+        if bytes.len() > MAX_STDIN_WRITE_BYTES {
+            return Err(other("stdin 写入块超过 64 KiB"));
+        }
+        let mut retired = session.retired.subscribe();
+        let mut cancelled = self.cancel.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_cancel(&mut retired) => Err(inactive_session()),
+            _ = wait_cancel(&mut cancelled) => Err(inactive_task()),
+            result = async {
+                let mut stdin = self.stdin.lock().await;
+                self.require_retained()?;
+                let pipe = stdin.as_mut().ok_or_else(|| other("stdin pipe 未打开或已关闭"))?;
+                pipe.write_all(bytes).await.map_err(|e| CommandError::Io(e.to_string()))?;
+                pipe.flush().await.map_err(|e| CommandError::Io(e.to_string()))
+            } => result,
+        }
+    }
+
+    async fn close_input(&self) {
+        let pipe = self.stdin.lock().await.take();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.shutdown().await;
+        }
+    }
     fn snapshot(&self) -> PluginShellTaskStatus {
         self.status.borrow().clone()
     }
@@ -221,6 +264,57 @@ impl ProcessTask {
     }
 }
 
+#[tauri::command]
+pub async fn plugin_shell_write_stdin(
+    plugin_id: String,
+    expected_generation: String,
+    session_id: String,
+    task_id: String,
+    base64: String,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let session = authority(
+        &window,
+        &state,
+        &plugin_id,
+        &expected_generation,
+        &session_id,
+    )?;
+    let task = session
+        .lookup(parse_id(&task_id)?)?
+        .ok_or_else(inactive_task)?;
+    task.require_retained()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64)
+        .map_err(|e| other(&format!("stdin base64 无效: {e}")))?;
+    task.write_input(&session, &bytes).await
+}
+
+#[tauri::command]
+pub async fn plugin_shell_close_stdin(
+    plugin_id: String,
+    expected_generation: String,
+    session_id: String,
+    task_id: String,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let session = authority(
+        &window,
+        &state,
+        &plugin_id,
+        &expected_generation,
+        &session_id,
+    )?;
+    let task = session
+        .lookup(parse_id(&task_id)?)?
+        .ok_or_else(inactive_task)?;
+    task.require_retained()?;
+    task.close_input().await;
+    Ok(())
+}
+
 struct SessionTasks {
     tasks: HashMap<Uuid, Arc<ProcessTask>>,
     retired: bool,
@@ -270,6 +364,7 @@ impl ProcessSession {
         let (cancel, _) = watch::channel(false);
         let (status, _) = watch::channel(PluginShellTaskStatus::new(ProcessPhase::Running));
         let task = Arc::new(ProcessTask {
+            stdin: AsyncMutex::new(None),
             stdout: AsyncMutex::new(stdout),
             stderr: AsyncMutex::new(stderr),
             cancel,
@@ -293,12 +388,22 @@ impl ProcessSession {
         &self,
         request: &PluginShellRequest,
         options: PluginShellOutputOptions,
-    ) -> Result<Child, CommandError> {
+    ) -> Result<ManagedChild, CommandError> {
         let inner = self.inner.lock().map_err(lock_error)?;
         if inner.retired {
             return Err(inactive_session());
         }
-        spawn_child_with_output(request, options.stdout.stdio(), options.stderr.stdio())
+        if options.stdin == StdinMode::Pipe && request.stdin.is_some() {
+            return Err(other(
+                "shell.start 的 options.stdin='pipe' 与 request.stdin 互斥",
+            ));
+        }
+        spawn_child_with_output(
+            request,
+            options.stdout.stdio(),
+            options.stderr.stdio(),
+            options.stdin == StdinMode::Pipe,
+        )
     }
 
     fn lookup(&self, id: Uuid) -> Result<Option<Arc<ProcessTask>>, CommandError> {
@@ -452,11 +557,17 @@ struct Admission {
 impl Admission {
     fn run(
         mut self,
-        child: Result<Child, CommandError>,
+        child: Result<ManagedChild, CommandError>,
         deadline: Option<Instant>,
         stdin: Option<String>,
         recovery: Option<PendingPortRecovery>,
     ) -> impl std::future::Future<Output = ()> {
+        let child = child.map(|mut child| {
+            if stdin.is_none() {
+                *self.task.stdin.try_lock().expect("new task stdin") = child.stdin.take();
+            }
+            child
+        });
         let pipes = self
             .pipes
             .take()
@@ -512,7 +623,7 @@ async fn run_task(
     session: Arc<ProcessSession>,
     id: Uuid,
     task: Arc<ProcessTask>,
-    child: Result<Child, CommandError>,
+    child: Result<ManagedChild, CommandError>,
     (deadline, stdin): (Option<Instant>, Option<String>),
     pipes: (OutputTx, OutputTx),
     recovery: Option<PendingPortRecovery>,
@@ -541,6 +652,7 @@ async fn run_task(
             .await
         }
     };
+    task.stdin.lock().await.take();
     let recovery = match recovery {
         Some(cleanup) => Some(cleanup.await),
         None => None,
@@ -636,7 +748,17 @@ pub async fn plugin_shell_start(
     if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
         return Err(other("插件 shell 启动前已超时"));
     }
+    let plugins_dir = state
+        .config_manager
+        .lock()
+        .map_err(lock_error)?
+        .plugins_dir()
+        .to_path_buf();
+    let request = super::resolve_request_for_plugin(&plugins_dir, &plugin_id, &request)?;
     let mut options = options.unwrap_or_default();
+    if options.stdin == StdinMode::Pipe && request.stdin.is_some() {
+        return Err(other("shell.start stdin pipe 与 request.stdin 互斥"));
+    }
     if let Some(target) = options.serial_loan.take() {
         plugin_serial::validate_target(&plugin_id, &target.port_id)?;
         if crate::serial::PortKind::of(&target.port_id) != crate::serial::PortKind::Real {
@@ -874,6 +996,8 @@ mod tests {
         PluginShellRequest {
             program: program.into(),
             args: args.iter().map(|arg| (*arg).into()).collect(),
+            program_scope: None,
+            cwd_scope: None,
             cwd: None,
             env: HashMap::new(),
             stdin: None,
@@ -910,6 +1034,71 @@ mod tests {
             output.extend_from_slice(&bytes);
         }
         output
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancellation_kills_grandchild_job() {
+        tokio::time::timeout(TEST_LIMIT, async {
+            let registry = ProcessSessions::default();
+            let (_, session) = new_session(&registry, PLUGIN);
+            let request = local_program("", "$p = Start-Process powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru; [Console]::Out.WriteLine($p.Id); Start-Sleep -Seconds 60");
+            let (_, task, runner) = start(&registry, &session, request, Default::default(), None);
+            let mut line = Vec::new();
+            while !line.contains(&b'\n') {
+                line.extend_from_slice(&task.read(&session, PluginShellStream::Stdout).await.unwrap().unwrap());
+            }
+            let pid: u32 = String::from_utf8(line).unwrap().trim().parse().unwrap();
+            use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+            task.request_cancel();
+            runner.await.unwrap();
+            let result = unsafe { WaitForSingleObject(handle, 2000) };
+            unsafe { windows::Win32::Foundation::CloseHandle(handle).unwrap(); }
+            assert_eq!(result, windows::Win32::Foundation::WAIT_OBJECT_0);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interactive_stdin_round_trip_and_eof() {
+        tokio::time::timeout(TEST_LIMIT, async {
+            let registry = ProcessSessions::default();
+            let (_, session) = new_session(&registry, PLUGIN);
+            let request = local_program("cat", "[Console]::Out.Write([Console]::In.ReadToEnd())");
+            let (_, task, runner) = start(
+                &registry,
+                &session,
+                request.clone(),
+                PluginShellOutputOptions {
+                    stdin: StdinMode::Pipe,
+                    ..Default::default()
+                },
+                None,
+            );
+            task.write_input(&session, b"hello stdin").await.unwrap();
+            task.close_input().await;
+            task.close_input().await;
+            assert!(task.write_input(&session, b"").await.is_err());
+            assert_eq!(
+                read_all(&task, &session, PluginShellStream::Stdout).await,
+                b"hello stdin"
+            );
+            assert_eq!(task.wait(&session).await.unwrap().exit_code, Some(0));
+            runner.await.unwrap();
+            let mut conflicting = request;
+            conflicting.stdin = Some("input".into());
+            assert!(session
+                .spawn(
+                    &conflicting,
+                    PluginShellOutputOptions {
+                        stdin: StdinMode::Pipe,
+                        ..Default::default()
+                    }
+                )
+                .is_err());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

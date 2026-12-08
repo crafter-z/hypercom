@@ -5,7 +5,9 @@ import type { PluginViewInteractionStatus } from '../types/pluginViews';
 
 type Wire = { type: string; documentId?: string; transferId?: string; transferType?: string; seq?: number; done?: boolean; data?: string; ok?: boolean; error?: string; revision?: number; [key: string]: unknown };
 interface Page {
+  fetch: typeof fetch;
   view: {
+    serviceFetch: (serviceId: string, path?: string, init?: RequestInit) => Promise<Response>;
     send: (type: string, payload: unknown) => void;
     preview: (type: string, payload: unknown) => void;
     sendAction: (type: string, payload: unknown) => Promise<{ status: PluginViewInteractionStatus }>;
@@ -209,5 +211,30 @@ describe('real injected page SDK execution', () => {
     expect(p.sent).toContainEqual(expect.objectContaining({ type: 'binary-ack', transferId: 'valid', ok: true }));
     const independent = page(false); await settle();
     await expect(independent.scope.view.sendBinary('blob', new Uint8Array(1))).rejects.toThrow('no Worker');
+  });
+});
+
+describe('native pull SDK', () => {
+  it('validates and forwards service fetches', async () => {
+    const p = page(); await settle(); p.scope.fetch = vi.fn().mockResolvedValue({ ok: true });
+    await p.scope.view.serviceFetch('scope', 'frame?ch=1', { method: 'POST', body: 'ping' });
+    expect(p.scope.fetch).toHaveBeenCalledWith('/__host/service/scope/frame?ch=1', { method: 'POST', body: 'ping' });
+    for (const path of ['../frame', '/%2e%2e/frame', '/bad\n']) expect(() => p.scope.view.serviceFetch('scope', path)).toThrow();
+    expect(() => p.scope.view.serviceFetch('bad/id')).toThrow();
+  });
+  it('fetches once and ACKs after binary handlers', async () => {
+    const p = page(); await settle();
+    p.scope.fetch = vi.fn().mockResolvedValue({ ok: true, arrayBuffer: async () => new Uint8Array([1,2,3]).buffer });
+    const handler = vi.fn(); p.scope.view.onBinary(handler);
+    p.dispatch({ type: 'binary-ready', transferId: 'pull', transferType: 'frame', byteLength: 3 }); await settle();
+    expect(handler).toHaveBeenCalledWith({ type: 'frame', bytes: new Uint8Array([1,2,3]) });
+    expect(p.scope.fetch).toHaveBeenCalledTimes(1);
+    expect(p.sent).toContainEqual(expect.objectContaining({ type: 'binary-ack', transferId: 'pull', seq: 0, done: true, ok: true }));
+  });
+  it('rejects oversized metadata before fetching', async () => {
+    const p = page(true, true); await settle(); p.scope.fetch = vi.fn();
+    p.dispatch({ type: 'binary-ready', transferId: 'pull', transferType: 'frame', byteLength: 9 }); await settle();
+    expect(p.scope.fetch).not.toHaveBeenCalled();
+    expect(p.sent).toContainEqual(expect.objectContaining({ type: 'binary-ack', ok: false }));
   });
 });

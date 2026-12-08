@@ -79,7 +79,7 @@ fn workerless_timeline_native_webview2_smoke() {
     let session = Arc::new(Session { binding, alive: Arc::new(AtomicBool::new(true)), trusted_web: true, clipboard: false, projected: false, permission: None,
         interaction_rate: Mutex::new(InteractionRate::new()), control_rate: Mutex::new(TokenBucket::new(128.0)),
         timeline_preview_rate: Mutex::new(TokenBucket::new(20.0)), timeline_control_rate: Mutex::new(TokenBucket::new(64.0)),
-        binary_rate_reported: AtomicBool::new(false), document: Mutex::new(DocumentState::default()) });
+        binary_rate_reported: AtomicBool::new(false), document: Mutex::new(DocumentState::default()), local_services: Default::default(), fast_binary: Default::default() });
     let first_document = uuid::Uuid::new_v4().to_string(); session.begin_document(&first_document);
     let sdk = include_str!("sdk.js").replace("__HOST_TRUSTED_WEB__", "true").replace("__HOST_HAS_WORKER__", "false")
         .replace("__HOST_VIEW_CONTEXT__", &serde_json::to_string(&session.binding).unwrap());

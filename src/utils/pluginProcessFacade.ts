@@ -52,6 +52,11 @@ export const PLUGIN_PROCESS_FACADE_CODE = `
         stderr: output('stderr'),
         status: function () { return call('shell.status', { wait: false }); },
         wait: function () { return call('shell.status', { wait: true }); },
+        writeStdin: function (data) {
+          if (typeof data !== 'string' && !(data instanceof Uint8Array) && !(data instanceof ArrayBuffer)) return Promise.reject(new Error('Invalid shell stdin'));
+          return call('shell.writeStdin', { data: data });
+        },
+        closeStdin: function () { return call('shell.closeStdin'); },
         cancel: function () { return call('shell.cancel'); },
         release: function () {
           if (released) return Promise.resolve();

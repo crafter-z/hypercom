@@ -5,6 +5,7 @@
 //! a slow marketplace mirror therefore cannot block local plugin operations.
 
 use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
 
 use serde::Serialize;
 use tauri::{Manager, State, WebviewWindow};
@@ -54,6 +55,14 @@ impl Drop for RemoteArchive {
 
 fn marketplace_error(message: impl Into<String>) -> CommandError {
     CommandError::Other(message.into())
+}
+
+fn checked_total_written(total: u64, chunk_len: usize, max_bytes: u64, label: &str) -> Result<u64, CommandError> {
+    let next = total.saturating_add(chunk_len as u64);
+    if next > max_bytes {
+        return Err(marketplace_error(format!("{label} 超过 {} MiB 大小限制", max_bytes / (1024 * 1024))));
+    }
+    Ok(next)
 }
 
 fn configured_marketplace_url(state: &AppState) -> Result<String, CommandError> {
@@ -121,6 +130,45 @@ async fn fetch_remote_bytes(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn fetch_remote_to_file(
+    network: &UpdateNetwork,
+    url: &url::Url,
+    label: &str,
+    max_bytes: u64,
+    dest_path: &std::path::Path,
+) -> Result<(), CommandError> {
+    network.prepare(url).await.map_err(marketplace_error)?;
+    let client = network
+        .configure(reqwest::Client::builder())
+        .timeout(DOWNLOAD_TIMEOUT)
+        .user_agent(MARKETPLACE_USER_AGENT)
+        .build()
+        .map_err(|e| marketplace_error(format!("{label} HTTP 客户端初始化失败: {e}")))?;
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| marketplace_error(format!("{label} 下载失败: {e}")))?;
+    if !response.status().is_success() {
+        return Err(marketplace_error(format!("{label} 返回 HTTP 状态 {}", response.status())));
+    }
+    if response.content_length().is_some_and(|length| length > max_bytes) {
+        return Err(marketplace_error(format!("{label} 超过 {} MiB 大小限制", max_bytes / (1024 * 1024))));
+    }
+    let mut file = tokio::fs::File::create(dest_path)
+        .await
+        .map_err(|e| marketplace_error(format!("写入 {label} 临时文件失败: {e}")))?;
+    let mut response = response;
+    let mut total_written = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|e| marketplace_error(format!("{label} 读取失败: {e}")))? {
+        total_written = checked_total_written(total_written, chunk.len(), max_bytes, label)?;
+        file.write_all(&chunk).await.map_err(|e| marketplace_error(format!("写入 {label} 临时文件失败: {e}")))?;
+    }
+    file.flush().await.map_err(|e| marketplace_error(format!("刷新 {label} 临时文件失败: {e}")))?;
+    file.sync_all().await.map_err(|e| marketplace_error(format!("同步 {label} 临时文件失败: {e}")))?;
+    Ok(())
 }
 
 async fn fetch_index(
@@ -256,14 +304,8 @@ async fn download_archive(
 ) -> Result<RemoteArchive, CommandError> {
     let url = marketplace::validate_url(download_url, "插件描述 downloadUrl")
         .map_err(marketplace_error)?;
-    let bytes =
-        fetch_remote_bytes(network, &url, "插件 ZIP", plugin::MAX_ZIP_ARCHIVE_BYTES).await?;
     let archive = archive_path()?;
-    let path = archive.path.clone();
-    tokio::task::spawn_blocking(move || std::fs::write(&path, bytes))
-        .await
-        .map_err(|e| marketplace_error(format!("写入插件 ZIP 临时文件失败: {e}")))?
-        .map_err(|e| marketplace_error(format!("写入插件 ZIP 临时文件失败: {e}")))?;
+    fetch_remote_to_file(network, &url, "插件 ZIP", plugin::MAX_ZIP_ARCHIVE_BYTES, &archive.path).await?;
     Ok(archive)
 }
 
@@ -334,7 +376,7 @@ pub async fn install_marketplace_plugin(
 
 #[cfg(test)]
 mod tests {
-    use super::MarketplaceUpdate;
+    use super::{checked_total_written, MarketplaceUpdate};
     use crate::plugin::marketplace::is_update_available;
 
     #[test]
@@ -369,5 +411,12 @@ mod tests {
         assert!(is_update_available(Some("1.0.0"), "1.0.1"));
         assert!(!is_update_available(Some("1.0.1"), "1.0.0"));
         assert!(is_update_available(None, "1.0.0"));
+    }
+
+    #[test]
+    fn streaming_archive_byte_limit_accepts_and_rejects_chunks() {
+        assert_eq!(checked_total_written(0, 3, 4, "test").unwrap(), 3);
+        let error = checked_total_written(3, 2, 4, "test").unwrap_err();
+        assert!(error.to_string().contains("大小限制"));
     }
 }

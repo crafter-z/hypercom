@@ -15,7 +15,14 @@ use windows::{
 
 use super::super::resources::{Resource, ResourceContents};
 
-const ISOLATED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
+pub(super) fn isolated_csp(origin: &str, projected: bool) -> String {
+    let connect = if projected {
+        "'none'".to_string()
+    } else {
+        format!("{origin}/__host/service/ {origin}/__host/binary/")
+    };
+    format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; connect-src {connect}; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin")
+}
 
 /// Isolated-view browser features. Clipboard is the only plugin-grantable
 /// exception; every other listed feature stays denied for the document.
@@ -28,8 +35,17 @@ fn isolated_permissions(clipboard: bool) -> String {
     format!("camera=(), microphone=(), geolocation=(), {clipboard}, usb=(), serial=(), hid=(), bluetooth=(), display-capture=(), payment=()")
 }
 
+pub(super) type UiDispatch = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
 pub(super) struct ResourceServer {
     pub origin: String,
+    pub projected: bool,
+    pub view_instance_id: String,
+    pub local_services: Arc<std::sync::Mutex<HashMap<String, super::super::LocalServiceBinding>>>,
+    pub ui_dispatch: UiDispatch,
+    pub runtime_handle: Option<tokio::runtime::Handle>,
+    pub fast_binary: Arc<super::super::FastBinaryStore>,
+    pub current_document: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     pub trusted: bool,
     /// Effective plugin-level `clipboard` grant frozen for this isolated view at
     /// creation. Ignored for trusted pages, which do not receive this header.
@@ -77,6 +93,25 @@ impl ResourceServer {
             || kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET
         {
             return SelectedResponse::forbidden();
+        }
+        if !self.projected {
+            if let Some(id) = uri.strip_prefix(&format!("{}/__host/binary/", self.origin)) {
+                if super::super::valid_binary_transfer_id(id) {
+                    if let Some(document) = (self.current_document)() {
+                        if let Some(bytes) = self.fast_binary.take(id, Some(&document)) {
+                            let body = unsafe { SHCreateMemStream(Some(&bytes)) };
+                            if body.is_some() {
+                                return SelectedResponse::ok(
+                                    "application/octet-stream",
+                                    bytes.len() as u64,
+                                    body,
+                                );
+                            }
+                        }
+                    }
+                }
+                return SelectedResponse::forbidden();
+            }
         }
         let path = uri
             .strip_prefix(self.origin.as_str())
@@ -150,7 +185,11 @@ impl ResourceServer {
     ) -> windows::core::Result<ICoreWebView2WebResourceResponse> {
         let mut headers = format!("Content-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n", response.mime, response.length);
         if !self.trusted {
-            headers.push_str(&format!("Content-Security-Policy: {ISOLATED_CSP}\r\nPermissions-Policy: {}\r\n", isolated_permissions(self.clipboard)));
+            headers.push_str(&format!(
+                "Content-Security-Policy: {}\r\nPermissions-Policy: {}\r\n",
+                isolated_csp(&self.origin, self.projected),
+                isolated_permissions(self.clipboard)
+            ));
         }
         unsafe {
             env.CreateWebResourceResponse(
@@ -207,6 +246,9 @@ impl ResourceServer {
                     let mut source_kind = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL;
                     args.cast::<ICoreWebView2WebResourceRequestedEventArgs2>()?
                         .RequestedSourceKind(&mut source_kind)?;
+                    if self.start_service(&uri, &method, kind, &request, &args, &env)? {
+                        return Ok(());
+                    }
                     let response = self.select(&uri, &method, kind, source_kind);
                     if response.status == 200 {
                         args.SetResponse(&self.response(&env, &response)?)?;
@@ -237,6 +279,295 @@ mod tests {
             assert!(policy.contains("camera=()"));
             assert!(policy.contains("serial=()"));
             assert!(!policy.contains("clipboard-read=*"));
+        }
+    }
+}
+
+pub(super) fn parse_service_route(origin: &str, uri: &str) -> Option<(String, String)> {
+    let route = uri
+        .strip_prefix(&format!("{origin}/__host/service/"))?
+        .split('#')
+        .next()?;
+    if route.contains(['\0', '\r', '\n', '\\']) {
+        return None;
+    }
+    let end = route.find(['/', '?']).unwrap_or(route.len());
+    let id = &route[..end];
+    super::super::validate_local_service_binding(id, 1024, None, None).ok()?;
+    let rest = &route[end..];
+    let path = if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    };
+    let decoded = percent_encoding::percent_decode_str(&path)
+        .decode_utf8()
+        .ok()?;
+    if decoded.contains(['\0', '\r', '\n', '\\'])
+        || decoded.split('?').next()?.split('/').any(|s| s == "..")
+    {
+        return None;
+    }
+    Some((id.into(), path))
+}
+struct PendingServiceRequest {
+    owner: String,
+    args: ICoreWebView2WebResourceRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+    env: ICoreWebView2Environment,
+    alive: Arc<AtomicBool>,
+}
+impl Drop for PendingServiceRequest {
+    fn drop(&mut self) {
+        let _ = unsafe { self.deferral.Complete() };
+    }
+}
+thread_local! { static PENDING_SERVICE_REQUESTS: std::cell::RefCell<HashMap<String, PendingServiceRequest>> = std::cell::RefCell::new(HashMap::new()); }
+pub(super) fn cancel_pending_service_requests(owner: &str) {
+    let removed = PENDING_SERVICE_REQUESTS.with(|requests| {
+        let mut requests = requests.borrow_mut();
+        let ids: Vec<_> = requests
+            .iter()
+            .filter(|(_, p)| p.owner == owner)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| requests.remove(&id))
+            .collect::<Vec<_>>()
+    });
+    for pending in removed {
+        set_service_response(&pending, 403, "text/plain", &[], &[]);
+    }
+}
+fn set_service_response(
+    p: &PendingServiceRequest,
+    status: i32,
+    mime: &str,
+    bytes: &[u8],
+    extra: &[(String, String)],
+) {
+    let mut headers = format!("Content-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n", bytes.len());
+    for (name, value) in extra {
+        headers.push_str(&format!("{name}: {value}\r\n"));
+    }
+    unsafe {
+        let body = SHCreateMemStream(Some(bytes));
+        if let Ok(response) = p.env.CreateWebResourceResponse(
+            body.as_ref(),
+            status,
+            &HSTRING::from(
+                http::StatusCode::from_u16(status as u16)
+                    .ok()
+                    .and_then(|s| s.canonical_reason())
+                    .unwrap_or("Error"),
+            ),
+            &HSTRING::from(headers),
+        ) {
+            let _ = p.args.SetResponse(&response);
+        }
+    }
+}
+fn safe_header(value: &str) -> bool {
+    !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+type ServiceOutcome = Result<(i32, String, Vec<u8>, Vec<(String, String)>), String>;
+fn finish_service_request(id: &str, outcome: ServiceOutcome) {
+    let pending = PENDING_SERVICE_REQUESTS.with(|r| r.borrow_mut().remove(id));
+    if let Some(p) = pending {
+        if !p.alive.load(Ordering::Acquire) {
+            set_service_response(&p, 403, "text/plain", &[], &[]);
+        } else {
+            match outcome {
+                Ok((status, mime, bytes, headers)) => {
+                    set_service_response(&p, status, &mime, &bytes, &headers)
+                }
+                Err(error) => set_service_response(&p, 502, "text/plain", error.as_bytes(), &[]),
+            }
+        }
+    }
+}
+impl ResourceServer {
+    #[allow(clippy::too_many_arguments)]
+    fn start_service(
+        &self,
+        uri: &str,
+        method: &str,
+        kind: COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+        request: &ICoreWebView2WebResourceRequest,
+        args: &ICoreWebView2WebResourceRequestedEventArgs,
+        env: &ICoreWebView2Environment,
+    ) -> windows::core::Result<bool> {
+        let Some((id, path)) = parse_service_route(&self.origin, uri) else {
+            return Ok(false);
+        };
+        if self.projected
+            || !self.alive.load(Ordering::Acquire)
+            || kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET
+        {
+            return Ok(true);
+        }
+        let binding = self
+            .local_services
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&id).cloned());
+        let Some(binding) = binding.filter(|b| b.allowed_methods.iter().any(|m| m == method))
+        else {
+            return Ok(true);
+        };
+        let mut body = Vec::new();
+        unsafe {
+            if let Ok(stream) = request.Content() {
+                loop {
+                    let mut chunk = [0u8; 65536];
+                    let mut read = 0;
+                    stream
+                        .Read(
+                            chunk.as_mut_ptr().cast(),
+                            chunk.len() as u32,
+                            Some(&mut read),
+                        )
+                        .ok()?;
+                    if read == 0 {
+                        break;
+                    }
+                    if body.len() + read as usize > 16 * 1024 * 1024 {
+                        let response = env.CreateWebResourceResponse(
+                            None::<&IStream>,
+                            413,
+                            &HSTRING::from("Payload Too Large"),
+                            &HSTRING::from("Cache-Control: no-store\r\n"),
+                        )?;
+                        args.SetResponse(&response)?;
+                        return Ok(true);
+                    }
+                    body.extend_from_slice(&chunk[..read as usize]);
+                }
+            }
+        }
+        let mut headers = Vec::new();
+        unsafe {
+            let iterator = request.Headers()?.GetIterator()?;
+            let mut has = windows::core::BOOL(0);
+            iterator.HasCurrentHeader(&mut has)?;
+            while has.as_bool() {
+                let mut name = PWSTR::null();
+                let mut value = PWSTR::null();
+                iterator.GetCurrentHeader(&mut name, &mut value)?;
+                let name = super::take_string(name);
+                let value = super::take_string(value);
+                let lower = name.to_ascii_lowercase();
+                if safe_header(&name)
+                    && safe_header(&value)
+                    && (matches!(lower.as_str(), "content-type" | "accept" | "range")
+                        || (lower.starts_with("x-") && lower != "x-hypercom-service-token"))
+                {
+                    headers.push((name, value));
+                }
+                iterator.MoveNext(&mut has)?;
+            }
+        }
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let pending = PendingServiceRequest {
+            owner: self.view_instance_id.clone(),
+            args: args.clone(),
+            deferral: unsafe { args.GetDeferral()? },
+            env: env.clone(),
+            alive: self.alive.clone(),
+        };
+        PENDING_SERVICE_REQUESTS.with(|r| r.borrow_mut().insert(req_id.clone(), pending));
+        let dispatch = self.ui_dispatch.clone();
+        let method = method.to_string();
+        let task = async move {
+            let outcome = async {
+                static CLIENT: std::sync::LazyLock<Result<reqwest::Client, reqwest::Error>> =
+                    std::sync::LazyLock::new(|| {
+                        reqwest::Client::builder()
+                            .no_proxy()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .connect_timeout(std::time::Duration::from_secs(5))
+                            .build()
+                    });
+                let client = CLIENT.as_ref().map_err(|e| e.to_string())?;
+                let mut request = client
+                    .request(
+                        reqwest::Method::from_bytes(method.as_bytes())
+                            .map_err(|e| e.to_string())?,
+                        format!("http://127.0.0.1:{}{path}", binding.port),
+                    )
+                    .body(body);
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+                if let Some(token) = binding.token {
+                    request = request.header("X-HyperCom-Service-Token", token);
+                }
+                let mut response = request.send().await.map_err(|e| e.to_string())?;
+                let status = i32::from(response.status().as_u16());
+                let mime = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| safe_header(v))
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let headers = response
+                    .headers()
+                    .iter()
+                    .filter_map(|(n, v)| {
+                        let v = v.to_str().ok()?;
+                        (n.as_str().starts_with("x-") && safe_header(v))
+                            .then(|| (n.to_string(), v.to_string()))
+                    })
+                    .collect();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                    if bytes.len() + chunk.len() > 256 * 1024 * 1024 {
+                        return Err("service response too large".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok((status, mime, bytes, headers))
+            }
+            .await;
+            dispatch(Box::new(move || finish_service_request(&req_id, outcome)));
+        };
+        if let Some(handle) = &self.runtime_handle {
+            handle.spawn(task);
+        } else {
+            tauri::async_runtime::spawn(task);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    #[test]
+    fn csp_scopes_connect_and_keeps_projection_offline() {
+        assert!(isolated_csp("https://view.test", true).contains("connect-src 'none'"));
+        let policy = isolated_csp("https://view.test", false);
+        assert!(policy.contains(
+            "connect-src https://view.test/__host/service/ https://view.test/__host/binary/"
+        ));
+        assert!(policy.contains("'wasm-unsafe-eval'"));
+    }
+    #[test]
+    fn service_routes_reject_decoded_traversal() {
+        let origin = "https://view.test";
+        assert_eq!(
+            parse_service_route(
+                origin,
+                "https://view.test/__host/service/scope/frame?ch=1#f"
+            ),
+            Some(("scope".into(), "/frame?ch=1".into()))
+        );
+        for path in ["/../x", "/%2e%2e/x", "/%00", "/%5c.."] {
+            assert!(
+                parse_service_route(origin, &format!("{origin}/__host/service/scope{path}"))
+                    .is_none()
+            );
         }
     }
 }

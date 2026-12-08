@@ -53,6 +53,13 @@ fn fixture(root: &TestDirectory, html: &str) -> ResourceServer {
         origin: super::trusted_origin(&manifest.id, &view.id),
         trusted: true,
         clipboard: false,
+        projected: true,
+        view_instance_id: String::new(),
+        local_services: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        ui_dispatch: Arc::new(|_| {}),
+        runtime_handle: None,
+        fast_binary: Arc::new(super::super::FastBinaryStore::default()),
+        current_document: Arc::new(|| None),
         resources: Rc::new(resources),
         alive: Arc::new(AtomicBool::new(true)),
     }
@@ -217,7 +224,8 @@ fn projected_resource_policy_native_webview2_smoke() {
     let profile = TestDirectory::new();
     let origin = "https://projected-test.plugin.invalid";
     let document = format!("{origin}/__host/index.html");
-    let page = r#"<!doctype html><meta charset="utf-8"><script defer src="/projected.js"></script>"#;
+    let page =
+        r#"<!doctype html><meta charset="utf-8"><script defer src="/projected.js"></script>"#;
     let script = r#"
 (async () => {
   const clipboardAllowed = document.featurePolicy.allowsFeature('clipboard-read');
@@ -227,19 +235,48 @@ fn projected_resource_policy_native_webview2_smoke() {
 })();
 "#;
     let resources = [
-        ("__host/index.html".into(), generated_resource("__host/index.html", page.as_bytes().to_vec())),
-        ("projected.js".into(), generated_resource("projected.js", script.as_bytes().to_vec())),
-    ].into_iter().collect();
+        (
+            "__host/index.html".into(),
+            generated_resource("__host/index.html", page.as_bytes().to_vec()),
+        ),
+        (
+            "projected.js".into(),
+            generated_resource("projected.js", script.as_bytes().to_vec()),
+        ),
+    ]
+    .into_iter()
+    .collect();
     let server = ResourceServer {
         origin: origin.into(),
         trusted: false,
         clipboard: PROJECTED_VIEW_CLIPBOARD,
+        projected: true,
+        view_instance_id: String::new(),
+        local_services: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        ui_dispatch: Arc::new(|_| {}),
+        runtime_handle: None,
+        fast_binary: Arc::new(super::super::FastBinaryStore::default()),
+        current_document: Arc::new(|| None),
         resources: Rc::new(resources),
         alive: Arc::new(AtomicBool::new(true)),
     };
     let mut context = WebContext::new(Some(profile.path().to_path_buf()));
     let parent = ViewParent(unsafe {
-        CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap()
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
     });
     let result = Rc::new(RefCell::new(None::<Value>));
     let incoming = result.clone();
@@ -254,9 +291,17 @@ fn projected_resource_policy_native_webview2_smoke() {
         }).build(&parent).unwrap();
     let core = webview.webview();
     server.install(&core, webview.environment()).unwrap();
-    unsafe { core.Navigate(&HSTRING::from(&document)).unwrap(); }
-    pump_until(|| result.borrow().is_some(), "projected isolated page script executes under the production response policy");
-    assert_eq!(*result.borrow(), Some(json!({ "clipboardAllowed": false, "fetchAllowed": false })));
+    unsafe {
+        core.Navigate(&HSTRING::from(&document)).unwrap();
+    }
+    pump_until(
+        || result.borrow().is_some(),
+        "projected isolated page script executes under the production response policy",
+    );
+    assert_eq!(
+        *result.borrow(),
+        Some(json!({ "clipboardAllowed": false, "fetchAllowed": false }))
+    );
     drop(webview);
 }
 
@@ -360,4 +405,170 @@ fn declared_resource_com_stream_keeps_verified_file_and_clone_lifetimes() {
     }
     assert_eq!(select(&server, "empty.bin", "GET").status, 403);
     println!("COM same-file length={length}, sampled header/tail only, independent clone offsets and retirement verified");
+}
+
+#[test]
+#[ignore = "requires real Windows WebView2"]
+fn isolated_local_service_and_fast_binary_native_webview2_smoke() {
+    use super::super::{resources::generated_resource, FastBinaryStore, LocalServiceBinding};
+    use std::{collections::HashMap, io::Read, net::TcpListener, sync::Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (token_tx, token_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let n = stream.read(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..n]);
+            if request.windows(4).any(|v| v == b"\r\n\r\n") && request.ends_with(b"ping") {
+                break;
+            }
+        }
+        token_tx
+            .send(
+                String::from_utf8_lossy(&request)
+                    .to_ascii_lowercase()
+                    .contains("x-hypercom-service-token: secret"),
+            )
+            .unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n\x01\x02\x03").unwrap();
+    });
+    let profile = TestDirectory::new();
+    let origin = "https://pull-test.plugin.invalid";
+    let document = format!("{origin}/__host/index.html");
+    let sdk = include_str!("sdk.js")
+        .replace("__HOST_TRUSTED_WEB__", "false")
+        .replace("__HOST_HAS_WORKER__", "true")
+        .replace("__HOST_VIEW_CONTEXT__", "{}");
+    let script = format!(
+        r#"
+view.onBinary(async (m) => {{ if (Array.from(m.bytes).join(',') !== '1,2,3') throw Error('binary mismatch'); if ((await fetch('/__host/binary/pull')).status !== 403) throw Error('binary replay'); }});
+(async () => {{
+  await WebAssembly.compile(new Uint8Array([0,97,115,109,1,0,0,0]));
+  const response = await view.serviceFetch('scope','/frame?ch=1',{{method:'POST',body:'ping'}});
+  if (response.status !== 200 || Array.from(new Uint8Array(await response.arrayBuffer())).join(',') !== '1,2,3') throw Error('service mismatch');
+  for (const url of ['/other.js', 'http://127.0.0.1:{port}/frame']) {{ let blocked = false; try {{ await fetch(url); }} catch {{ blocked = true; }} if (!blocked) throw Error('CSP bypass'); }}
+  globalThis.__hypercomViewDispatch({{type:'binary-ready',documentId:'doc',transferId:'pull',transferType:'frame',byteLength:3}});
+}})().catch(e => ipc.postMessage(JSON.stringify({{failure:String(e)}})));
+"#
+    );
+    let resources = [
+        ("__host/index.html".into(), generated_resource("__host/index.html", b"<!doctype html><script defer src='/sdk.js'></script><script defer src='/test.js'></script>".to_vec())),
+        ("sdk.js".into(), generated_resource("sdk.js", sdk.into_bytes())),
+        ("test.js".into(), generated_resource("test.js", script.into_bytes())),
+    ].into_iter().collect();
+    let fast = Arc::new(FastBinaryStore::default());
+    fast.stage("pull".into(), "doc".into(), vec![1, 2, 3])
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let server = ResourceServer {
+        origin: origin.into(),
+        trusted: false,
+        clipboard: false,
+        projected: false,
+        view_instance_id: "native-pull".into(),
+        local_services: Arc::new(Mutex::new(HashMap::from([(
+            "scope".into(),
+            LocalServiceBinding {
+                port,
+                token: Some("secret".into()),
+                allowed_methods: vec!["POST".into()],
+            },
+        )]))),
+        fast_binary: fast.clone(),
+        current_document: Arc::new(|| Some("doc".into())),
+        ui_dispatch: Arc::new(move |job| {
+            let _ = tx.send(job);
+        }),
+        runtime_handle: None,
+        resources: Rc::new(resources),
+        alive: Arc::new(AtomicBool::new(true)),
+    };
+    let mut context = WebContext::new(Some(profile.path().to_path_buf()));
+    let parent = ViewParent(unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let result = Rc::new(RefCell::new(None::<Value>));
+    let incoming = result.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut context).with_visible(false).with_devtools(false).with_incognito(false)
+        .with_initialization_script("addEventListener('DOMContentLoaded',()=>{__hypercomViewDocumentStart('doc');__hypercomViewDispatch({type:'init',documentId:'doc',context:{},environment:{}});});")
+        .with_additional_browser_args("--disable-background-networking --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback> --host-resolver-rules=\"MAP * ~NOTFOUND\"")
+        .with_ipc_handler(move |request| { if let Ok(value) = serde_json::from_str::<Value>(request.body()) { if value["type"] == "binary-ack" || value.get("failure").is_some() { *incoming.borrow_mut() = Some(value); } } }).build(&parent).unwrap();
+    let core = webview.webview();
+    server.install(&core, webview.environment()).unwrap();
+    super::cdp(&core, "Page.enable", "{}").unwrap();
+    super::cdp(
+        &core,
+        "Page.setInterceptFileChooserDialog",
+        "{\"enabled\":true}",
+    )
+    .unwrap();
+    super::cdp(&core, "Network.enable", "{}").unwrap();
+    super::cdp(&core, "Network.setBlockedURLs", "{\"urls\":[\"http://*\",\"ws://*\",\"wss://*\",\"file://*\",\"ftp://*\",\"tauri://*\",\"ipc://*\",\"asset://*\"]}").unwrap();
+    unsafe {
+        core.Navigate(&HSTRING::from(document)).unwrap();
+    }
+    pump_until(
+        || {
+            while let Ok(job) = rx.try_recv() {
+                job();
+            }
+            result.borrow().is_some()
+        },
+        "local service and fast binary complete",
+    );
+    assert_eq!(result.borrow().as_ref().unwrap()["ok"], true);
+    assert!(token_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap());
+    assert!(fast.take("pull", Some("doc")).is_none());
+}
+
+#[test]
+fn staged_binary_resource_is_single_use_and_document_scoped() {
+    let root = TestDirectory::new();
+    fs::write(root.path().join("payload.bin"), b"p").unwrap();
+    fs::write(root.path().join("empty.bin"), []).unwrap();
+    fs::write(root.path().join("stale.bin"), b"s").unwrap();
+    let mut server = fixture(&root, "<!doctype html>");
+    server.projected = false;
+    server.trusted = false;
+    server.current_document = Arc::new(|| Some("doc".into()));
+    server
+        .fast_binary
+        .stage("pull".into(), "old".into(), vec![1])
+        .unwrap();
+    assert_eq!(select(&server, "__host/binary/pull", "GET").status, 403);
+    server.fast_binary.clear();
+    server
+        .fast_binary
+        .stage("pull".into(), "doc".into(), vec![1])
+        .unwrap();
+    server.projected = true;
+    assert_eq!(select(&server, "__host/binary/pull", "GET").status, 403);
+    server.projected = false;
+    assert_eq!(select(&server, "__host/binary/pull", "GET").status, 200);
+    assert_eq!(select(&server, "__host/binary/pull", "GET").status, 403);
 }

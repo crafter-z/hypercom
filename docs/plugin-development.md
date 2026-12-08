@@ -197,7 +197,7 @@ manifest 不能超过 1 MiB；包内路径统一使用 `/`。包不应包含符�
 - `on(...)` 返回注销函数；不需要订阅时调用它。
 - RX 行和字节回调收到**数组批次**，不是单条记录。
 - 异步回调应返回 Promise（async 函数会自动返回）；桥在本批回调完成后发送 ACK。不要 fire-and-forget 大量任务或在回调里永久等待。
-- 宿主对普通 RPC 的回执期限为 10 秒，Worker 侧留 11 秒等待回执；超时只让该次调用 reject。以下调用等待真实完成、用户、网络或进程，不设通用 RPC 期限：`serial.open`、`serial.close`、`serial.loan.acquire`、`serial.loan.heartbeat`、`serial.loan.release`、`fs.exportFile`、`fs.saveFile`、`fs.read`、`fs.readRange`、`fs.readRanges`、`fs.listDirectoryPage`、`fs.write`、`storage.set`、`fs.openDialog`、`fs.openDirectoryDialog`、`fs.listDirectory`、`fs.readDirectoryFile`、`fs.statDirectoryEntry`、`fs.writeDirectoryFile`、`fs.createDirectory`、`fs.removeDirectoryEntry`、`fs.renameDirectoryEntry`、`ui.panel.export`、`fs.openFile`、`fs.createFile`、`fs.readFileWindow`、`fs.writeFileChunk`、`fs.commitFile`、`view.pickClientArtifact`、`shell.execute`、`shell.start`、`shell.read`、`shell.status`、`shell.cancel`、`shell.release` 与全部 `http.*`。`shell.execute` 的业务 `timeoutMs` 由调用方指定（缺省或 `0` 不设截止），不因 RPC 回执期限被隐式改写；`view.sendBinary` 另有 10 分钟传输 RPC 资源期限与逐块 30 秒 ACK 期限。HTTP 的业务期限仍只由请求的 `timeout` 决定；未消费的 stream 会在闲置 60 秒后回收，正在进行的 `read` 不计闲置。
+- 宿主对普通 RPC 的回执期限为 10 秒，Worker 侧留 11 秒等待回执；超时只让该次调用 reject。以下调用等待真实完成、用户、网络或进程，不设通用 RPC 期限：`serial.open`、`serial.close`、`serial.loan.acquire`、`serial.loan.heartbeat`、`serial.loan.release`、`fs.exportFile`、`fs.saveFile`、`fs.read`、`fs.readRange`、`fs.readRanges`、`fs.listDirectoryPage`、`fs.write`、`storage.set`、`fs.openDialog`、`fs.openDirectoryDialog`、`fs.listDirectory`、`fs.readDirectoryFile`、`fs.statDirectoryEntry`、`fs.writeDirectoryFile`、`fs.createDirectory`、`fs.removeDirectoryEntry`、`fs.renameDirectoryEntry`、`ui.panel.export`、`fs.openFile`、`fs.createFile`、`fs.readFileWindow`、`fs.writeFileChunk`、`fs.commitFile`、`view.pickClientArtifact`、`shell.execute`、`shell.start`、`shell.read`、`shell.status`、`shell.cancel`、`shell.release`、`shell.writeStdin`、`shell.closeStdin` 与全部 `http.*`。`shell.execute` 的业务 `timeoutMs` 由调用方指定（缺省或 `0` 不设截止），不因 RPC 回执期限被隐式改写；`view.sendBinary` 另有 10 分钟传输 RPC 资源期限与逐块 30 秒 ACK 期限。HTTP 的业务期限仍只由请求的 `timeout` 决定；未消费的 stream 会在闲置 60 秒后回收，正在进行的 `read` 不计闲置。
 - 超时只是回执失败，不表示已经开始的串口写入、文件写入、HTTP 请求或本机进程已被撤销。避免对可能已成功的副作用盲目重试。
 
 ## API 参考
@@ -208,7 +208,7 @@ manifest 不能超过 1 MiB；包内路径统一使用 `/`。包不应包含符�
 
 | 调用 | 权限 | 参数与结果 |
 |---|---|---|
-| `api['host.info']()` / `plugin.host.info()` | 无 | 返回 `{apiVersion, features}` 的宿主 Worker 能力描述；当前 `apiVersion` 为 1，`features` 包含 `serialLoan`（`shell.start` 的 `serialLoan`）、`portLease`（`plugin.serial.loan` 显式串口租约）、`pluginTools`（`plugin.tools.register`）、`remotePorts`（端口列表与视图支持 `remote::` 远端端口）、`artifacts`（Artifact 文件流式传递与 `view.pickClientArtifact`）、`rightDock`（`right-dock` 右侧停靠视图）、`quickSendPanel`（`quick-send-panel` 快捷发送接管视图）、`statusBarItems`（状态栏声明与动态更新）、`pluginThemes`（插件主题）、`commandSets`（快捷指令集读写与触发）与 `workspaceActivePort`（活动串口查询与变更事件）布尔值 |
+| `api['host.info']()` / `plugin.host.info()` | 无 | 返回 `{apiVersion, features}` 的宿主 Worker 能力描述；当前 `apiVersion` 为 1，`features` 包含 `shellPackageScope`（程序/工作目录作用域与 `HYPERCOM_PLUGIN_DIR` / `HYPERCOM_PLUGIN_DATA_DIR`）、`shellStdinPipe`（交互 stdin）、`shellProcessTree`（Windows Job Object / Unix 进程组）、`viewLocalService`（本地服务代理）与 `viewFastBinary`（`/__host/binary/*` 自动加速 `view.sendBinary`）及 `serialLoan`（`shell.start` 的 `serialLoan`）、`portLease`（`plugin.serial.loan` 显式串口租约）、`pluginTools`（`plugin.tools.register`）、`remotePorts`（端口列表与视图支持 `remote::` 远端端口）、`artifacts`（Artifact 文件流式传递与 `view.pickClientArtifact`）、`rightDock`（`right-dock` 右侧停靠视图）、`quickSendPanel`（`quick-send-panel` 快捷发送接管视图）、`statusBarItems`（状态栏声明与动态更新）、`pluginThemes`（插件主题）、`commandSets`（快捷指令集读写与触发）与 `workspaceActivePort`（活动串口查询与变更事件）布尔值 |
 
 `host.info` 返回**稳定的能力字段，不是宿主应用版本字符串**：插件应按 `features` 分支探测可选 API，不要解析或比较宿主版本号（版本号会随发布漂移，同一版本也可能来自不同构建）。`apiVersion` 只是载荷形状版本，新能力以新字段增量加入；插件应检查具体能力字段。该调用只读、无副作用，不启动进程，也不访问串口、文件或网络。
 
@@ -432,11 +432,11 @@ ext()` 以 AbortError reject。取消后不要假定已产生的服务端副作�
 
 | 调用 | 权限 | 参数与结果 |
 |---|---|---|
-| `api['shell.execute']({program, args?, cwd?, env?, stdin?, timeoutMs?})` | shell:execute | 返回 `{exitCode: number | null, stdout: string, stderr: string}`；非零退出码仍是正常结果，输出是 UTF-8 文本（非法字节按运行时替换） |
+| `api['shell.execute']({program, programScope?, args?, cwd?, cwdScope?, env?, stdin?, timeoutMs?})` | shell:execute | 返回 `{exitCode: number | null, stdout: string, stderr: string}`；非零退出码仍是正常结果，输出是 UTF-8 文本（非法字节按运行时替换） |
 
-`shell.execute` 由主窗口 Worker 经宿主执行，隔离视图不能直接启动程序。`program`、`args` 和 `cwd` 直接采用操作系统进程语义，不会自动拼成 shell 命令；可传相对或绝对路径，`cwd` 省略时使用应用默认工作目录。`env` 是在继承环境上叠加的字符串键值；`stdin` 是可选 UTF-8 文本，省略则关闭输入。`timeoutMs` 省略或为 `0` 表示不设截止，正整数表示调用方选择的毫秒截止（仅受安全整数数据表示约束，不设业务上限）。不额外设置命令专用并发、输出或参数业务配额；实际仍受 OS、进程、可用内存及宿主通用 RPC 在途限制。
+`shell.execute` 由主窗口 Worker 经宿主执行，隔离视图不能直接启动程序。默认作用域下 `program`、`args` 和 `cwd` 直接采用操作系统进程语义，不会自动拼成 shell 命令；可传相对或绝对路径，`cwd` 省略时使用应用默认工作目录。`env` 是在继承环境上叠加的字符串键值；`stdin` 是可选 UTF-8 文本，省略则关闭输入。`timeoutMs` 省略或为 `0` 表示不设截止，正整数表示调用方选择的毫秒截止（仅受安全整数数据表示约束，不设业务上限）。不额外设置命令专用并发、输出或参数业务配额；实际仍受 OS、进程、可用内存及宿主通用 RPC 在途限制。
 
-这是一次性敏感权限授权，不会在每次命令前重复确认。用户应在授权前审阅插件代码和它传给程序的参数；插件可显式选择 `cmd.exe`、PowerShell、`sh` 等解释器来执行 shell 脚本，参数因此可能包含任意代码。禁用、撤权、显式重载、卸载或替换会取消并等待直接子进程，但仅 Worker 崩溃或停止时，宿主可能只丢弃 RPC 回执，不保证取消已启动的原生命令；该命令可能运行至自身结束、调用方 timeout 或后续用户禁用。任何情况下都不承诺终止其创建的进程树，也不撤销已经发生的文件、网络或其他副作用。
+这是一次性敏感权限授权，不会在每次命令前重复确认。用户应在授权前审阅插件代码和它传给程序的参数；插件可显式选择 `cmd.exe`、PowerShell、`sh` 等解释器来执行 shell 脚本，参数因此可能包含任意代码。禁用、撤权、显式重载、卸载或替换会取消并等待托管进程；仅 Worker 停止时一次性命令仍可能运行至自身结束、显式 timeout 或后续禁用。Windows 使用 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），Unix 使用独立进程组（`process_group(0)` / `killpg`）回收进程树；取消及宿主正常退出也执行清理。Windows 宿主异常崩溃后 OS 关闭 Job 句柄并回收；Unix 依赖宿主执行清理，不承诺强杀或崩溃后自动回收。均不回滚外部文件、网络等副作用。
 
 ```js
 self.plugin.on('ui.buttonClick', async ({ buttonId }) => {
@@ -455,6 +455,8 @@ self.plugin.on('ui.buttonClick', async ({ buttonId }) => {
   }
 });
 ```
+
+`programScope: 'system' | 'package'` 默认 `system`；`cwdScope: 'default' | 'package' | 'data'` 默认 `default`，两接口共用。包程序相对安装包根解析，必须为文件且拒绝 `data/` 执行；作用域 cwd 相对包根或私有 data 根，省略 cwd 使用该根，data 根按需创建。作用域路径须为安全相对路径，拒绝符号链接、Windows 重解析点及规范化后越界；默认作用域保留 OS 路径语义。任一非默认作用域自动注入并覆盖 `HYPERCOM_PLUGIN_DIR` / `HYPERCOM_PLUGIN_DATA_DIR`。
 
 #### 持续输出任务
 
@@ -483,10 +485,12 @@ try {
 // 用户点击“取消”时：await task.cancel();
 ```
 
-- `shell.start(request, options?)` 返回 `{stdout, stderr, status, wait, cancel, release}`。每个流只能有一个 reader；必须并行 drain 两个 `pipe`，或在启动时把不需要的一侧设为 `{stdout:'discard'|'pipe', stderr:'discard'|'pipe'}`，否则子进程可能因有界管道背压停住。即使 discard，该流也有自己的 EOF。
+- `shell.start(request, options?)` 返回 `{stdout, stderr, status, wait, writeStdin, closeStdin, cancel, release}`。每个流只能有一个 reader；必须并行 drain 两个 `pipe`，或在启动时把不需要的一侧设为 `{stdout:'discard'|'pipe', stderr:'discard'|'pipe'}`，否则子进程可能因有界管道背压停住。即使 discard，该流也有自己的 EOF。
 - `stream` 每块最多 16 KiB；每个管道分别保持顺序。使用独立 `TextDecoder` 并以 `decode(bytes,{stream:true})` 处理块，EOF 后调用无参 `decode()` flush；二进制工具请直接保留 `Uint8Array`，不要强制当 UTF-8。
-- `task.status()` 立即取状态，`task.wait()` 等待 `running/cancelling` 以外的 `exited/cancelled/timed-out/failed`；状态含 `exitCode`（失败/取消可为 null）与 `error`。`task.cancel()` 只请求该任务的直接子进程取消；`task.release()` 释放持有的任务记录，仍运行的进程由宿主继续回收，不能撤销进程树或已发生副作用。
+- `task.status()` 立即取状态，`task.wait()` 等待 `running/cancelling` 以外的 `exited/cancelled/timed-out/failed`；状态含 `exitCode`（失败/取消可为 null）与 `error`。`task.cancel()` 请求回收该任务的托管进程树；`task.release()` 释放持有的任务记录，仍运行的进程由宿主继续回收，不回滚已发生副作用。
 - `timeoutMs` 仍是调用方显式设置的单任务截止；缺省/0 不设默认时间。流任务的槽位是运行时资源准入（每 Worker 最多 8 个任务、全局最多 64 个），不是 stdout 总量配额；不要用槽位数字宣称吞吐 SLA。既有一次性 `shell.execute` 保持原返回形状。
+
+- `shell.start` 的 `options.stdin: 'null' | 'pipe'` 默认 `null`；`pipe` 与 `request.stdin` 互斥。`task.writeStdin(data)` 接受 `string | Uint8Array | ArrayBuffer`，字符串按 UTF-8 编码，宿主按最多 64 KiB 分块顺序写入；`task.closeStdin()` 关闭管道发送 EOF，之后不能继续写入。
 
 #### 将一个串口临时借给工具
 
@@ -511,7 +515,7 @@ try {
 - 宿主先预留串口、等待旧读写句柄释放，再启动指定程序。`program`/`args` 按原样传递，**不**自动追加端口或替换 `{port}`。拿到任务并不代表设备或下载器已就绪；需要等待上电窗口时，消费下载器的就绪输出，再切电。
 - 启动前授权、代次或占用冲突会拒绝。已借出后，即使工具无法启动，也以任务结果报告失败与恢复结果。正常退出、非零退出、取消、超时、撤权或 Worker 退休均由宿主收尾，不依赖插件的 `finally` 重新打开串口。退休后旧 Worker 不能再读取结果。
 - 终态的 `serialRecovery.state` 是 `restored`（按原参数重开）、`not-connected`（原本未连，不打开）、`superseded`（新的连接意图或宿主关闭，不再恢复）或 `failed`（附 `error`）。普通无借用任务没有该字段。`task.cancel()` 是请求，**`task.wait()` 的终态才包括归还结果**；即使退出码为 0 也要检查恢复状态。断开期间的日志不能补回。
-- 直接启动持有串口的下载器，不要启动立即返回的 GUI 启动器、后台服务或脱离父进程的脚本。任务管理直接子进程，不承诺终止其全部后代；端口消失、重枚举或仍被占用时，重开可以失败，不会猜另一个 COM 口或自动重烧。
+- 直接启动持有串口的下载器，不要启动立即返回的 GUI 启动器、后台服务或脱离父进程的脚本。任务管理上述进程树；端口消失、重枚举或仍被占用时，重开可以失败，不会猜另一个 COM 口或自动重烧。
 
 ### 事件
 
@@ -704,7 +708,7 @@ input 为 bytes/lines/none：分别需要 rx:bytes、terminal:read 或无 RX 权
 | `view.onStatus(cb)` | `{instanceId, status, streamEpoch}`；断开/重连不关闭页面 |
 | `view.publish(snapshot)` | 当前有界 JSON 模型；合并未发送快照，resolve 不保证每个版本都显示 |
 | `view.sendSerial({data,isHex?,lineEnding?})` | 需要 serial:send 及白名单，不接受 portId，由会话固定端口决定；无端口页拒绝；单次 data ≤65536 个 UTF-16 代码单元 |
-| `view.sendBinary(type, bytes)` | 把 `Uint8Array`/`ArrayBuffer` 原始字节经 8 KiB 分块、一块在途逐块 ACK 发给本页，单条最多 256 MiB、受共享传输资源预算限制；非末块由接收端入缓存后立即确认，末块等完整字节交付异步回调结算；页面导航、关闭或实例退休会取消并拒绝未完成传输 |
+| `view.sendBinary(type, bytes)` | 把 `Uint8Array`/`ArrayBuffer` 原始字节发给本页；本地非投影视图优先 `/__host/binary/<transferId>` 单次直读，投影或不支持环境回退 8 KiB 分块、逐块 ACK，单条最多 256 MiB、受共享传输资源预算限制；非末块由接收端入缓存后立即确认，末块等完整字节交付异步回调结算；页面导航、关闭或实例退休会取消并拒绝未完成传输 |
 | `view.onBinary(cb)` | 接收页面的完整传输 `{type, bytes: Uint8Array}`；末块的确认等待回调 Promise settle，最多 30 秒 |
 | `view.pickClientArtifact(options?)` | 需要 `ui:view`；`options` 可选 `{title?, filters?}`。在本地视图弹出本机文件选择器并返回 `{artifactId, name, path, sizeBytes, sha256}`（取消返回 `null`）；在远端工作台投影视图上，会触发工作台侧选择本地文件并流式暂存至设备宿主 `ArtifactStore`，最终在设备端 Worker 解析为带设备宿主 `path` 的同一元数据对象，可直接交给本机工具或 `shell.start` |
 
@@ -712,10 +716,13 @@ input 为 bytes/lines/none：分别需要 rx:bytes、terminal:read 或无 RX 权
 
 context 包含 tabId、placement、boundPortId、portMode、pluginId、installGeneration、viewId、tabSessionId、viewInstanceId、workerEpoch、streamEpoch。tabId 是工作区身份，不是端口号；streamEpoch 只是初始化值，后续连续性以事件为准。实例退休后 publish/sendSerial/sendBinary 拒绝；切焦点不改端口，切分屏不重建模型。
 
+`view.bindLocalService({serviceId, port, token?, allowedMethods?})` / `view.unbindLocalService({serviceId})` 要求 `ui:view` + `shell:execute`，仅非投影本地 Worker 会话；目标固定 `127.0.0.1` 的 `1024..=65535` 端口，每视图最多 4 个服务。serviceId 为 1..64 个 ASCII 字母、数字、`_` 或 `-`；token 为 1..512 个可打印非空格 ASCII 字符。方法默认 GET/POST，可选 GET/POST/PUT/DELETE/HEAD/PATCH。原生代理自动注入 `X-HyperCom-Service-Token`，禁止重定向防 SSRF；撤销 `shell:execute` 退休已绑定服务的视图。
+
 ### UI SDK
 
 UI 脚本全局 `view` 与 Worker 会话对象不是同一对象：
 
+- `view.serviceFetch(serviceId, path?, init?)`：path 默认 `/`，返回标准 `Promise<Response>`；同源请求 `/__host/service/<serviceId>/...` 直达原生代理，不经过主窗或 Worker，支持 ArrayBuffer 请求体及 `response.arrayBuffer()` 二进制响应，拒绝路径穿越。
 - `view.context`：宿主赋值的只读身份，不能自报别的端口或插件。
 - `view.documentId`：当前文档身份，仅供诊断/关联；导航或刷新后变化，旧文档异步结果应丢弃。
 - `view.onState(cb)`：完整 JSON 模型；回调 Promise 完成后 ACK，失败显示错误，不把“收到”当“已应用”。
@@ -724,13 +731,13 @@ UI 脚本全局 `view` 与 Worker 会话对象不是同一对象：
 - `view.preview(type, payload)`：适用于拖动、筛选等可替换预览。每个文档只保留最新候选，约每 50ms 尝试一次；旧候选会被合并，文档 `pagehide`、关闭、导航或换代时丢弃。该方法返回 `void`；宿主内部以 ACK 管理接纳状态，但不向页面承诺业务处理完成。
 - `await view.sendAction(type, payload)`：离散动作的一次性发送，返回 `{status:'accepted'|'busy'|'unavailable'|'unknown'}`。`accepted` 仅表示进入当前 Worker 桥，不表示动作完成；`busy`/`unavailable` 不会自动重发，`unknown` 表示在等待确认期间发生超时或换代，重试前应核实副作用。每个文档的在途动作有界，单次 payload 仍受 16 KiB UTF-8 包络限制。
 - `view.sendBinary(type, bytes)`：把 `Uint8Array`/`ArrayBuffer` 原始字节发给 Worker；每块原始字节 ≤8 KiB、base64 编码后整条信封 ≤16 KiB，`transferType` ≤128 字符全程一致，保持一块在途并等对应 ACK，单条最多 256 MiB，不与实时 JSON 状态争用合并通道。发送 Promise 可能因接收端 nack、页面导航/关闭/换代或通道关闭而拒绝。
-- `view.onBinary(cb)`：接收 Worker 的完整传输 `{type, bytes: Uint8Array}`——按 `seq` 严格顺序重组，全部到齐后一次性交付；非末块在接收端入缓存后立即确认，**只有末块**要等回调 Promise 结算后才确认，可安全异步处理。两个方向的接收端各自最多同时保留 4 个未完成入站传输；乱序、类型变化、非法块或单块超 8 KiB 会 nack 并丢弃半成品。
+- `view.onBinary(cb)`：接收 Worker 的完整传输 `{type, bytes: Uint8Array}`——本地高速通道一次读取，回调完成后发一次 ACK；分块通道按 `seq` 严格顺序重组，全部到齐后一次性交付；非末块在接收端入缓存后立即确认，**只有末块**要等回调 Promise 结算后才确认，可安全异步处理。两个方向的接收端各自最多同时保留 4 个未完成入站传输；乱序、类型变化、非法块或单块超 8 KiB 会 nack 并丢弃半成品。
 - 二进制通道有独立资源期限：逐块/末块异步回调 ACK 最多等待 30 秒，发送排队等 ready 最多 60 秒；接收半成品闲置 60 秒会主动释放并 nack。Worker 二进制 RPC 及宿主 sender 自发送入口起的整体资源持有最长 10 分钟，排队计入且持续 ACK 不续期；到期不影响健康后继。超时会明确 reject，不能把迟到 ACK 交给新传输；已经运行的插件回调不假装被撤销。
 - 共享预算涵盖传输拥有的原始缓冲与拼接峰值：主窗双向跨视图每插件安装代次 512 MiB/16 条、全应用 1024 MiB（1 GiB）/32 条；每 sender 排队+在途最多 256 MiB/4 条。页内 SDK 每文档双向共享 512 MiB/4 条。单条均最多 256 MiB；SDK 二进制处理与状态 ACK 使用独立有界队列。预算不是整个 OS 堆或插件自行保留数据的硬配额。
 
 Worker 侧对象对称：`view.sendBinary(type, bytes)` / `view.onBinary(async ({type, bytes}) => …)`。二进制通道按「视图实例 + 当前文档 + Worker 代次」绑定；页面导航、关闭或插件交换代次会拒绝未完成传输，迟到的确认不会影响新页面。已在执行的插件异步逻辑本身不能假装被撤销。通道分块/ACK/取消细节见[视图二进制通道](architecture/plugin-views.md#视图二进制通道)。
 
-隔离模式 UI 不直接 fetch/WebSocket、不创建 frame/Worker、不打开文件或运行 Tauri 命令；需要敏感能力时发交互让 Worker 经已有授权 API 执行。**浏览器真实用户操作的原生复制/剪切是允许的边界例外**。声明并由用户授予 `clipboard` 后，该视图还可用浏览器剪贴板 API 和原生粘贴；未授权时粘贴快捷键被原生拦截。授权在视图创建时冻结，增删授权会退休现有视图。可信网页的浏览器能力见上节；两种模式都不直接运行 Tauri 命令。
+隔离模式允许声明资产的 WebAssembly 编译（`'wasm-unsafe-eval'`）及 `img-src 'self' blob: data:`。本地非投影视图仅允许连接宿主 service/binary 路径，投影视图维持 `connect-src 'none'`。隔离模式 UI 不直接访问任意网络 fetch/WebSocket、不创建 frame/Worker、不打开文件或运行 Tauri 命令；需要敏感能力时发交互让 Worker 经已有授权 API 执行。**浏览器真实用户操作的原生复制/剪切是允许的边界例外**。声明并由用户授予 `clipboard` 后，该视图还可用浏览器剪贴板 API 和原生粘贴；未授权时粘贴快捷键被原生拦截。授权在视图创建时冻结，增删授权会退休现有视图。可信网页的浏览器能力见上节；两种模式都不直接运行 Tauri 命令。
 
 ### 可选时间联动 API（UI 专用）
 
@@ -1052,8 +1059,8 @@ self.plugin.on('ui.buttonClick', async ({ buttonId, context }) => {
 | 资源 | 当前限制 / 行为 |
 |---|---|
 | manifest | 1 MiB，UTF-8 普通文件 |
-| 目录 / ZIP 包 | 本地目录复制先在控制闸门外做无跟随扫描、条目计数/总字节与目标卷可用空间预检，再以 256 KiB 窗口复制并报告进度；本地复制仍守 64 MiB 总解压/复制数据、2000 条、32 层边界。源在扫描与复制间变化会失败，取消不发布 staging；拒绝穿越/链接/特殊文件/硬链接；目录根与祖先也须为真实非链接路径 |
-| ZIP元数据 | 压缩输入96MiB、中央目录16MiB、单条名称/extra/comment合计64KiB；实体记录≤2000且不得重复，支持限额内ZIP64；这些是不受信归档解析/展开保护，不等同合法本地目录复制上限 |
+| 目录 / ZIP 包 | 本地目录复制先在控制闸门外做无跟随扫描、条目计数/总字节与目标卷可用空间预检，再以 256 KiB 窗口复制并报告进度；本地复制仍守 1 GiB 总解压/复制数据、20000 条、32 层边界。源在扫描与复制间变化会失败，取消不发布 staging；拒绝穿越/链接/特殊文件/硬链接；目录根与祖先也须为真实非链接路径 |
+| ZIP元数据 | 压缩输入 512 MiB、中央目录 64 MiB、单条名称/extra/comment合计64KiB；实体记录≤20000且不得重复，支持限额内ZIP64；ZIP 与本地目录条目和总量边界一致；ZIP 校验/解压与市场下载均流式文件化，不再整包驻留内存 |
 | 声明视图资源 | manifest 仍限制每插件最多 32 个视图、每视图最多 256 个 styles/assets 路径；安装/启用时只快照声明资源的身份、大小、修改时间和 MIME，WebView 请求时再按已打开句柄校验并流式供给；不把资源整包读入内存。约 9 MiB 资源已在隐藏 WebView2 的生产 selector 路径加载并完成 SHA 校验，但不等于发行包全流程验收 |
 | data/ 写入 | 不设单文件/总量/文件数上限；路径与原子写约束保留；每次写入不再扫描整个 data/ |
 | 旧全文件读取 | 保留 `fs.read` / `fs.openDialog` / `fs.readDirectoryFile` 的参数、返回类型；不限制扩展名/内容/文件大小/总量/多选数量，无固定读取期限；完整读取所需内存由运行环境决定 |

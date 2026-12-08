@@ -16,7 +16,7 @@
 
 资源快照只包含 entry/styles/assets 及隔离模式的宿主 shell/SDK，拒绝 data/、保留命名空间（`__host/` 不可被插件声明覆盖）、路径别名、链接/reparse/hardlinks、非普通文件及额度越界。插件脚本为普通 bundle，不直接拼入主窗 React DOM。Native send 只接受 `init`/`state`/`environment`/`binary-chunk`/`binary-ack`/`timeline-seek`/`timeline-cancel` JSON：按类型分别限制信封大小并转义为 SDK dispatcher（`__hypercomViewDispatch`）的固定调用，不接受源码 eval；未知类型、缺失文档身份或分片非法直接拒绝。
 
-隔离模式首文档加载前安装 WebView2 策略：一次宿主初始导航、后续顶层/子 frame 导航拒绝；全请求源拦截并静态响应；下载/新窗口/外部协议/拖入/浏览器权限默认拒绝（剪贴板见下条）；HTML 文件选择通过 acknowledged CDP interception 阻断；网络配置和 CSP 叠加防护。必需 COM/CDP 接口不可用时创建失败，不加载插件代码。
+隔离模式首文档加载前安装 WebView2 策略：一次宿主初始导航、后续顶层/子 frame 导航拒绝；保留 `Network.setBlockedURLs`、`ResourceServer` 通配拦截与黑洞代理/DNS，仅宿主资源及受控代理路径由原生响应；下载/新窗口/外部协议/拖入/浏览器权限默认拒绝（剪贴板见下条）；HTML 文件选择通过 acknowledged CDP interception 阻断；网络配置和 CSP 叠加防护。必需 COM/CDP 接口不可用时创建失败，不加载插件代码。
 
 **隔离模式明确例外**：浏览器真实用户操作的原生复制/剪切可写系统剪贴板，这是用户选择的边界。插件声明并由用户授予 `clipboard` 时，该授权同时放行本视图 origin 的异步剪贴板读写和原生粘贴：Permissions-Policy 下发 `clipboard-read=(self), clipboard-write=(self)`，`PermissionRequested` 只放行同源活跃文档的 CLIPBOARD_READ，`AcceleratorKeyPressed` 不再拦截 Ctrl+V / Shift+Insert。未授权时程序化读取与粘贴仍被原生拒绝。新增或撤销该授权都会退休现有视图，下一次创建按新策略生效；Worker clipboard API 仍按插件权限单独校验。可信网页边界见下节。
 
@@ -36,9 +36,19 @@ Windows 可信分支不安装离线/CDP 网络阻断、黑洞代理/DNS、隔离
 
 持久目录由 `plugin::web_data_dir` 定位至 `<config_dir>/plugin-web-data/<pluginId>/<installGeneration>`，不在插件可写包树；唯一入口校验 UUID 并规范化代次目录段，拒绝路径穿越。普通关闭/同代次重载保留；替换或卸载后重装生成新代次，不向新代码复用旧站点数据。旧代次或遗留 id-only 目录不被新代次打开，也不冒充已成功清理。清除/卸载先退休全部视图，再创建相同环境选项的隐藏维护控件，等待 Profile2.ClearBrowsingDataAll 完成后关闭；不直接删除浏览器仍占用的目录。全部站点数据被清除，空 profile 文件可保留。维护期间 plugin_io 阻止并发创建；若仍有控件引用同一 profile，清除显式失败；清除失败如实返回。
 
+## CSP 与本地服务代理
+
+`src-tauri/src/plugin/view_runtime/resource_response.rs` 的 `isolated_csp` 使用 `script-src 'self' 'wasm-unsafe-eval'` 允许声明资产的 WebAssembly 编译，图片为 `img-src 'self' blob: data:`。本地视图 `connect-src` 仅为 `{origin}/__host/service/ {origin}/__host/binary/`，投影视图维持 `connect-src 'none'`。
+
+`view_runtime/mod.rs` 的 `LocalServiceBinding` / `bind_local_service` / `unbind_local_service` 管理每视图最多 4 个服务；主窗命令 `bind_plugin_view_local_service` / `unbind_plugin_view_local_service` 仅操作非投影本地会话，绑定需 `ui:view` + `shell:execute`，目标固定 `127.0.0.1:1024..=65535`。页内 `view.serviceFetch` 同源访问 `/__host/service/<serviceId>/...`，直达原生代理，不经过主窗或 Worker。
+
+`resource_response.rs` 的 `ResourceServer` 使用异步 `GetDeferral()`，COM 请求与 deferral 保留在 UI 线程 `PENDING_SERVICE_REQUESTS`；后台 reqwest 使用 `no_proxy()` + `redirect::Policy::none()`，自动注入 `X-HyperCom-Service-Token`，禁止重定向防 SSRF，响应支持二进制。`windows.rs` 的 `Control::drop` 取消在途请求并完成 deferral，清空服务与高速二进制；`view_retired_by_grants` 在撤销 `shell:execute` 时退休已绑定服务的视图。
+
 ## 视图二进制通道
 
 `view.sendBinary(type, bytes)` / `view.onBinary(cb)` 在 Worker 与 UI 两侧对称（作者 API 与示例见[插件开发指南](../plugin-development.md#ui-sdk)），仅依附 Worker 的视图可用；`worker:false` 或插件根 `entry` 为空的页面没有 Worker 对端，宿主 `view.publish`/`view.sendBinary` 与页内 `sendBinary` 均拒绝。
+
+**本地高速通道**：Worker→本地非投影视图的 `view.sendBinary` 优先使用 `stage_plugin_view_binary` raw IPC → `view_runtime/mod.rs` 的 `FastBinaryStore` → `binary-ready` → `/__host/binary/<transferId>` 一次性 `IStream` 拉取。SDK 完整读取并等待回调后发单次 `binary-ack`；缓冲绑定实例与当前 document，领取后不可重复读取，退休时清理。投影视图及不支持环境保留原 8 KiB 分块通道；UI→Worker 仍分块，公开 API 与共享预算不变。
 
 **分块与信封**：每次传输由发送端生成 `transferId`（≤128 字符），按 `seq` 从 0 递增切块；每块原始字节 ≤8 KiB，base64 后放入 `data`，整条 JSON 信封必须 ≤16 KiB（原生 `binary-chunk`/`binary-ack` 上限 16 KiB，页内 SDK 自身也按 UTF-8 ≤16384 字节拒绝）。`done` 标记末块，`transferType`（≤128 字符）全程一致；空载荷仍发送一块长度为 0 的末块。二进制字节与传输元数据不进入 `state` 快照，`boundedPluginViewJson` 与快照额度都不适用于二进制字节。
 

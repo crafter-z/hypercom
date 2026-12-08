@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const MAX_LOCAL_ENTRIES: usize = 2_000;
+pub(crate) const MAX_LOCAL_ENTRIES: usize = 20_000;
 const COPY_WINDOW: usize = 256 * 1024;
 pub(crate) const CANCELLED: &str = "plugin_install_cancelled";
 

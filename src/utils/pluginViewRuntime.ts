@@ -439,6 +439,9 @@ function binarySenderFor(record: ViewRecord): ViewBinarySender {
     record.binarySender = new ViewBinarySender({
       documentId: () => (live(record) ? record.documentId : null),
       ready: () => live(record) && record.nativeReady && record.documentId !== null,
+      sendFast: !record.remote && typeof pluginViewService.stageBinary === 'function' ? async args => {
+        await pluginViewService.stageBinary(record.binding.viewInstanceId, args.documentId, args.transferId, args.transferType, args.bytes); return true;
+      } : undefined,
       send: message => pluginViewService.send(record.binding.viewInstanceId, message),
     }, { budget: viewBinaryBudget, owner: record.binding.pluginId });
   }
@@ -1412,6 +1415,18 @@ export async function executePluginViewApi(pluginId: string, op: string, args: u
     throw new Error('unknown plugin tab operation');
   }
   const { record, object } = ownedRecord(pluginId, args);
+  if (op === 'view.bindLocalService' || op === 'view.unbindLocalService') {
+    if (!record.usesWorker || record.remote) throw new Error('local service requires a local Worker view');
+    const serviceId = requireString(object, 'serviceId', 64);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(serviceId)) throw new Error('invalid service id');
+    if (op === 'view.unbindLocalService') { await pluginViewService.unbindLocalService(record.binding.viewInstanceId, serviceId); return null; }
+    if (!useAppStore.getState().config.pluginConfigs.find(entry => entry.id === pluginId)?.grantedPermissions.includes('shell:execute')) throw new Error('shell:execute required');
+    const { port, token, allowedMethods } = object;
+    if (typeof port !== 'number' || !Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error('invalid service port');
+    if (token !== undefined && (typeof token !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(token))) throw new Error('invalid service token');
+    if (allowedMethods !== undefined && (!Array.isArray(allowedMethods) || !allowedMethods.length || allowedMethods.some(method => typeof method !== 'string' || !['GET','POST','PUT','DELETE','HEAD','PATCH'].includes(method)))) throw new Error('invalid service methods');
+    await pluginViewService.bindLocalService(record.binding.viewInstanceId, { serviceId, port, token: token as string | undefined, allowedMethods: allowedMethods as string[] | undefined }); return null;
+  }
   if (op === 'view.sendBinary') {
     if (!record.usesWorker) throw new Error('plugin view has no Worker binary peer');
     const type = requireString(object, 'type', 128);

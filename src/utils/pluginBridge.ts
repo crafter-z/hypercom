@@ -546,6 +546,8 @@ export const PLUGIN_BRIDGE_CODE = `
           }
           return api['view.sendBinary']({ instanceId: id, type: type, bytes: bytes, documentId: session.documentId }).then(function () {});
         },
+        bindLocalService: function (options) { return api['view.bindLocalService'](Object.assign({}, options, { instanceId: id })); },
+        unbindLocalService: function (options) { return api['view.unbindLocalService'](Object.assign({}, options, { instanceId: id })); },
         pickClientArtifact: function (options) {
           return session.retired ? Promise.reject(new Error('view session retired')) : api['view.pickClientArtifact']({ instanceId: id, options: options || {} });
         }

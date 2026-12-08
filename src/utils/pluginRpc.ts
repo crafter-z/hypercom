@@ -98,6 +98,8 @@ export const OP_PERMISSIONS: PermissionMap = {
   'shell.status': 'shell:execute',
   'shell.cancel': 'shell:execute',
   'shell.release': 'shell:execute',
+  'shell.writeStdin': 'shell:execute',
+  'shell.closeStdin': 'shell:execute',
   // 剪贴板
   'clipboard.readText': 'clipboard',
   'clipboard.writeText': 'clipboard',
@@ -114,6 +116,8 @@ export const OP_PERMISSIONS: PermissionMap = {
   'view.publish': 'ui:view',
   'view.sendSerial': 'ui:view',
   'view.sendBinary': 'ui:view',
+  'view.bindLocalService': 'ui:view',
+  'view.unbindLocalService': 'ui:view',
   'view.pickClientArtifact': 'ui:view',
   'control.jobEvent': null,
   'tabs.open': 'ui:tabs',
@@ -181,6 +185,7 @@ export function checkOpAllowed(op: string, grantedPermissions: string[], args?: 
     }
     return `插件未授予 fs:open-dir、fs:write-dir 或 fs:export-dir 权限（当前授予: ${grantedPermissions.join(', ') || '无'}）`;
   }
+  if (op === 'view.bindLocalService' && !grantedPermissions.includes('shell:execute')) return '????? shell:execute ??';
   const required = OP_PERMISSIONS[op];
   if (required === null) return null;
   if (!grantedPermissions.includes(required)) return `插件未授予 ${required} 权限（当前授予: ${grantedPermissions.join(', ') || '无'}）`;

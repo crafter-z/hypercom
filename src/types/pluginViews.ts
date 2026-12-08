@@ -84,8 +84,9 @@ export interface PluginNativeMessage {
 /** Host -> native view message. Binary chunks never pass through the bounded
  *  realtime state JSON; each envelope carries at most 8 KiB of raw bytes. */
 export interface PluginViewHostMessage {
-  type: 'init' | 'state' | 'environment' | 'interaction-ack' | 'binary-chunk' | 'binary-ack' | 'timeline-seek' | 'timeline-cancel';
+  type: 'init' | 'state' | 'environment' | 'interaction-ack' | 'binary-chunk' | 'binary-ready' | 'binary-ack' | 'timeline-seek' | 'timeline-cancel';
   documentId: string;
+  byteLength?: number;
   context?: PluginViewBinding;
   environment?: PluginViewEnvironment;
   revision?: number;
@@ -197,3 +198,5 @@ export interface PluginViewState {
 export const RETRIABLE_PLUGIN_VIEW_FAILURES: ReadonlySet<PluginViewFailureCode> = new Set([
   'worker-unavailable', 'worker-stopped', 'init-timeout', 'capacity', 'runtime',
 ]);
+
+export interface PluginViewLocalServiceOptions { serviceId: string; port: number; token?: string; allowedMethods?: string[] }

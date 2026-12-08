@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::future::{pending, Future};
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -35,6 +36,10 @@ pub use tasks::*;
 pub struct PluginShellRequest {
     pub program: String,
     #[serde(default)]
+    pub program_scope: Option<PluginShellProgramScope>,
+    #[serde(default)]
+    pub cwd_scope: Option<PluginShellCwdScope>,
+    #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -46,6 +51,210 @@ pub struct PluginShellRequest {
     pub stdin: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginShellProgramScope {
+    #[default]
+    System,
+    Package,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginShellCwdScope {
+    #[default]
+    Default,
+    Package,
+    Data,
+}
+
+fn checked_path(base: &Path, relative: &str) -> Result<PathBuf, CommandError> {
+    let relative = plugin::sanitize_plugin_rel_path(relative).map_err(CommandError::Other)?;
+    let mut target = base.to_path_buf();
+    for component in relative.components() {
+        target.push(component);
+        reject_link(&target)?;
+    }
+    let target = target
+        .canonicalize()
+        .map_err(|e| CommandError::Io(e.to_string()))?;
+    if !target.starts_with(base) {
+        return Err(CommandError::Other("插件路径越界".into()));
+    }
+    Ok(target)
+}
+fn reject_link(path: &Path) -> Result<(), CommandError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| CommandError::Io(e.to_string()))?;
+    let linked = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(CommandError::Other("插件路径不得包含重解析点".into()));
+        }
+    }
+    if linked {
+        return Err(CommandError::Other("插件路径不得包含链接或重解析点".into()));
+    }
+    Ok(())
+}
+fn resolve_request_for_plugin(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    request: &PluginShellRequest,
+) -> Result<PluginShellRequest, CommandError> {
+    let mut resolved = request.clone();
+    let package = request.program_scope == Some(PluginShellProgramScope::Package);
+    let scoped_cwd = matches!(
+        request.cwd_scope,
+        Some(PluginShellCwdScope::Package | PluginShellCwdScope::Data)
+    );
+    if !package && !scoped_cwd {
+        return Ok(resolved);
+    }
+    let root = plugins_dir.join(plugin_id);
+    reject_link(&root)?;
+    let root = root
+        .canonicalize()
+        .map_err(|e| CommandError::Io(e.to_string()))?;
+    if package {
+        let relative =
+            plugin::sanitize_plugin_rel_path(&request.program).map_err(CommandError::Other)?;
+        let first = relative
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if if cfg!(windows) {
+            first.eq_ignore_ascii_case("data")
+        } else {
+            first == "data"
+        } {
+            return Err(CommandError::Other("程序不得来自 data 目录".into()));
+        }
+        let target = checked_path(&root, &request.program)?;
+        if !target.is_file() {
+            return Err(CommandError::Other("程序必须为文件".into()));
+        }
+        resolved.program = target.to_string_lossy().into_owned();
+    }
+    let data = root.join("data");
+    if request.cwd_scope == Some(PluginShellCwdScope::Data) {
+        if data.symlink_metadata().is_ok() {
+            reject_link(&data)?;
+        } else {
+            std::fs::create_dir(&data).map_err(|e| CommandError::Io(e.to_string()))?;
+        }
+    }
+    if scoped_cwd {
+        let base = if request.cwd_scope == Some(PluginShellCwdScope::Data) {
+            checked_path(&root, "data")?
+        } else {
+            root.clone()
+        };
+        let target = match &request.cwd {
+            Some(sub) => checked_path(&base, sub)?,
+            None => base,
+        };
+        if !target.is_dir() {
+            return Err(CommandError::Other("cwd 必须为目录".into()));
+        }
+        resolved.cwd = Some(target.to_string_lossy().into_owned());
+    }
+    resolved.env.insert(
+        "HYPERCOM_PLUGIN_DIR".into(),
+        root.to_string_lossy().into_owned(),
+    );
+    resolved.env.insert(
+        "HYPERCOM_PLUGIN_DATA_DIR".into(),
+        data.to_string_lossy().into_owned(),
+    );
+    Ok(resolved)
+}
+
+struct ManagedChild {
+    child: Child,
+    tree: ProcessTreeGuard,
+}
+impl std::ops::Deref for ManagedChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for ManagedChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+struct ProcessTreeGuard {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    pid: Option<u32>,
+}
+#[cfg(windows)]
+unsafe impl Send for ProcessTreeGuard {}
+impl ProcessTreeGuard {
+    fn new(child: &mut Child) -> Result<Self, CommandError> {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::JobObjects::*;
+            let handle = CreateJobObjectW(None, windows::core::PCWSTR::null())
+                .map_err(|e| CommandError::Io(e.to_string()))?;
+            let guard = Self { handle };
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of_val(&info) as u32,
+            )
+            .map_err(|e| CommandError::Io(e.to_string()))?;
+            if let Some(raw) = child.raw_handle() {
+                if let Err(error) =
+                    AssignProcessToJobObject(handle, windows::Win32::Foundation::HANDLE(raw))
+                {
+                    if child
+                        .try_wait()
+                        .map_err(|e| CommandError::Io(e.to_string()))?
+                        .is_none()
+                    {
+                        return Err(CommandError::Io(error.to_string()));
+                    }
+                    log::debug!("Job assignment raced process exit: {error}");
+                }
+            }
+            Ok(guard)
+        }
+        #[cfg(unix)]
+        {
+            Ok(Self { pid: child.id() })
+        }
+    }
+    fn terminate(&self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.handle, 1);
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate();
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -248,19 +457,20 @@ fn require_shell_access(
     Ok(())
 }
 
-fn spawn_child(request: &PluginShellRequest) -> Result<Child, CommandError> {
-    spawn_child_with_output(request, Stdio::piped(), Stdio::piped())
+fn spawn_child(request: &PluginShellRequest) -> Result<ManagedChild, CommandError> {
+    spawn_child_with_output(request, Stdio::piped(), Stdio::piped(), false)
 }
 
 fn spawn_child_with_output(
     request: &PluginShellRequest,
     stdout: Stdio,
     stderr: Stdio,
-) -> Result<Child, CommandError> {
+    pipe_stdin: bool,
+) -> Result<ManagedChild, CommandError> {
     let mut command = Command::new(&request.program);
     command
         .args(&request.args)
-        .stdin(if request.stdin.is_some() {
+        .stdin(if pipe_stdin || request.stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -272,13 +482,17 @@ fn spawn_child_with_output(
     }
     command.envs(&request.env);
     command.kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     #[cfg(windows)]
     {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    command
+    let mut child = command
         .spawn()
-        .map_err(|error| CommandError::Io(format!("启动 shell.execute 程序失败: {error}")))
+        .map_err(|error| CommandError::Io(format!("启动 shell.execute 程序失败: {error}")))?;
+    let tree = ProcessTreeGuard::new(&mut child)?;
+    Ok(ManagedChild { child, tree })
 }
 
 #[derive(Debug)]
@@ -311,7 +525,8 @@ async fn wait_cancel(rx: &mut watch::Receiver<bool>) {
     let _ = rx.changed().await;
 }
 
-async fn kill_and_wait(child: &mut Child) -> Result<(), CommandError> {
+async fn kill_and_wait(child: &mut ManagedChild) -> Result<(), CommandError> {
+    child.tree.terminate();
     // Ignore kill's NotFound/race error: wait still reaps the direct child and is the
     // important handle-lifetime guarantee.  Any wait error remains observable.
     let _ = child.kill().await;
@@ -359,7 +574,7 @@ enum ProcessFailure {
 }
 
 async fn finish_process<T, F, R>(
-    mut child: Child,
+    mut child: ManagedChild,
     timeout_deadline: Option<Instant>,
     cancelled: impl Future<Output = ()>,
     stdin_text: Option<String>,
@@ -369,7 +584,9 @@ where
     F: FnOnce(Option<tokio::process::ChildStdout>, Option<tokio::process::ChildStderr>) -> R,
     R: Future<Output = Result<T, ReaderFailure>>,
 {
-    let readers = read_pipes(child.stdout.take(), child.stderr.take());
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let readers = read_pipes(stdout, stderr);
     let stdin_pipe = child.stdin.take();
     let stdin_bytes = stdin_text.map(String::into_bytes);
 
@@ -423,7 +640,7 @@ where
 }
 
 async fn run_child(
-    child: Child,
+    child: ManagedChild,
     timeout_deadline: Option<Instant>,
     cancel_rx: &mut watch::Receiver<bool>,
     stdin_text: Option<String>,
@@ -489,6 +706,13 @@ pub async fn plugin_shell_execute(
     }
     // Authorization and actual spawn are both inside the short gate section.
     require_shell_access(&state, &plugin_id, &expected_generation)?;
+    let plugins_dir = state
+        .config_manager
+        .lock()
+        .map_err(|e| CommandError::Lock(e.to_string()))?
+        .plugins_dir()
+        .to_path_buf();
+    let request = resolve_request_for_plugin(&plugins_dir, &plugin_id, &request)?;
     if *cancel_rx.borrow() {
         drop(plugin_io);
         return Err(CommandError::Other("插件 shell 执行已取消".into()));
@@ -527,11 +751,55 @@ mod tests {
         PluginShellRequest {
             program: "tool".into(),
             args: vec!["--flag".into()],
+            program_scope: None,
+            cwd_scope: None,
             cwd: None,
             env: HashMap::new(),
             stdin: None,
             timeout_ms: None,
         }
+    }
+
+    #[test]
+    fn package_resolution_and_default_scopes() {
+        let temp = std::env::temp_dir().join(format!("hypercom-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = temp.join("com.example.test");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/tool"), b"tool").unwrap();
+        let raw = valid_request();
+        let default = resolve_request_for_plugin(&temp, "com.example.test", &raw).unwrap();
+        assert_eq!(default.program, raw.program);
+        assert_eq!(default.cwd, raw.cwd);
+        assert_eq!(default.env, raw.env);
+        let mut request = PluginShellRequest {
+            program: "bin/tool".into(),
+            program_scope: Some(PluginShellProgramScope::Package),
+            cwd_scope: Some(PluginShellCwdScope::Data),
+            ..raw
+        };
+        let resolved = resolve_request_for_plugin(&temp, "com.example.test", &request).unwrap();
+        assert_eq!(
+            Path::new(&resolved.program),
+            root.join("bin/tool").canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolved.cwd.unwrap(),
+            root.join("data").canonicalize().unwrap().to_string_lossy()
+        );
+        assert!(resolved.env.contains_key("HYPERCOM_PLUGIN_DIR"));
+        assert!(resolved.env.contains_key("HYPERCOM_PLUGIN_DATA_DIR"));
+        for invalid in ["../tool", "/tool", "data/tool", "missing", "bin"] {
+            request.program = invalid.into();
+            assert!(resolve_request_for_plugin(&temp, "com.example.test", &request).is_err());
+        }
+        request.program = "bin/tool".into();
+        request.cwd_scope = Some(PluginShellCwdScope::Package);
+        request.cwd = Some("bin".into());
+        assert!(resolve_request_for_plugin(&temp, "com.example.test", &request).is_ok());
+        request.cwd = Some("../outside".into());
+        assert!(resolve_request_for_plugin(&temp, "com.example.test", &request).is_err());
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
@@ -608,7 +876,11 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = command.spawn().unwrap();
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let tree = ProcessTreeGuard::new(&mut child).unwrap();
+        let child = ManagedChild { child, tree };
         let (_cancel_tx, mut cancel_rx) = watch::channel(false);
         let deadline = timeout.and_then(|duration| Instant::now().checked_add(duration));
         run_child(child, deadline, &mut cancel_rx, None).await
@@ -635,6 +907,8 @@ mod tests {
         let request = PluginShellRequest {
             program: "sh".into(),
             args: vec!["-c".into(), "printf '%s' \"$TEST_SHELL_ENV\"; cat".into()],
+            program_scope: None,
+            cwd_scope: None,
             cwd: None,
             env: HashMap::from([("TEST_SHELL_ENV".into(), "env:".into())]),
             stdin: Some("input".into()),
@@ -674,6 +948,8 @@ mod tests {
                 "-Command".into(),
                 "[Console]::Out.Write($env:TEST_SHELL_ENV + [Console]::In.ReadToEnd())".into(),
             ],
+            program_scope: None,
+            cwd_scope: None,
             cwd: None,
             env: HashMap::from([("TEST_SHELL_ENV".into(), "env:".into())]),
             stdin: Some("input".into()),
@@ -706,7 +982,11 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = command.spawn().unwrap();
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let tree = ProcessTreeGuard::new(&mut child).unwrap();
+        let child = ManagedChild { child, tree };
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let deadline = Instant::now().checked_add(Duration::from_secs(5));
         let task =
@@ -763,7 +1043,11 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = command.spawn().unwrap();
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let tree = ProcessTreeGuard::new(&mut child).unwrap();
+        let child = ManagedChild { child, tree };
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let deadline = Instant::now().checked_add(Duration::from_secs(5));
         let task =
