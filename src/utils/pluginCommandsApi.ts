@@ -10,7 +10,7 @@ import {
   isExecutableCommand,
   validateCommandStep,
 } from './commandSteps';
-import { discardEntityDraft, getEntityEditorSnapshot, replaceEntityDraft, saveEntityDraft } from './entityEditor';
+import { discardEntityDraft, getEntityEditorDraftVersion, getEntityEditorSnapshot, replaceEntityDraft, saveEntityDraft } from './entityEditor';
 import { checkOpAllowed, checkPortScope } from './pluginRpc';
 import { LINE_ENDING_VALUES } from './sendUtils';
 
@@ -291,11 +291,13 @@ async function handleSaveSets(args: unknown): Promise<{ saved: true; count: numb
   const obj = requirePlainObject(args);
   const validatedSets = validateAndNormalizeSets(obj.sets);
 
-  if (getEntityEditorSnapshot('sendCommandSets').dirty) {
+  const snapshot = getEntityEditorSnapshot('sendCommandSets');
+  if (snapshot.dirty || snapshot.saving) {
     throw new Error('命令集当前存在未保存的界面草稿，请先保存或放弃');
   }
 
-  replaceEntityDraft('sendCommandSets', validatedSets);
+  replaceEntityDraft('sendCommandSets', validatedSets, snapshot.version);
+  const writtenVersion = getEntityEditorDraftVersion('sendCommandSets');
   try {
     const saved = await saveEntityDraft('sendCommandSets');
     if (!saved) {
@@ -303,7 +305,9 @@ async function handleSaveSets(args: unknown): Promise<{ saved: true; count: numb
       throw new Error(errorKey || '保存命令集失败');
     }
   } catch (error) {
-    discardEntityDraft('sendCommandSets');
+    if (getEntityEditorDraftVersion('sendCommandSets') === writtenVersion) {
+      discardEntityDraft('sendCommandSets');
+    }
     throw error;
   }
 

@@ -8,6 +8,7 @@ import type { AppConfig, UpdateCheckMode } from '../../../types';
 import { CONFIG_BOUNDS } from '../../../utils/bounds';
 import { NumericInput } from '../../shared/NumericInput';
 import {
+  findPluginTheme,
   getPluginThemesSnapshot,
   subscribePluginThemes,
 } from '../../../utils/pluginThemeRegistry';
@@ -28,7 +29,13 @@ const GeneralSettings: React.FC = () => {
   const language = useAppStore(s => s.config.language);
   const theme = useAppStore(s => s.config.theme);
   const pluginThemeId = useAppStore(s => s.config.pluginThemeId ?? null);
+  const pluginThemeGeneration = useAppStore(s => s.config.pluginThemeGeneration ?? null);
   const pluginThemes = useSyncExternalStore(subscribePluginThemes, getPluginThemesSnapshot);
+  const matchedPluginTheme = findPluginTheme(pluginThemeId, pluginThemeGeneration);
+  const isPluginThemeUnavailable = Boolean(pluginThemeId) && matchedPluginTheme === null;
+  const pluginThemeSelectValue = isPluginThemeUnavailable
+    ? `__unavailable__:${pluginThemeId}`
+    : (pluginThemeId ?? '');
   const preventScreenOff = useAppStore(s => s.config.preventScreenOff);
   const preventSleep = useAppStore(s => s.config.preventSleep);
   const restoreSession = useAppStore(s => s.config.restoreSession);
@@ -59,6 +66,7 @@ const GeneralSettings: React.FC = () => {
       language: defaults.language,
       theme: defaults.theme,
       pluginThemeId: defaults.pluginThemeId,
+      pluginThemeGeneration: defaults.pluginThemeGeneration,
       preventScreenOff: defaults.preventScreenOff,
       preventSleep: defaults.preventSleep,
       restoreSession: defaults.restoreSession,
@@ -144,12 +152,18 @@ const GeneralSettings: React.FC = () => {
             <select
               id={pluginThemeSelectId}
               className="select"
-              value={pluginThemeId ?? ''}
-              onChange={(e) => setConfig({ pluginThemeId: e.target.value || null })}
+              value={pluginThemeSelectValue}
+              onChange={(e) => {
+                const item = pluginThemes.find((theme) => theme.key === e.target.value);
+                setConfig({
+                  pluginThemeId: item?.key ?? null,
+                  pluginThemeGeneration: item?.installGeneration ?? null,
+                });
+              }}
             >
               <option value="">{t('pluginThemes.builtin')}</option>
-              {pluginThemeId && !pluginThemes.some((item) => item.key === pluginThemeId) && (
-                <option value={pluginThemeId}>{pluginThemeId}</option>
+              {isPluginThemeUnavailable && pluginThemeId && (
+                <option value={`__unavailable__:${pluginThemeId}`}>{pluginThemeId}</option>
               )}
               {pluginThemes.map((item) => (
                 <option key={item.key} value={item.key}>
@@ -158,7 +172,7 @@ const GeneralSettings: React.FC = () => {
               ))}
             </select>
           </div>
-          {pluginThemeId && !pluginThemes.some((item) => item.key === pluginThemeId) && (
+          {isPluginThemeUnavailable && (
             <p className="config-field-warning">{t('pluginThemes.unavailable')}</p>
           )}
           <p className="settings-hint">{t('pluginThemes.hint')}</p>

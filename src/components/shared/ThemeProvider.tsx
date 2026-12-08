@@ -24,8 +24,9 @@ function clampToBounds(value: number, bounds: readonly [number, number]): number
 const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const theme = useAppStore((s) => s.config.theme);
   const pluginThemeId = useAppStore((s) => s.config.pluginThemeId ?? null);
+  const pluginThemeGeneration = useAppStore((s) => s.config.pluginThemeGeneration ?? null);
   useSyncExternalStore(subscribePluginThemes, getPluginThemesSnapshot);
-  const activePluginTheme = findPluginTheme(pluginThemeId);
+  const activePluginTheme = findPluginTheme(pluginThemeId, pluginThemeGeneration);
   const appliedTokensRef = useRef<string[]>([]);
   const terminalFontSize = useAppStore((s) => s.config.terminalFontSize);
   const terminalFont = useAppStore((s) => s.config.terminalFont);

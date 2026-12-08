@@ -42,6 +42,7 @@ interface EditorState {
   baseline: Entity[];
   draft: Entity[];
   version: number;
+  draftVersion: number;
   saving: boolean;
   error: string | null;
   conflicts: Set<string>;
@@ -199,6 +200,7 @@ function ensure(kind: EntityKey): EditorState {
     baseline,
     draft,
     version: 0,
+    draftVersion: 0,
     saving: false,
     error: recovered?.conflicts.length ? 'editor.conflict' : null,
     conflicts: new Set(recovered?.conflicts ?? []),
@@ -531,6 +533,11 @@ export function getEntityEditorSnapshot<T = unknown>(kind: EntityKey): EntityEdi
   return snapshots.get(kind)! as EntityEditorSnapshot<T>;
 }
 
+/** Monotonic draft mutation version, excluding save status transitions. */
+export function getEntityEditorDraftVersion(kind: EntityKey): number {
+  return ensure(kind).draftVersion;
+}
+
 export function subscribeEntityEditor(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -546,6 +553,7 @@ export function replaceEntityDraft<T extends Entity>(kind: EntityKey, items: T[]
   }
   state.draft = clone(items);
   state.version++;
+  state.draftVersion++;
   state.error = null;
   // Only the explicit conflict-resolution action may supersede remote conflicts;
   // ordinary typing/replacements must not silently turn them into a save.
@@ -561,6 +569,7 @@ export function updateEntityDraft<T extends Entity>(kind: EntityKey, id: string,
   if (!state.draft.some(item => item.id === id)) return;
   state.draft = state.draft.map(item => item.id === id ? { ...item, ...clone(patch), id } : item);
   state.version++;
+  state.draftVersion++;
   state.error = state.conflicts.size > 0 ? 'editor.conflict' : null;
   state.orderDirty = orderChanged(state.baseline, state.draft);
   updateSnapshot(kind);
@@ -574,6 +583,7 @@ export function insertEntityDraft<T extends Entity>(kind: EntityKey, entity: T, 
   next.splice(index < 0 ? next.length : index, 0, clone(entity));
   state.draft = next;
   state.version++;
+  state.draftVersion++;
   state.error = state.conflicts.size > 0 ? 'editor.conflict' : null;
   state.orderDirty = orderChanged(state.baseline, state.draft);
   updateSnapshot(kind);
@@ -584,6 +594,7 @@ export function removeEntityDraft(kind: EntityKey, id: string): void {
   const state = syncRemote(kind);
   state.draft = state.draft.filter(item => item.id !== id);
   state.version++;
+  state.draftVersion++;
   state.error = state.conflicts.size > 0 ? 'editor.conflict' : null;
   state.orderDirty = orderChanged(state.baseline, state.draft);
   updateSnapshot(kind);
@@ -596,6 +607,7 @@ export function reorderEntityDraft(kind: EntityKey, ids: string[]): void {
   if (ids.length !== byId.size || new Set(ids).size !== byId.size || ids.some(id => !byId.has(id))) return;
   state.draft = ids.map(id => byId.get(id)!);
   state.version++;
+  state.draftVersion++;
   state.error = state.conflicts.size > 0 ? 'editor.conflict' : null;
   state.orderDirty = orderChanged(state.baseline, state.draft);
   updateSnapshot(kind);
@@ -632,6 +644,7 @@ export function discardEntityDraft(kind: EntityKey, id?: string): void {
     }
   }
   state.version++;
+  state.draftVersion++;
   if (id !== undefined) state.conflicts.delete(id);
   else state.conflicts.clear();
   state.error = state.conflicts.size > 0 ? 'editor.conflict' : null;
@@ -653,6 +666,7 @@ export function discardAllEditorDrafts(): void {
       state.orderDirty = false;
       state.error = null;
       state.version++;
+      state.draftVersion++;
       updateSnapshot(kind);
     } else {
       discardEntityDraft(kind);

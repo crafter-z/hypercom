@@ -1068,6 +1068,14 @@ test.describe('HyperCom smoke tests', () => {
             if (args.event === 'popout:send-command') {
               sends.push(args.payload);
               localStorage.setItem('quality.sequence.sends', JSON.stringify(sends));
+              if (args.payload?.requestId) {
+                api.dispatchEvent('popout:send-command:result', {
+                  requestId: args.payload.requestId,
+                  clientId: args.payload.clientId,
+                  ok: true,
+                  bytesWritten: String(args.payload.content ?? '').length,
+                });
+              }
               if (sends.length === 1) api.dispatchEvent('active-tab:changed', { portId: 'COM2' });
             }
             return null;
@@ -1084,8 +1092,8 @@ test.describe('HyperCom smoke tests', () => {
     await page.locator('.quicksend-textarea').fill('first\nsecond');
     await page.locator('button[title="顺序完整执行"]').click();
     await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('quality.sequence.sends') ?? '[]'))).toEqual([
-      { content: 'first', isHex: false, lineEnding: '\\r\\n', portId: 'COM1' },
-      { content: 'second', isHex: false, lineEnding: '\\r\\n', portId: 'COM1' },
+      expect.objectContaining({ content: 'first', isHex: false, lineEnding: '\\r\\n', portId: 'COM1' }),
+      expect.objectContaining({ content: 'second', isHex: false, lineEnding: '\\r\\n', portId: 'COM1' }),
     ]);
   });
   test('DTR and RTS changes on an open port update hardware flow control', async ({ page }) => {

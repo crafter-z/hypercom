@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { eventService, popoutEventService, serialService } from '../../services/tauri';
-import type { AvailablePortInfo, CommandEditorAction, CommandEditorSnapshot, QuickSendProviderOption } from '../../services/tauri';
+import type { AvailablePortInfo, CommandEditorAction, CommandEditorSnapshot, PortStatusSyncItem, QuickSendProviderOption } from '../../services/tauri';
 import { registerEditorParticipant } from '../../utils/editorLeave';
 import type { SendCommandSet } from '../../types';
 import type { PluginViewPreference, PluginViewRect, PluginViewState } from '../../types/pluginViews';
@@ -25,7 +25,13 @@ const DEFAULT_QUICK_SEND_VIEW_STATE: PluginViewState = {
   code: null,
 };
 
+export interface PopoutPortInfo extends AvailablePortInfo {
+  tool_running?: boolean;
+  plugin_tool_running?: boolean;
+}
+
 export interface PopoutSync {
+  clientId: string;
   sets: SendCommandSet[];
   ready: boolean;
   dirty: boolean;
@@ -40,7 +46,7 @@ export interface PopoutSync {
   overwriteHost: () => Promise<boolean>;
   reloadHost: () => Promise<boolean>;
   activePortId: string | null;
-  ports: AvailablePortInfo[];
+  ports: PopoutPortInfo[];
   connectedPortIds: ReadonlySet<string>;
   openSetEditor: () => void;
   quickSendProviders: QuickSendProviderOption[];
@@ -61,7 +67,9 @@ export function usePopoutSync(): PopoutSync {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activePortId, setActivePortId] = useState<string | null>(null);
-  const [ports, setPorts] = useState<AvailablePortInfo[]>([]);
+  const [ports, setPorts] = useState<PopoutPortInfo[]>([]);
+  const localPortsRef = useRef<AvailablePortInfo[]>([]);
+  const syncedPortsRef = useRef<Map<string, PortStatusSyncItem>>(new Map());
   const [connectedPortIds, setConnectedPortIds] = useState<ReadonlySet<string>>(new Set());
   const [quickSendProviders, setQuickSendProviders] = useState<QuickSendProviderOption[]>([]);
   const [selectedQuickSendView, setSelectedQuickSendView] = useState<PluginViewPreference | null>(null);
@@ -332,27 +340,51 @@ export function usePopoutSync(): PopoutSync {
   const unresolved = generation.current !== acknowledged.current || pending || saving;
   useEffect(() => { reportClientState(unresolved); }, [unresolved, reportClientState]);
 
+  const mergePopoutPorts = useCallback((localList: AvailablePortInfo[], synced: Map<string, PortStatusSyncItem>): PopoutPortInfo[] => {
+    const byId = new Map<string, PopoutPortInfo>();
+    for (const item of localList) {
+      byId.set(item.id, { ...item });
+    }
+    for (const item of synced.values()) {
+      const existing = byId.get(item.portId);
+      byId.set(item.portId, {
+        ...existing,
+        id: item.portId,
+        name: item.name ?? existing?.name ?? item.portId,
+        port_type: item.portType ?? existing?.port_type ?? 'real',
+        remote_role: item.remoteRole ?? existing?.remote_role,
+        remote_allow_loan: item.remoteAllowLoan ?? existing?.remote_allow_loan,
+        remote_status: item.status ?? existing?.remote_status,
+        loan: item.loan,
+        tool_running: item.toolRunning,
+        plugin_tool_running: item.pluginToolRunning,
+      });
+    }
+    return [...byId.values()];
+  }, []);
+
   const refreshPorts = useCallback(() => {
     void serialService.listAvailablePorts().then((list) => {
-      if (alive.current) setPorts(list);
+      localPortsRef.current = list;
+      if (alive.current) setPorts(mergePopoutPorts(list, syncedPortsRef.current));
     }).catch((cause) => console.debug('[usePopoutSync] listAvailablePorts failed:', cause));
-  }, []);
+  }, [mergePopoutPorts]);
 
   const selectQuickSendView = useCallback((preference: PluginViewPreference | null) => {
     if (typeof popoutEventService.emitQuickSendSelectView !== 'function') return;
-    void Promise.resolve(popoutEventService.emitQuickSendSelectView(preference))
+    void Promise.resolve(popoutEventService.emitQuickSendSelectView(preference, clientId))
       .catch(cause => console.debug('[usePopoutSync] emitQuickSendSelectView failed:', cause));
   }, []);
 
   const retryQuickSendView = useCallback(() => {
     if (typeof popoutEventService.emitQuickSendRetryView !== 'function') return;
-    void Promise.resolve(popoutEventService.emitQuickSendRetryView())
+    void Promise.resolve(popoutEventService.emitQuickSendRetryView(clientId))
       .catch(cause => console.debug('[usePopoutSync] emitQuickSendRetryView failed:', cause));
   }, []);
 
   const reportQuickSendViewRect = useCallback((rect: PluginViewRect, visible: boolean) => {
     if (typeof popoutEventService.emitQuickSendViewRect !== 'function') return;
-    void Promise.resolve(popoutEventService.emitQuickSendViewRect({ rect, visible }))
+    void Promise.resolve(popoutEventService.emitQuickSendViewRect({ rect, visible, clientId }))
       .catch(cause => console.debug('[usePopoutSync] emitQuickSendViewRect failed:', cause));
   }, []);
 
@@ -400,6 +432,8 @@ export function usePopoutSync(): PopoutSync {
       popoutEventService.onPortStatusesSync(items => {
         if (cancelled) return;
         setConnectedPortIds(new Set(items.filter(item => item.status === 'connected').map(item => item.portId)));
+        syncedPortsRef.current = new Map(items.map(item => [item.portId, item]));
+        setPorts(mergePopoutPorts(localPortsRef.current, syncedPortsRef.current));
         refreshPorts();
       }).then(retain),
       ...(typeof popoutEventService.onQuickSendProviders === 'function'
@@ -447,6 +481,7 @@ export function usePopoutSync(): PopoutSync {
   }
   const conflict = (error ?? snapshot.error) === 'editor.conflict';
   return {
+    clientId,
     sets, ready: snapshot.version >= 0 && (snapshot.clientProtocol !== 2 || snapshot.clientId === clientId && !snapshot.challengeId), dirty: snapshot.dirty || generation.current !== acknowledged.current,
     dirtyIds, pending, saving: saving || snapshot.saving, error: error ?? snapshot.error, conflict,
     replaceSets, save, discard, overwriteHost, reloadHost, activePortId, ports, connectedPortIds, openSetEditor,

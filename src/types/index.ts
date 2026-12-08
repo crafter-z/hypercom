@@ -401,6 +401,7 @@ export interface AppConfig {
   pluginMarketplaceUrl: string;
   /** Active plugin-contributed theme ID (null = host default). */
   pluginThemeId?: string | null;
+  pluginThemeGeneration?: string | null;
   /** Remembered plugin view preference for the right dock panel. */
   rightDockView?: PluginViewPreference | null;
   /** Remembered plugin view preference taking over the quick-send popout window. */

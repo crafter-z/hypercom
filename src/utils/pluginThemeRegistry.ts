@@ -162,6 +162,7 @@ export interface RegisteredPluginTheme {
   /** Composite key: `${pluginId}/${id}` */
   key: string;
   pluginId: string;
+  installGeneration?: string;
   pluginName: string;
   id: string;
   name: string;
@@ -179,6 +180,7 @@ function notifyListeners(): void {
 export function rebuildPluginThemes(
   views: Array<{
     id: string;
+    installGeneration?: string;
     enabled: boolean;
     manifest: { name?: string; ui?: { themes?: PluginUiTheme[] } | null } | null;
   }>,
@@ -215,6 +217,7 @@ export function rebuildPluginThemes(
       next.push({
         key: `${view.id}/${theme.id}`,
         pluginId: view.id,
+        ...(view.installGeneration ? { installGeneration: view.installGeneration } : {}),
         pluginName,
         id: theme.id,
         name: trimmedName,
@@ -232,9 +235,9 @@ export function getPluginThemesSnapshot(): readonly RegisteredPluginTheme[] {
   return snapshot;
 }
 
-export function findPluginTheme(key: string | null | undefined): RegisteredPluginTheme | null {
+export function findPluginTheme(key: string | null | undefined, generation?: string | null): RegisteredPluginTheme | null {
   if (!key) return null;
-  return snapshot.find((theme) => theme.key === key) ?? null;
+  return snapshot.find((theme) => theme.key === key && (generation === undefined || (theme.installGeneration ?? '') === (generation ?? ''))) ?? null;
 }
 
 export function subscribePluginThemes(listener: () => void): () => void {

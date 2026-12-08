@@ -260,4 +260,69 @@ describe('ThemeProvider plugin theme application & cleanup', () => {
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     expect(docStyle.getPropertyValue('--bg-primary')).toBe('');
   });
+
+  it('invalidates persisted plugin theme when installGeneration changes', () => {
+    rebuildPluginThemes([
+      {
+        id: 'pack.gen',
+        installGeneration: 'gen-1',
+        enabled: true,
+        manifest: {
+          name: 'Gen Pack',
+          ui: {
+            themes: [
+              {
+                id: 'ocean',
+                name: 'Ocean',
+                base: 'dark',
+                tokens: { '--bg-primary': '#0a192f' },
+              },
+            ],
+          },
+        },
+      },
+    ]);
+
+    act(() => {
+      useAppStore.getState().setConfig({
+        theme: 'light',
+        pluginThemeId: 'pack.gen/ocean',
+        pluginThemeGeneration: 'gen-1',
+      });
+      root.render(createElement(ThemeProvider, null, createElement('div')));
+    });
+
+    const docStyle = document.documentElement.style;
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(docStyle.getPropertyValue('--bg-primary')).toBe('#0a192f');
+
+    // Reinstalling the same plugin ID with a new generation must NOT silently apply new tokens
+    act(() => {
+      rebuildPluginThemes([
+        {
+          id: 'pack.gen',
+          installGeneration: 'gen-2',
+          enabled: true,
+          manifest: {
+            name: 'Gen Pack',
+            ui: {
+              themes: [
+                {
+                  id: 'ocean',
+                  name: 'Ocean v2',
+                  base: 'dark',
+                  tokens: { '--bg-primary': '#ff0000' },
+                },
+              ],
+            },
+          },
+        },
+      ]);
+    });
+
+    expect(findPluginTheme('pack.gen/ocean', 'gen-1')).toBeNull();
+    expect(findPluginTheme('pack.gen/ocean', 'gen-2')?.tokens['--bg-primary']).toBe('#ff0000');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(docStyle.getPropertyValue('--bg-primary')).toBe('');
+  });
 });

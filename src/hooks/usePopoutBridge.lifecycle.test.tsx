@@ -14,7 +14,17 @@ import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { getEditorLeaveDialogState, requestEditorLeave, respondEditorLeave } from '../utils/editorLeave';
 import { updateEntityDraft } from '../utils/entityEditor';
 import { getFlowStatus, resetFlowRuntime } from '../utils/flowRuntime';
+import { setQuickSendPopoutActive } from '../utils/pluginViewRuntime';
 import type { SendCommand, SendCommandSet } from '../types';
+
+vi.mock('../utils/pluginViewRuntime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/pluginViewRuntime')>();
+  return {
+    ...actual,
+    setQuickSendPopoutActive: vi.fn(actual.setQuickSendPopoutActive),
+    placeQuickSendPluginView: vi.fn(actual.placeQuickSendPluginView),
+  };
+});
 
 vi.mock('@tauri-apps/api/webviewWindow', () => ({ WebviewWindow: { getByLabel: vi.fn(async () => null) } }));
 
@@ -25,9 +35,11 @@ vi.mock('../services/tauri', () => ({
   popoutEventService: {
     onSendCommand: vi.fn(), onOpenConfig: vi.fn(), onCommandEditorRequest: vi.fn(), onCommandEditorClientState: vi.fn(),
     onRequestSync: vi.fn(), onTerminalRequestSnapshot: vi.fn(), onTerminalClosed: vi.fn(),
+    onQuickSendViewRect: vi.fn(), onQuickSendClosed: vi.fn(),
     emitActiveTabChanged: vi.fn(async () => {}), emitCommandSetsChanged: vi.fn(async () => {}),
     emitCommandEditorSnapshot: vi.fn(async () => {}), emitCommandEditorResult: vi.fn(async () => {}),
     emitPortStatusesSync: vi.fn(async () => {}), emitTerminalSnapshot: vi.fn(async () => {}),
+    emitSendCommandResult: vi.fn(async () => {}),
     requestCommandEditorClientLeave: vi.fn(),
   },
 }));
@@ -59,6 +71,8 @@ beforeEach(() => {
   vi.mocked(popoutEventService.onRequestSync).mockResolvedValue(() => {});
   vi.mocked(popoutEventService.onTerminalRequestSnapshot).mockResolvedValue(() => {});
   vi.mocked(popoutEventService.onTerminalClosed).mockResolvedValue(() => {});
+  vi.mocked(popoutEventService.onQuickSendViewRect).mockResolvedValue(() => {});
+  vi.mocked(popoutEventService.onQuickSendClosed).mockResolvedValue(() => {});
   root = createRoot(document.createElement('div'));
 });
 afterEach(async () => { await respondEditorLeave('continue'); await act(async () => { root.unmount(); }); resetFlowRuntime(); });
@@ -236,6 +250,52 @@ describe('saved command step intents', () => {
     }); });
     expect(serialService.setSerialParams).not.toHaveBeenCalled();
     expect(serialService.sendSerialData).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges text send with ok:false when sendToPort writes 0 bytes and ok:true on actual write', async () => {
+    const receive = await host();
+    // Connected port writes 3 bytes -> ok:true
+    await act(async () => {
+      receive({ portId: 'COM1', content: 'AT', isHex: false, lineEnding: 'None', requestId: 'req-ok', clientId: 'c1' });
+    });
+    expect(popoutEventService.emitSendCommandResult).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId: 'req-ok', clientId: 'c1', ok: true, bytesWritten: 3 }),
+    );
+
+    // Disconnected port returns 0 bytes from sendToPort -> ok:false
+    useAppStore.setState({ ports: [{ id: 'COM1', name: 'COM1', status: 'disconnected', type: 'real', isHidden: false }] });
+    await act(async () => {
+      receive({ portId: 'COM1', content: 'AT', isHex: false, lineEnding: 'None', requestId: 'req-fail', clientId: 'c1' });
+    });
+    expect(popoutEventService.emitSendCommandResult).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId: 'req-fail', clientId: 'c1', ok: false, bytesWritten: 0 }),
+    );
+  });
+
+  it('ignores stale quick-send zero-rect cleanup from an older clientId and clears active state on native close', async () => {
+    await act(async () => { root.render(createElement(Probe)); });
+    const onRect = vi.mocked(popoutEventService.onQuickSendViewRect).mock.calls[0][0];
+    const onClosed = vi.mocked(popoutEventService.onQuickSendClosed).mock.calls[0][0];
+
+    vi.mocked(setQuickSendPopoutActive).mockClear();
+    // New window B reports visible rect
+    await act(async () => {
+      onRect({ rect: { x: 0, y: 0, width: 320, height: 400, zoomPercent: 100 }, visible: true, clientId: 'win-B' });
+    });
+    expect(setQuickSendPopoutActive).toHaveBeenCalledWith(true);
+
+    vi.mocked(setQuickSendPopoutActive).mockClear();
+    // Delayed cleanup from old window A must be ignored
+    await act(async () => {
+      onRect({ rect: { x: 0, y: 0, width: 0, height: 0, zoomPercent: 100 }, visible: false, clientId: 'win-A' });
+    });
+    expect(setQuickSendPopoutActive).not.toHaveBeenCalled();
+
+    // Native window Destroyed event clears quickSendPopoutActive
+    await act(async () => {
+      onClosed();
+    });
+    expect(setQuickSendPopoutActive).toHaveBeenCalledWith(false);
   });
 });
 

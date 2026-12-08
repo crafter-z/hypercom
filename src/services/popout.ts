@@ -12,7 +12,7 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import type { SendCommand, SendCommandSet, TerminalLine, TerminalState } from '../types';
+import type { PortLoanInfo, SendCommand, SendCommandSet, TerminalLine, TerminalState } from '../types';
 import type { PluginViewPreference, PluginViewRect, PluginViewportRect, PluginViewState } from '../types/pluginViews';
 import type { EntityEditorSnapshot } from '../utils/entityEditor';
 
@@ -152,12 +152,17 @@ export type PopoutSendCommandPayload = {
   isHex: boolean;
   lineEnding: string;
   portId?: string;
+  requestId?: string;
+  clientId?: string;
 } | {
   kind: 'savedCommand';
   setId: string;
   command: SendCommand;
   portId: string;
+  requestId?: string;
+  clientId?: string;
 };
+export interface PopoutSendCommandResultPayload { requestId: string; clientId?: string; ok: boolean; bytesWritten?: number; error?: string; }
 
 /** 弹窗请求主窗打开 ConfigModal 指定页（如 'commands'）。 */
 export interface PopoutOpenConfigPayload {
@@ -263,6 +268,13 @@ export interface PopoutTerminalClosedPayload {
 export interface PortStatusSyncItem {
   portId: string;
   status: string;
+  name?: string;
+  portType?: string;
+  remoteRole?: string;
+  remoteAllowLoan?: boolean;
+  loan?: PortLoanInfo;
+  toolRunning?: boolean;
+  pluginToolRunning?: boolean;
 }
 
 /** 主窗保存软件界面缩放后，通知已打开的独立 WebView。 */
@@ -291,6 +303,7 @@ export interface QuickSendViewRectPayload {
   rect: PluginViewRect;
   visible: boolean;
   occlusions?: PluginViewportRect[];
+  clientId?: string;
 }
 
 export const popoutEventService = {
@@ -300,6 +313,8 @@ export const popoutEventService = {
       callback(event.payload);
     });
   },
+  onSendCommandResult: (callback: (payload: PopoutSendCommandResultPayload) => void) =>
+    listen<PopoutSendCommandResultPayload>('popout:send-command:result', event => callback(event.payload)),
 
   /** 弹窗 → 主窗：请求打开配置弹窗指定页。 */
   onOpenConfig: (callback: (payload: PopoutOpenConfigPayload) => void) => {
@@ -400,8 +415,8 @@ export const popoutEventService = {
   },
 
   /** Quick-Send 弹窗 → 主窗：切换当前选中的快捷发送视图（null 为内置命令面板）。 */
-  onQuickSendSelectView: (callback: (payload: { preference: PluginViewPreference | null }) => void) => {
-    return listen<{ preference: PluginViewPreference | null }>('popout:quick-send-select-view', (event) => {
+  onQuickSendSelectView: (callback: (payload: { preference: PluginViewPreference | null; clientId?: string }) => void) => {
+    return listen<{ preference: PluginViewPreference | null; clientId?: string }>('popout:quick-send-select-view', (event) => {
       callback(event.payload);
     });
   },
@@ -414,15 +429,17 @@ export const popoutEventService = {
   },
 
   /** Quick-Send 弹窗 → 主窗：请求重试当前失败的插件视图。 */
-  onQuickSendRetryView: (callback: () => void) => {
-    return listen('popout:quick-send-retry-view', () => {
-      callback();
+  onQuickSendRetryView: (callback: (payload?: { clientId?: string }) => void) => {
+    return listen<{ clientId?: string }>('popout:quick-send-retry-view', (event) => {
+      callback(event.payload);
     });
   },
+  onQuickSendClosed: (callback: () => void) => listen('popout:quick-send:closed', () => callback()),
 
   emitSendCommand: (payload: PopoutSendCommandPayload): Promise<void> => {
     return emit('popout:send-command', payload);
   },
+  emitSendCommandResult: (payload: PopoutSendCommandResultPayload): Promise<void> => emit('popout:send-command:result', payload),
 
   emitOpenConfig: (payload: PopoutOpenConfigPayload): Promise<void> => {
     return emit('popout:open-config', payload);
@@ -467,8 +484,8 @@ export const popoutEventService = {
   },
 
   /** Quick-Send 弹窗 → 主窗：请求切换插件面板视图。 */
-  emitQuickSendSelectView: (preference: PluginViewPreference | null): Promise<void> => {
-    return emit('popout:quick-send-select-view', { preference });
+  emitQuickSendSelectView: (preference: PluginViewPreference | null, clientId?: string): Promise<void> => {
+    return emit('popout:quick-send-select-view', { preference, clientId });
   },
 
   /** Quick-Send 弹窗 → 主窗：上报插件视图宿主区域矩形。 */
@@ -477,7 +494,7 @@ export const popoutEventService = {
   },
 
   /** Quick-Send 弹窗 → 主窗：请求重试插件视图。 */
-  emitQuickSendRetryView: (): Promise<void> => {
-    return emit('popout:quick-send-retry-view', {});
+  emitQuickSendRetryView: (clientId?: string): Promise<void> => {
+    return emit('popout:quick-send-retry-view', { clientId });
   },
 };

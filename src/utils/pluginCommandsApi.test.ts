@@ -451,6 +451,56 @@ describe('pluginCommandsApi', () => {
       expect(snap.dirty).toBe(false);
       expect(snap.items.map((s) => s.id)).toEqual(['set-orig']);
     });
+
+    it('rejects when another save is already in flight and preserves concurrent user edits on failure', async () => {
+      const baseline = makeSet({ id: 'set-orig', name: 'Original' });
+      useAppStore.getState().setConfig({ revision: 4, sendCommandSets: [baseline] });
+      useRuleStore.getState().setSendCommandSets([baseline]);
+
+      let resolveSetConfig!: (ok: boolean) => void;
+      mockConfig.setConfig.mockImplementationOnce(
+        () => new Promise<boolean>((resolve) => { resolveSetConfig = resolve; }),
+      );
+
+      const firstSave = executePluginCommandWorkspaceApi(
+        'commands.saveSets',
+        { sets: [makeSet({ id: 'set-plugin-1', name: 'Plugin 1', commands: [] })] },
+        {
+          pluginId: PLUGIN_ID,
+          manifest: makeManifest(),
+          grantedPermissions: ['commands:write'],
+        },
+      );
+
+      // Flush until setConfig is awaiting persistence (saving === true)
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getEntityEditorSnapshot('sendCommandSets').saving).toBe(true);
+
+      // A concurrent plugin save must be rejected while saving === true
+      await expect(
+        executePluginCommandWorkspaceApi(
+          'commands.saveSets',
+          { sets: [makeSet({ id: 'set-plugin-2', name: 'Plugin 2', commands: [] })] },
+          {
+            pluginId: PLUGIN_ID,
+            manifest: makeManifest(),
+            grantedPermissions: ['commands:write'],
+          },
+        ),
+      ).rejects.toThrow('命令集当前存在未保存的界面草稿，请先保存或放弃');
+
+      // Meanwhile, user edits the draft concurrently before the backend save fails
+      updateEntityDraft<SendCommandSet>('sendCommandSets', 'set-plugin-1', { name: 'User Concurrent Edit' });
+      resolveSetConfig(false);
+
+      await expect(firstSave).rejects.toThrow();
+
+      // Rollback must NOT discard the user's concurrent edit
+      const snap = getEntityEditorSnapshot<SendCommandSet>('sendCommandSets');
+      expect(snap.dirty).toBe(true);
+      expect(snap.items[0].name).toBe('User Concurrent Edit');
+    });
   });
 
   describe('workspace.activePort', () => {

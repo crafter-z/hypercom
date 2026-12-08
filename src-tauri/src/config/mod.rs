@@ -382,6 +382,8 @@ pub struct AppConfig {
     pub plugin_marketplace_url: String,
     /// 当前激活的插件主题 ID（null = 使用宿主默认主题）。
     pub plugin_theme_id: Option<String>,
+    #[serde(default)]
+    pub plugin_theme_generation: Option<String>,
     /// 右侧停靠栏绑定的插件视图偏好。
     pub right_dock_view: Option<PluginViewPreference>,
     /// 快捷发送弹出窗接管插件视图偏好。
@@ -460,6 +462,7 @@ impl Default for AppConfig {
             plugin_proxy_enabled: false,
             plugin_marketplace_url: default_plugin_marketplace_url(),
             plugin_theme_id: None,
+            plugin_theme_generation: None,
             right_dock_view: None,
             quick_send_view: None,
             entities: Entities::default(),
@@ -1029,6 +1032,11 @@ impl ConfigManager {
         config.plugin_marketplace_url = config.plugin_marketplace_url.trim().to_string();
         config.plugin_theme_id = config
             .plugin_theme_id
+            .take()
+            .map(|id| id.trim().chars().take(256).collect::<String>())
+            .filter(|id| !id.is_empty());
+        config.plugin_theme_generation = config
+            .plugin_theme_generation
             .take()
             .map(|id| id.trim().chars().take(256).collect::<String>())
             .filter(|id| !id.is_empty());
@@ -2432,11 +2440,13 @@ mod tests {
         // Legacy configs missing the new fields deserialize cleanly to None.
         let legacy = legacy_config(serde_json::json!({}));
         assert_eq!(legacy.plugin_theme_id, None);
+        assert_eq!(legacy.plugin_theme_generation, None);
         assert_eq!(legacy.right_dock_view, None);
         assert_eq!(legacy.quick_send_view, None);
 
         let mut cfg = AppConfig {
             plugin_theme_id: Some("  nord-dark  ".into()),
+            plugin_theme_generation: Some("  gen-theme-1  ".into()),
             right_dock_view: Some(PluginViewPreference {
                 plugin_id: "com.example.dock".into(),
                 install_generation: "gen-1".into(),
@@ -2451,9 +2461,11 @@ mod tests {
         };
         ConfigManager::validate_and_clamp(&mut cfg);
         assert_eq!(cfg.plugin_theme_id.as_deref(), Some("nord-dark"));
+        assert_eq!(cfg.plugin_theme_generation.as_deref(), Some("gen-theme-1"));
 
         let value = serde_json::to_value(&cfg).unwrap();
         assert_eq!(value["pluginThemeId"], "nord-dark");
+        assert_eq!(value["pluginThemeGeneration"], "gen-theme-1");
         assert_eq!(
             value["rightDockView"],
             serde_json::json!({
@@ -2473,6 +2485,7 @@ mod tests {
 
         let restored: AppConfig = serde_json::from_value(value).unwrap();
         assert_eq!(restored.plugin_theme_id, cfg.plugin_theme_id);
+        assert_eq!(restored.plugin_theme_generation, cfg.plugin_theme_generation);
         assert_eq!(restored.right_dock_view, cfg.right_dock_view);
         assert_eq!(restored.quick_send_view, cfg.quick_send_view);
 

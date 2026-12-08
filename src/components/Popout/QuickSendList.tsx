@@ -122,6 +122,7 @@ interface QuickSendListProps {
   saving: boolean;
   error: string | null;
   canSend: boolean;
+  canControl?: boolean;
   conflict?: boolean;
   onReplaceSets: (sets: SendCommandSet[]) => void;
   onSave: () => Promise<boolean>;
@@ -154,6 +155,7 @@ const QuickSendList: React.FC<QuickSendListProps> = ({
   saving,
   error,
   canSend,
+  canControl = canSend,
   conflict,
   onReplaceSets,
   onSave,
@@ -214,9 +216,10 @@ const QuickSendList: React.FC<QuickSendListProps> = ({
       if (hasEditingCommand) return t('quickSend.sendDisabledEditing');
       if (isSetDirty) return t('quickSend.sendDisabledUnsaved');
       if (!canSend) return t('quickSend.noActivePort');
+      if (getCommandStepKind(command) === 'setParams' && !canControl) return t('quickSend.noActivePort');
       return null;
     },
-    [t, ready, saving, pending, hasEditingCommand, isSetDirty, canSend],
+    [t, ready, saving, pending, hasEditingCommand, isSetDirty, canSend, canControl],
   );
 
   const buildCommandTooltip = useCallback(
@@ -1136,7 +1139,7 @@ const QuickSendList: React.FC<QuickSendListProps> = ({
             {filtered.map((command, index) => {
               const stepKind = getCommandStepKind(command);
               const executable = isExecutableCommand(command);
-              const disabled = sendDisabled || !executable;
+              const disabled = sendDisabled || !executable || (stepKind === 'setParams' && !canControl);
               const summary = commandStepSummary(command);
               const displayName = command.name.trim() || summary;
               const leTag =
@@ -1194,7 +1197,7 @@ const QuickSendList: React.FC<QuickSendListProps> = ({
             {filtered.map((command, index) => {
               const stepKind = getCommandStepKind(command);
               const executable = isExecutableCommand(command);
-              const disabled = sendDisabled || !executable;
+              const disabled = sendDisabled || !executable || (stepKind === 'setParams' && !canControl);
               const summary = commandStepSummary(command);
               const displayName = command.name.trim() || summary;
               const showPayload = command.name.trim().length > 0 && summary !== command.name.trim();

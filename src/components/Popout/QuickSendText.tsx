@@ -223,9 +223,12 @@ const QuickSendText: React.FC<QuickSendTextProps> = ({
       notifyInfo('quickSend.invalidHex');
       return;
     }
-    flashLineAt(idx);
-    void onSendLine(line, config.isHex, config.lineEnding, targetPortId).catch((e) => notifyError(e));
-    if (advanceCursor) moveCursorToNextLine();
+    void onSendLine(line, config.isHex, config.lineEnding, targetPortId)
+      .then(() => {
+        flashLineAt(idx);
+        if (advanceCursor) moveCursorToNextLine();
+      })
+      .catch((e) => notifyError(e));
   };
 
   /** 当前行指示（运行行优先，其次单发闪烁行，最后光标行）。 */

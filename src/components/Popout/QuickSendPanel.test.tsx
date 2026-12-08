@@ -31,8 +31,22 @@ function resetSyncState(overrides: Partial<PopoutSync> = {}) {
   });
 }
 
+const mockSendCommand = vi.fn();
+let sendResultListener: ((payload: { requestId: string; clientId?: string; ok: boolean; bytesWritten?: number; error?: string }) => void) | null = null;
+const capturedListProps: { current: { canSend?: boolean; canControl?: boolean; onSend?: (cmd: unknown) => void } } = { current: {} };
+
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock('../../services/tauri', () => ({ popoutEventService: { emitSendCommand: vi.fn() } }));
+vi.mock('../../services/tauri', () => ({
+  popoutEventService: {
+    emitSendCommand: (...args: unknown[]) => mockSendCommand(...args),
+    onSendCommandResult: (cb: (payload: { requestId: string; clientId?: string; ok: boolean; bytesWritten?: number; error?: string }) => void) => {
+      sendResultListener = cb;
+      return Promise.resolve(() => {
+        if (sendResultListener === cb) sendResultListener = null;
+      });
+    },
+  },
+}));
 vi.mock('./usePopoutSync', () => ({ usePopoutSync: () => mockSyncState }));
 vi.mock('./usePanelTextConfig', async () => {
   const { useState } = await import('react');
@@ -41,7 +55,12 @@ vi.mock('./usePanelTextConfig', async () => {
     return { config, patchConfig: (patch: Partial<TextSendConfig>) => setConfig(current => ({ ...current, ...patch })) };
   } };
 });
-vi.mock('./QuickSendList', () => ({ default: () => <div data-testid="builtin-list" /> }));
+vi.mock('./QuickSendList', () => ({
+  default: (props: { canSend?: boolean; canControl?: boolean; onSend?: (cmd: unknown) => void }) => {
+    capturedListProps.current = props;
+    return <div data-testid="builtin-list" />;
+  },
+}));
 vi.mock('./QuickSendText', () => ({ default: () => <div data-testid="builtin-text" /> }));
 
 let root: Root;
@@ -61,7 +80,11 @@ beforeEach(async () => {
   retryQuickSendViewMock.mockClear();
   reportQuickSendViewRectMock.mockClear();
   openPluginSettingsMock.mockClear();
-  resetSyncState();
+  mockSendCommand.mockReset();
+  mockSendCommand.mockResolvedValue(undefined);
+  sendResultListener = null;
+  capturedListProps.current = {};
+  resetSyncState({ clientId: 'client-test-1' });
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -242,5 +265,99 @@ describe('quick-send popout plugin takeover', () => {
     expect(structuralAlert.textContent).toContain('pluginViews.failure.grant-missing');
     expect([...structuralAlert.querySelectorAll('button')].some((b) => b.textContent === 'pluginViews.retry')).toBe(false);
     expect([...providerSelect()!.options].some((o) => o.value === 'acme.deck/quick')).toBe(true);
+  });
+});
+
+describe('quick-send capability gates and send ACK feedback', () => {
+  it('disables sending and shows reason hints for observe-only remote ports and loaned ports', async () => {
+    resetSyncState({
+      clientId: 'client-test-1',
+      activePortId: 'remote::lab::COM4',
+      ports: [
+        {
+          id: 'remote::lab::COM4',
+          name: 'lab / COM4',
+          port_type: 'remote',
+          remote_role: 'observe',
+          remote_status: 'connected',
+        },
+      ],
+      connectedPortIds: new Set(['remote::lab::COM4']),
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+
+    expect(capturedListProps.current.canSend).toBe(false);
+    expect(capturedListProps.current.canControl).toBe(false);
+    expect(host.querySelector('.quicksend-footer')?.textContent).toContain('operationPanel.remoteObserveHint');
+
+    resetSyncState({
+      clientId: 'client-test-1',
+      activePortId: 'COM1',
+      ports: [
+        {
+          id: 'COM1',
+          name: 'COM1',
+          port_type: 'real',
+          loan: {
+            leaseId: 'lease-1',
+            holder: 'flasher',
+            acquiredAtMs: Date.now(),
+            expiresAtMs: Date.now() + 60_000,
+            autoReopen: true,
+            connectionBound: false,
+          },
+        },
+      ],
+      connectedPortIds: new Set(['COM1']),
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+
+    expect(capturedListProps.current.canSend).toBe(false);
+    expect(capturedListProps.current.canControl).toBe(false);
+    expect(host.querySelector('.quicksend-footer')?.textContent).toContain('operationPanel.loanedHint');
+  });
+
+  it('updates lastSent only after receiving ok:true send ACK', async () => {
+    const cmd = {
+      id: 'cmd-1',
+      name: 'Ping',
+      content: 'AT',
+      isHex: false,
+      lineEnding: '\\r\\n',
+      order: 0,
+      delayMs: 0,
+    };
+    resetSyncState({
+      clientId: 'client-test-1',
+      sets: [{ id: 'set-1', name: 'Default', commands: [cmd as never], isLoop: false, loopDelay: 0, repeatCount: 0 }],
+      activePortId: 'COM1',
+      ports: [{ id: 'COM1', name: 'COM1', port_type: 'real' }],
+      connectedPortIds: new Set(['COM1']),
+    });
+    await act(async () => root.render(<QuickSendPanel />));
+
+    // Trigger send and fail ACK -> lastSent must remain empty
+    await act(async () => {
+      capturedListProps.current.onSend?.(cmd);
+    });
+    expect(mockSendCommand).toHaveBeenCalledTimes(1);
+    const firstPayload = mockSendCommand.mock.calls[0][0] as { requestId: string; clientId?: string };
+    expect(firstPayload.requestId).toBeTruthy();
+    expect(firstPayload.clientId).toBe('client-test-1');
+
+    await act(async () => {
+      sendResultListener?.({ requestId: firstPayload.requestId, clientId: 'client-test-1', ok: false, error: 'closed' });
+    });
+    expect(host.querySelector('.quicksend-last-sent')).toBeNull();
+
+    // Trigger send and succeed ACK -> lastSent appears
+    await act(async () => {
+      capturedListProps.current.onSend?.(cmd);
+    });
+    const secondPayload = mockSendCommand.mock.calls[1][0] as { requestId: string };
+    await act(async () => {
+      sendResultListener?.({ requestId: secondPayload.requestId, clientId: 'client-test-1', ok: true, bytesWritten: 4 });
+    });
+    expect(host.querySelector('.quicksend-last-sent')).not.toBeNull();
   });
 });

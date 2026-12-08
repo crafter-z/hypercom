@@ -96,6 +96,7 @@ const defaultConfig: AppConfig = {
   // 官方轻量插件市场源；用户可在插件设置中替换为自己的源。
   pluginMarketplaceUrl: 'https://raw.githubusercontent.com/crafter-z/hypercom-plugin-marketplace/main/index.json',
   pluginThemeId: null,
+  pluginThemeGeneration: null,
   rightDockView: null,
   quickSendView: null,
   sendCommandSets: [],

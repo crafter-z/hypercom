@@ -76,6 +76,7 @@ export function usePopoutBridge() {
   const activeClient = useRef<CommandEditorClientIdentity | null>(null);
   const retiredClients = useRef(new Set<string>());
   const clientChallenges = useRef(new Map<string, { challengeId: string; sequence: number; parentClientId: string | null }>());
+  const quickSendClientId = useRef<string | null>(null);
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
     let cancelled = false;
@@ -148,13 +149,17 @@ export function usePopoutBridge() {
     // 异步注册竞态保护：参考 SendSection onFileProgress 模式。
     popoutEventService
       .onSendCommand((payload) => {
-        if (cancelled || ('kind' in payload && !payload.portId)) return;
+        void (async () => {
+        const ack = async (ok: boolean, error?: unknown, bytesWritten?: number) => {
+          if (payload.requestId && !cancelled) await popoutEventService.emitSendCommandResult({ requestId: payload.requestId, clientId: payload.clientId, ok, ...(bytesWritten === undefined ? {} : { bytesWritten }), ...(error ? { error: error instanceof Error ? error.message : String(error) } : {}) });
+        };
+        if (cancelled) return;
         // 显式目标端口优先（issue #5-4-6）：弹窗携带 portId 时发送到该端口，
         // 否则退回活动标签。端口已关闭时 sendToPort 内部守卫负责 toast/静默。
         const portId = payload.portId ?? getActivePortId(useAppStore.getState());
         if (!portId) {
           // 无活动标签是正常控制流分支（弹窗发送无目标），非错误，不记录。
-          return;
+          await ack(false, 'No serial target selected'); return;
         }
         if ('kind' in payload) {
           if (payload.kind !== 'savedCommand') return;
@@ -165,12 +170,18 @@ export function usePopoutBridge() {
           // command reference as a raw text send. Text mode is the other branch.
           if (!command || !jsonEqual(command, payload.command) || editor.saving || editor.dirtyIds.includes(payload.setId)) {
             useToastStore.getState().push({ severity: 'warning', messageKey: 'editor.conflict', portId });
-            return;
+            await ack(false, 'editor.conflict'); return;
           }
-          void executeQuickCommand(portId, command);
+          await ack(await executeQuickCommand(portId, command));
         } else {
-          void sendToPort(portId, payload.content, payload.isHex, payload.lineEnding);
+          try {
+            const bytesWritten = await sendToPort(portId, payload.content, payload.isHex, payload.lineEnding);
+            await ack(bytesWritten > 0, bytesWritten > 0 ? undefined : 'quickSend.sendFailed', bytesWritten);
+          } catch (error) {
+            await ack(false, error);
+          }
         }
+        })().catch(error => console.debug('[usePopoutBridge] send ACK failed:', error));
       })
       .then((u) => {
         if (cancelled) u();
@@ -303,6 +314,7 @@ export function usePopoutBridge() {
         if (cancelled) return;
         const resetUndo = !request || request.resetUndo || activeClient.current?.clientId !== request.clientId;
         if (request) {
+          quickSendClientId.current = request.clientId ?? quickSendClientId.current;
           if (!request.clientId || !Number.isSafeInteger(request.sequence) || request.sequence < 0 ||
             request.sessionId && request.sessionId !== commandEditorSession || retiredClients.current.has(request.clientId)) return;
           const current = activeClient.current;
@@ -343,10 +355,19 @@ export function usePopoutBridge() {
         void popoutEventService.emitCommandEditorSnapshot({ ...commandEditorSnapshot(activeClient.current?.clientId), syncRequestId: request?.syncRequestId })
           .catch(error => console.debug('[usePopoutBridge] editor snapshot failed:', error));
         // issue #7-5：回放全部串口连接状态，弹窗「发送到」提示灯打开即准确。
+        const syncedPorts = useAppStore.getState().ports.map((p) => ({
+          portId: p.id,
+          status: p.status,
+          name: p.name,
+          portType: p.type,
+          remoteRole: p.remoteRole,
+          remoteAllowLoan: p.remoteAllowLoan,
+          loan: p.loan,
+          toolRunning: p.toolRunning,
+          pluginToolRunning: p.pluginToolRunning,
+        }));
         popoutEventService
-          .emitPortStatusesSync(
-            useAppStore.getState().ports.map((p) => ({ portId: p.id, status: p.status }))
-          )
+          .emitPortStatusesSync(syncedPorts)
           .catch((e) => console.debug('[usePopoutBridge] emitPortStatusesSync failed:', e));
         setQuickSendPopoutActive(true);
         emitQuickSendProviderState();
@@ -359,8 +380,9 @@ export function usePopoutBridge() {
 
     if (typeof popoutEventService.onQuickSendSelectView === 'function') {
       Promise.resolve(
-        popoutEventService.onQuickSendSelectView(({ preference }) => {
+        popoutEventService.onQuickSendSelectView(({ preference, clientId }) => {
           if (cancelled) return;
+          if (clientId) quickSendClientId.current = clientId;
           if (preference !== null) setQuickSendPopoutActive(true);
           selectQuickSendView(preference);
         }),
@@ -376,8 +398,10 @@ export function usePopoutBridge() {
 
     if (typeof popoutEventService.onQuickSendViewRect === 'function') {
       Promise.resolve(
-        popoutEventService.onQuickSendViewRect(({ rect, visible, occlusions }) => {
+        popoutEventService.onQuickSendViewRect(({ rect, visible, occlusions, clientId }) => {
           if (cancelled) return;
+          if (clientId && quickSendClientId.current && clientId !== quickSendClientId.current && !visible && rect.width === 0 && rect.height === 0) return;
+          if (clientId) quickSendClientId.current = clientId;
           const active = visible || rect.width > 0 || rect.height > 0;
           setQuickSendPopoutActive(active);
           if (active) {
@@ -396,8 +420,9 @@ export function usePopoutBridge() {
 
     if (typeof popoutEventService.onQuickSendRetryView === 'function') {
       Promise.resolve(
-        popoutEventService.onQuickSendRetryView(() => {
+        popoutEventService.onQuickSendRetryView((payload) => {
           if (cancelled) return;
+          if (payload?.clientId) quickSendClientId.current = payload.clientId;
           setQuickSendPopoutActive(true);
           retryPluginView(QUICK_SEND_SLOT_ID);
         }),
@@ -409,6 +434,12 @@ export function usePopoutBridge() {
           }
         })
         .catch((e) => console.debug('[usePopoutBridge] onQuickSendRetryView failed:', e));
+    }
+    if (typeof popoutEventService.onQuickSendClosed === 'function') {
+      Promise.resolve(popoutEventService.onQuickSendClosed(() => {
+        quickSendClientId.current = null;
+        setQuickSendPopoutActive(false);
+      })).then(u => { if (cancelled) u(); else unlisteners.push(u); }).catch(e => console.debug('[usePopoutBridge] quick-send close failed:', e));
     }
 
     // 终端弹窗请求历史快照：终端行是主窗内存态（不在 SQLite），故由主窗一次性
@@ -478,13 +509,35 @@ export function usePopoutBridge() {
       emitQuickSendProviderState();
     });
 
-    // 活动标签变更 → 广播新 portId，弹窗更新发送目标指示。
+    // 活动标签变更与端口状态/能力变更 → 广播给弹窗。
+    const projectPortStatuses = (ports: ReturnType<typeof useAppStore.getState>['ports']) =>
+      ports.map((p) => ({
+        portId: p.id,
+        status: p.status,
+        name: p.name,
+        portType: p.type,
+        remoteRole: p.remoteRole,
+        remoteAllowLoan: p.remoteAllowLoan,
+        loan: p.loan,
+        toolRunning: p.toolRunning,
+        pluginToolRunning: p.pluginToolRunning,
+      }));
+    let previousPortStatuses = projectPortStatuses(useAppStore.getState().ports);
     const unsubscribeApp = useAppStore.subscribe((state, prevState) => {
       if (cancelled) return;
       if (getActivePortId(state) !== getActivePortId(prevState)) {
         popoutEventService
           .emitActiveTabChanged({ portId: getActivePortId(state) })
           .catch((e) => console.debug('[usePopoutBridge] emitActiveTabChanged failed:', e));
+      }
+      if (state.ports !== prevState.ports) {
+        const nextPortStatuses = projectPortStatuses(state.ports);
+        if (!jsonEqual(nextPortStatuses, previousPortStatuses)) {
+          previousPortStatuses = nextPortStatuses;
+          popoutEventService
+            .emitPortStatusesSync(nextPortStatuses)
+            .catch((e) => console.debug('[usePopoutBridge] emitPortStatusesSync failed:', e));
+        }
       }
       if (
         !jsonEqual(state.config.quickSendView ?? null, prevState.config.quickSendView ?? null) ||

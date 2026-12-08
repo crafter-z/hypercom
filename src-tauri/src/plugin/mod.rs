@@ -640,7 +640,7 @@ impl PluginManifest {
                 if !matches!(
                     color.as_str(),
                     "accent" | "success" | "warning" | "error" | "muted"
-                ) && validate_theme_token_value("--text-primary", color).is_err()
+                ) && validate_status_bar_color(color).is_err()
                 {
                     return Err(format!("状态栏项 {} 的 color 非法: {color}", item.id));
                 }
@@ -811,6 +811,44 @@ pub fn validate_theme_token_value(key: &str, value: &str) -> Result<(), String> 
     }
 
     Err(format!("主题颜色 token {key} 格式非法: {value}"))
+}
+
+/// Status-bar colors share the frontend `safeCssColor` grammar, plus semantic tokens.
+pub fn validate_status_bar_color(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 64
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ';' | '{' | '}' | '\\' | '"' | '\''))
+    {
+        return Err("状态栏颜色非法".into());
+    }
+    if value.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Ok(());
+    }
+    if value.strip_prefix('#').is_some_and(|hex| {
+        matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Ok(());
+    }
+    let lower = value.to_ascii_lowercase();
+    let valid_fn = ["rgb(", "rgba(", "hsl(", "hsla("].iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(|inner| {
+                !inner.is_empty()
+                    && inner.chars().all(|c| {
+                        c.is_ascii_digit() || matches!(c, ' ' | ',' | '.' | '%' | '/' | '-' | '+')
+                    })
+                    && inner.chars().any(|c| c.is_ascii_digit())
+            })
+    });
+    if valid_fn {
+        return Ok(());
+    }
+    Err("状态栏颜色格式非法".into())
 }
 
 pub fn validate_view_resource_path(path: &str) -> Result<(), String> {
@@ -2160,6 +2198,11 @@ mod tests {
         let mut bad_align = value.clone();
         bad_align["ui"]["statusItems"][0]["alignment"] = "center".into();
         assert!(parse_manifest(&bad_align.to_string()).is_err());
+
+        // Named CSS color is allowed for status bar items (aligned with frontend safeCssColor)
+        let mut named_color = value.clone();
+        named_color["ui"]["statusItems"][0]["color"] = "tomato".into();
+        assert!(parse_manifest(&named_color.to_string()).is_ok());
 
         // Bad color
         let mut bad_color = value.clone();

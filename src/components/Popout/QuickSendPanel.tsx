@@ -14,7 +14,8 @@ import { usePopoutSync } from './usePopoutSync';
 import { usePanelTextConfig } from './usePanelTextConfig';
 import QuickSendList from './QuickSendList';
 import QuickSendText from './QuickSendText';
-import type { LineEnding, SendCommand } from '../../types';
+import type { LineEnding, RemoteRole, SendCommand, SerialPort } from '../../types';
+import { getPortCapabilities, isRemotePortId, normalizeRemoteRole } from '../../utils/portCapabilities';
 
 /** 发送成功的行内闪烁时长（与内联条共用"短促闪烁"反馈语言）。 */
 const FLASH_MS = 280;
@@ -132,6 +133,67 @@ const QuickSendPanel: React.FC = () => {
   const [lastSent, setLastSent] = useState<LastSentInfo | null>(null);
   const [text, setText] = useState('');
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAcks = useRef(new Map<string, (result: { ok: boolean; error?: string }) => void>());
+  const ackSupported = useRef(false);
+  useEffect(() => {
+    if (typeof popoutEventService.onSendCommandResult !== 'function') {
+      ackSupported.current = false;
+      return;
+    }
+    ackSupported.current = true;
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    void Promise.resolve(popoutEventService.onSendCommandResult(result => {
+      if (cancelled) return;
+      if (result.clientId && result.clientId !== editor.clientId) return;
+      const resolve = pendingAcks.current.get(result.requestId);
+      if (resolve) {
+        pendingAcks.current.delete(result.requestId);
+        resolve({ ok: result.ok, error: result.error });
+      }
+    })).then(unlisten => {
+      if (cancelled) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      cancelled = true;
+      stop?.();
+      for (const resolve of pendingAcks.current.values()) resolve({ ok: false });
+      pendingAcks.current.clear();
+    };
+  }, [editor.clientId]);
+  const emitWithAck = useCallback(
+    (payload: Parameters<typeof popoutEventService.emitSendCommand>[0]): Promise<{ ok: boolean; error?: string }> => {
+      const requestId = crypto.randomUUID();
+      return new Promise(resolve => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finish = (result: { ok: boolean; error?: string }) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          pendingAcks.current.delete(requestId);
+          resolve(result);
+        };
+        pendingAcks.current.set(requestId, finish);
+        try {
+          const emitted = popoutEventService.emitSendCommand({ ...payload, requestId, clientId: editor.clientId });
+          void Promise.resolve(emitted)
+            .then(() => {
+              if (!ackSupported.current) {
+                finish({ ok: true });
+                return;
+              }
+              timer = setTimeout(() => finish({ ok: false, error: 'quickSend.sendFailed' }), 10_000);
+            })
+            .catch(err => finish({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+        } catch (err) {
+          finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    },
+    [editor.clientId],
+  );
 
   const selectedSet = useMemo(
     () => sets.find((s) => s.id === selectedSetId) ?? sets[0] ?? null,
@@ -147,16 +209,47 @@ const QuickSendPanel: React.FC = () => {
 
   /** 实际发送目标：手动选择的端口优先，缺省跟随主窗活动标签。 */
   const effectivePortId = config.portId || activePortId;
-  const canSend = effectivePortId != null;
   const isConnected = effectivePortId != null && connectedPortIds.has(effectivePortId);
+  const selectedPort = effectivePortId ? ports.find(port => port.id === effectivePortId) : undefined;
+  const effectivePortModel: SerialPort | null = effectivePortId
+    ? selectedPort
+      ? {
+          id: selectedPort.id,
+          name: selectedPort.name,
+          type: (selectedPort.port_type === 'remote' || isRemotePortId(selectedPort.id) ? 'remote' : 'real'),
+          status: (selectedPort.remote_status === 'connected' || isConnected ? 'connected' : 'disconnected'),
+          isHidden: false,
+          remoteRole: normalizeRemoteRole(selectedPort.remote_role) as RemoteRole | undefined,
+          remoteAllowLoan: selectedPort.remote_allow_loan,
+          loan: selectedPort.loan,
+          toolRunning: selectedPort.tool_running,
+          pluginToolRunning: selectedPort.plugin_tool_running,
+        }
+      : {
+          id: effectivePortId,
+          name: effectivePortId,
+          type: isRemotePortId(effectivePortId) ? 'remote' : 'real',
+          status: isConnected ? 'connected' : 'disconnected',
+          isHidden: false,
+        }
+    : null;
+  const caps = getPortCapabilities(effectivePortModel);
+  const canSend = effectivePortId != null && caps.canWrite && !caps.isLoaned;
 
   /** Each intent carries an explicit target; a text sequence freezes it at start. */
   const emitSendIntent = useCallback(
     (content: string, isHex: boolean, lineEnding: LineEnding, portId = effectivePortId) => {
       if (!portId) return Promise.reject(new Error('No serial target selected'));
-      return popoutEventService.emitSendCommand({ content, isHex, lineEnding, portId });
+      return emitWithAck({ content, isHex, lineEnding, portId }).then(result => {
+        if (!result.ok) {
+          const msg = result.error && result.error !== 'quickSend.sendFailed'
+            ? result.error
+            : t('quickSend.sendFailed');
+          throw new Error(msg);
+        }
+      });
     },
-    [effectivePortId],
+    [effectivePortId, emitWithAck, t],
   );
 
   /** 行内闪烁反馈。 */
@@ -180,18 +273,14 @@ const QuickSendPanel: React.FC = () => {
       ) {
         return;
       }
-      void popoutEventService
-        .emitSendCommand({ kind: 'savedCommand', setId: selectedSet.id, command: cmd, portId: effectivePortId })
-        .catch((e) => console.debug('[QuickSendPanel] emitSendCommand failed:', e));
-      flashRow(cmd.id);
-      const label = commandDisplayLabel(cmd);
-      setLastSent((prev) =>
-        prev && prev.id === cmd.id
-          ? { id: cmd.id, label, count: prev.count + 1 }
-          : { id: cmd.id, label, count: 1 },
-      );
+      void emitWithAck({ kind: 'savedCommand', setId: selectedSet.id, command: cmd, portId: effectivePortId }).then(result => {
+        if (!result.ok) return;
+        flashRow(cmd.id);
+        const label = commandDisplayLabel(cmd);
+        setLastSent((prev) => prev && prev.id === cmd.id ? { id: cmd.id, label, count: prev.count + 1 } : { id: cmd.id, label, count: 1 });
+      });
     },
-    [effectivePortId, selectedSet, editor.ready, editor.saving, editor.pending, editor.dirtyIds, flashRow],
+    [effectivePortId, selectedSet, editor.ready, editor.saving, editor.pending, editor.dirtyIds, flashRow, emitWithAck],
   );
 
   const pluginSelected = selectedQuickSendView !== null;
@@ -428,6 +517,7 @@ const QuickSendPanel: React.FC = () => {
           error={editor.error}
           conflict={editor.conflict}
           canSend={canSend}
+          canControl={caps.canControl && !caps.isLoaned}
           onReplaceSets={editor.replaceSets}
           onSave={editor.save}
           onDiscard={editor.discard}
@@ -467,6 +557,8 @@ const QuickSendPanel: React.FC = () => {
                   {config.isHex ? 'HEX' : `STR · ${t(lineEndingLabelKey(config.lineEnding, 'sendSection'))}`}
                 </span>
               )}
+              {!canSend && caps.isLoaned && <span className="quicksend-target-meta">{t('operationPanel.loanedHint')}</span>}
+              {!canSend && caps.isRemote && !caps.canWrite && <span className="quicksend-target-meta">{t('operationPanel.remoteObserveHint')}</span>}
             </span>
           ) : (
             <span className="quicksend-target quicksend-target-muted">
