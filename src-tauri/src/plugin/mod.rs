@@ -1065,7 +1065,8 @@ pub const MAX_ZIP_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 // zip 2.x retries earlier footer signatures after malformed metadata. Its
 // indexing pass sees only our verified canonical footer; extraction then reads
-// the unchanged compressed snapshot. Masking is allocation-free per read.
+// the unchanged compressed snapshot. During indexing, each read scans a bounded
+// window (`out.len() + up to 6` boundary bytes) so split signatures are masked.
 struct ValidatedZipReader {
     file: std::fs::File,
     central_end: u64,

@@ -291,6 +291,12 @@ describe('saved command step intents', () => {
     });
     expect(setQuickSendPopoutActive).not.toHaveBeenCalled();
 
+    // Cleanup from active window B (e.g. instanceId/zoom change) hides slot without deactivating popout
+    await act(async () => {
+      onRect({ rect: { x: 0, y: 0, width: 0, height: 0, zoomPercent: 100 }, visible: false, clientId: 'win-B' });
+    });
+    expect(setQuickSendPopoutActive).not.toHaveBeenCalled();
+
     // Native window Destroyed event clears quickSendPopoutActive
     await act(async () => {
       onClosed();

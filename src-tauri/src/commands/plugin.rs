@@ -4768,7 +4768,7 @@ pub fn unbind_plugin_view_local_service(instance_id: String, service_id: String,
 }
 #[tauri::command]
 pub async fn stage_plugin_view_binary(request: tauri::ipc::Request<'_>, webview: tauri::Webview) -> Result<(), CommandError> {
-    let bytes = match request.body() { tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(), _ => return Err(CommandError::Other("?????????????????????".into())) };
+    let bytes = match request.body() { tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(), _ => return Err(CommandError::Other("视图高速二进制通道要求原始二进制请求体".into())) };
     let header = |name: &str| -> Result<String, CommandError> { request.headers().get(name).and_then(|v| v.to_str().ok()).filter(|v| v.is_ascii()).map(str::to_owned).ok_or_else(|| CommandError::Other(format!("invalid header: {name}"))) };
     let instance = header("x-hypercom-instance-id")?;
     let document = header("x-hypercom-document-id")?;

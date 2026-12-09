@@ -68,11 +68,15 @@ const PluginViewSurface: React.FC<Props> = ({ tab, hidden }) => {
     const observer = new ResizeObserver(update);
     observer.observe(element);
     window.addEventListener('resize', update);
+    window.addEventListener('focus', update);
     window.addEventListener('scroll', update, true);
+    document.addEventListener('visibilitychange', update);
     update();
     return () => {
       cancelAnimationFrame(frame); observer.disconnect();
-      window.removeEventListener('resize', update); window.removeEventListener('scroll', update, true);
+      window.removeEventListener('resize', update); window.removeEventListener('focus', update);
+      window.removeEventListener('scroll', update, true);
+      document.removeEventListener('visibilitychange', update);
       removeTabContentPlacement(tab.id);
       placePluginView(tab.id, { x: 0, y: 0, width: 0, height: 0, zoomPercent }, false);
     };

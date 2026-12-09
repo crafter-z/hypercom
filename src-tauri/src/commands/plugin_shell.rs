@@ -99,6 +99,19 @@ fn reject_link(path: &Path) -> Result<(), CommandError> {
     }
     Ok(())
 }
+fn os_path_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(any(windows, test))]
+    {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(local) = text.strip_prefix(r"\\?\") {
+            return local.to_string();
+        }
+    }
+    text.into_owned()
+}
 fn resolve_request_for_plugin(
     plugins_dir: &Path,
     plugin_id: &str,
@@ -137,14 +150,20 @@ fn resolve_request_for_plugin(
         if !target.is_file() {
             return Err(CommandError::Other("程序必须为文件".into()));
         }
-        resolved.program = target.to_string_lossy().into_owned();
+        resolved.program = os_path_string(&target);
     }
     let data = root.join("data");
     if request.cwd_scope == Some(PluginShellCwdScope::Data) {
         if data.symlink_metadata().is_ok() {
             reject_link(&data)?;
         } else {
-            std::fs::create_dir(&data).map_err(|e| CommandError::Io(e.to_string()))?;
+            match std::fs::create_dir(&data) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    reject_link(&data)?;
+                }
+                Err(error) => return Err(CommandError::Io(error.to_string())),
+            }
         }
     }
     if scoped_cwd {
@@ -160,16 +179,14 @@ fn resolve_request_for_plugin(
         if !target.is_dir() {
             return Err(CommandError::Other("cwd 必须为目录".into()));
         }
-        resolved.cwd = Some(target.to_string_lossy().into_owned());
+        resolved.cwd = Some(os_path_string(&target));
     }
-    resolved.env.insert(
-        "HYPERCOM_PLUGIN_DIR".into(),
-        root.to_string_lossy().into_owned(),
-    );
-    resolved.env.insert(
-        "HYPERCOM_PLUGIN_DATA_DIR".into(),
-        data.to_string_lossy().into_owned(),
-    );
+    resolved
+        .env
+        .insert("HYPERCOM_PLUGIN_DIR".into(), os_path_string(&root));
+    resolved
+        .env
+        .insert("HYPERCOM_PLUGIN_DATA_DIR".into(), os_path_string(&data));
     Ok(resolved)
 }
 
@@ -779,16 +796,21 @@ mod tests {
             ..raw
         };
         let resolved = resolve_request_for_plugin(&temp, "com.example.test", &request).unwrap();
-        assert_eq!(
-            Path::new(&resolved.program),
-            root.join("bin/tool").canonicalize().unwrap()
-        );
-        assert_eq!(
-            resolved.cwd.unwrap(),
-            root.join("data").canonicalize().unwrap().to_string_lossy()
-        );
-        assert!(resolved.env.contains_key("HYPERCOM_PLUGIN_DIR"));
-        assert!(resolved.env.contains_key("HYPERCOM_PLUGIN_DATA_DIR"));
+        let expected_program = os_path_string(&root.join("bin/tool").canonicalize().unwrap());
+        let expected_cwd = os_path_string(&root.join("data").canonicalize().unwrap());
+        assert_eq!(resolved.program, expected_program);
+        assert_eq!(resolved.cwd.as_deref(), Some(expected_cwd.as_str()));
+        let plugin_dir = resolved.env.get("HYPERCOM_PLUGIN_DIR").unwrap();
+        let plugin_data_dir = resolved.env.get("HYPERCOM_PLUGIN_DATA_DIR").unwrap();
+        #[cfg(windows)]
+        {
+            assert!(!resolved.program.starts_with(r"\\?\"));
+            assert!(!resolved.cwd.as_deref().unwrap().starts_with(r"\\?\"));
+            assert!(!plugin_dir.starts_with(r"\\?\"));
+            assert!(!plugin_data_dir.starts_with(r"\\?\"));
+        }
+        assert_eq!(os_path_string(Path::new(r"\\?\C:\plugins\demo")), r"C:\plugins\demo");
+        assert_eq!(os_path_string(Path::new(r"\\?\UNC\server\share\plugins")), r"\\server\share\plugins");
         for invalid in ["../tool", "/tool", "data/tool", "missing", "bin"] {
             request.program = invalid.into();
             assert!(resolve_request_for_plugin(&temp, "com.example.test", &request).is_err());

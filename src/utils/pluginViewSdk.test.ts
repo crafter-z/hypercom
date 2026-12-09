@@ -237,4 +237,22 @@ describe('native pull SDK', () => {
     expect(p.scope.fetch).not.toHaveBeenCalled();
     expect(p.sent).toContainEqual(expect.objectContaining({ type: 'binary-ack', ok: false }));
   });
+
+  it('buffers errors thrown before startDocument and reports them instead of ready', () => {
+    const sent: Wire[] = [];
+    const listeners = new Map<string, (event: unknown) => void>();
+    const scope = {
+      ipc: { postMessage: (encoded: string) => sent.push(JSON.parse(encoded) as Wire) },
+      document: { documentElement: { appendChild: vi.fn() }, createElement: () => ({ style: {}, setAttribute: vi.fn(), remove: vi.fn() }) },
+    } as unknown as Page;
+    const source = sdkSource
+      .replace('__HOST_TRUSTED_WEB__', 'false')
+      .replace('__HOST_HAS_WORKER__', 'false')
+      .replace('__HOST_VIEW_CONTEXT__', JSON.stringify({ viewInstanceId: 'view-early-err' }));
+    new Function('globalThis', 'addEventListener', source)(scope, (type: string, listener: (event: unknown) => void) => listeners.set(type, listener));
+    listeners.get('error')?.({ error: new Error('boot crash') });
+    expect(sent).toHaveLength(0);
+    scope.__hypercomViewDocumentStart('doc-early');
+    expect(sent).toEqual([expect.objectContaining({ type: 'error', documentId: 'doc-early', error: expect.stringContaining('boot crash') })]);
+  });
 });

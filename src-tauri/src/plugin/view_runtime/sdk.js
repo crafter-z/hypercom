@@ -24,6 +24,7 @@
     return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
   };
   let documentId = null;
+  let pendingError = null;
   const encoder = new TextEncoder();
   const encodeMessage = (value) => {
     const encoded = JSON.stringify(value);
@@ -32,7 +33,12 @@
   };
   const post = value => globalThis.ipc.postMessage(encodeMessage(value));
   const report = (error) => {
-    try { post({ type: 'error', documentId, error: String(error?.stack || error).slice(0, 2048) }); }
+    const message = String(error?.stack || error).slice(0, 2048);
+    if (documentId === null) {
+      if (pendingError === null) pendingError = message;
+      return;
+    }
+    try { post({ type: 'error', documentId, error: message }); }
     catch { /* Native channel may already be retired. */ }
   };
   const stateCallbacks = new Set();
@@ -530,6 +536,13 @@
       throw new Error('View document already started');
     }
     documentId = id;
+    if (pendingError !== null) {
+      const message = pendingError;
+      pendingError = null;
+      try { post({ type: 'error', documentId, error: message }); }
+      catch { /* Native channel may already be retired. */ }
+      return;
+    }
     post({ type: 'ready', documentId });
     timeline?.announce();
   };

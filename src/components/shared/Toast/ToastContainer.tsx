@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { useToastStore } from '../../../stores/useToastStore';
 import Toast from './Toast';
 import { usePluginViewOverlay } from '../usePluginViewOverlay';
@@ -17,11 +17,17 @@ import { usePluginViewOverlay } from '../usePluginViewOverlay';
  */
 const ToastContainer: React.FC = () => {
   const toasts = useToastStore((s) => s.toasts);
-  const overlayReady = usePluginViewOverlay(toasts.length > 0);
-  if (toasts.length > 0 && !overlayReady) return null;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const overlayReady = usePluginViewOverlay(toasts.length > 0, containerRef);
+  if (toasts.length === 0) return null;
 
   return (
-    <div className="toast-container" aria-live="polite">
+    <div
+      ref={containerRef}
+      className="toast-container"
+      style={{ visibility: overlayReady ? 'visible' : 'hidden' }}
+      aria-live="polite"
+    >
       {toasts.map((toast) => (
         <Toast key={toast.id} toast={toast} />
       ))}

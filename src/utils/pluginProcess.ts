@@ -47,6 +47,7 @@ export class PluginProcessContext {
   private session: PluginProcessSession | null = null;
   private opening: Promise<PluginProcessSession> | null = null;
   private readonly tasks = new Map<string, 'active' | 'releasing'>();
+  private readonly stdinLanes = new Map<string, Promise<void>>();
 
   constructor(private readonly pluginId: string, private readonly installGeneration: string) {}
 
@@ -91,6 +92,7 @@ export class PluginProcessContext {
         // a future explicit start may lazily obtain a new session.
         this.session = null;
         this.tasks.clear();
+        this.stdinLanes.clear();
       }
       throw error;
     }
@@ -120,6 +122,19 @@ export class PluginProcessContext {
     return { taskId };
   }
 
+  private enqueueStdin(taskId: string, operation: () => Promise<void>): Promise<void> {
+    const previous = this.stdinLanes.get(taskId) ?? Promise.resolve();
+    const run = previous.catch(() => {}).then(operation);
+    const settled = run.catch(() => {});
+    this.stdinLanes.set(taskId, settled);
+    void settled.then(() => {
+      if (this.stdinLanes.get(taskId) === settled) {
+        this.stdinLanes.delete(taskId);
+      }
+    });
+    return run;
+  }
+
   async taskOperation(op: Exclude<PluginProcessOp, 'shell.start'>, taskId: string, options: { stream?: PluginProcessStream; wait?: boolean; bytes?: Uint8Array }, beforeSend?: () => void): Promise<unknown> {
     this.check(beforeSend);
     const session = this.session;
@@ -132,17 +147,26 @@ export class PluginProcessContext {
         if (this.session === session) this.tasks.set(taskId, 'active');
         throw error;
       }
-      if (this.session === session) this.tasks.delete(taskId);
+      if (this.session === session) {
+        this.tasks.delete(taskId);
+        this.stdinLanes.delete(taskId);
+      }
       this.checkSession(session, beforeSend);
       return;
     }
-    const result = await this.request<unknown>(session, () => {
-      if (op === 'shell.writeStdin') return pluginProcessService.writeStdin(task, options.bytes!);
-      if (op === 'shell.closeStdin') return pluginProcessService.closeStdin(task);
-      if (op === 'shell.read') return pluginProcessService.read(task, options.stream!);
-      if (op === 'shell.status') return pluginProcessService.status(task, options.wait === true);
-      return pluginProcessService.cancel(task);
-    });
+    const result = await (op === 'shell.writeStdin' || op === 'shell.closeStdin'
+      ? this.enqueueStdin(taskId, async () => {
+        this.checkSession(session, beforeSend);
+        if (this.tasks.get(taskId) !== 'active') throw new Error('shell 流任务已失效');
+        await this.request(session, () => (op === 'shell.writeStdin'
+          ? pluginProcessService.writeStdin(task, options.bytes!)
+          : pluginProcessService.closeStdin(task)));
+      })
+      : this.request<unknown>(session, () => {
+        if (op === 'shell.read') return pluginProcessService.read(task, options.stream!);
+        if (op === 'shell.status') return pluginProcessService.status(task, options.wait === true);
+        return pluginProcessService.cancel(task);
+      }));
     this.checkSession(session, beforeSend);
     if (this.tasks.get(taskId) !== 'active') throw new Error('shell 流任务已失效');
     return result;
@@ -154,6 +178,7 @@ export class PluginProcessContext {
     const session = this.session;
     this.session = null;
     this.tasks.clear();
+    this.stdinLanes.clear();
     if (session) void pluginProcessService.closeSession(session).catch(() => {});
     // A still-opening session is reclaimed by its own completion handler.
   }

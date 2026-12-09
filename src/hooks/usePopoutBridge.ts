@@ -402,11 +402,12 @@ export function usePopoutBridge() {
           if (cancelled) return;
           if (clientId && quickSendClientId.current && clientId !== quickSendClientId.current && !visible && rect.width === 0 && rect.height === 0) return;
           if (clientId) quickSendClientId.current = clientId;
-          const active = visible || rect.width > 0 || rect.height > 0;
-          setQuickSendPopoutActive(active);
-          if (active) {
-            placeQuickSendPluginView(rect, visible, occlusions);
+          // Zero-rect cleanup from QuickSendPluginHost (e.g. instanceId/zoom change or
+          // switching to built-in deck) hides the slot without destroying the popout window flag.
+          if (visible || rect.width > 0 || rect.height > 0) {
+            setQuickSendPopoutActive(true);
           }
+          placeQuickSendPluginView(rect, visible, occlusions);
         }),
       )
         .then((u) => {

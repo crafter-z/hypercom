@@ -4,7 +4,8 @@ import type { PluginViewportRect } from '../types/pluginViews';
 type OverlayRect = PluginViewportRect;
 const cutouts = new Map<object, OverlayRect>();
 
-const overlaySelector = '.modal-overlay, .context-menu:not([data-plugin-view-cutout]), .notify-panel, .tab-drag-overlay, .toast';
+const overlaySelector = '.modal-overlay, .context-menu:not([data-plugin-view-cutout]), .notify-panel, .tab-drag-overlay';
+const resizeHandleSelector = '.pane-resize-handle, .operation-panel-resize-handle, .sidebar-resize-handle, .right-dock-resize-handle';
 let activeGuards = 0;
 let overlayCount = 0;
 let dragActive = false;
@@ -67,26 +68,52 @@ export function startPluginViewOverlayGuard(): () => void {
     if (event.button !== 0) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest('.pane-resize-handle, .operation-panel-resize-handle, .sidebar-resize-handle, .right-dock-resize-handle, .tab-item')) {
+    const handle = target.closest(resizeHandleSelector);
+    if (handle) {
+      try {
+        (handle as Element & { setPointerCapture?: (pointerId: number) => void }).setPointerCapture?.(event.pointerId);
+      } catch {
+        // Synthetic events or unattached elements may not support pointer capture.
+      }
       dragActive = true; updateObservedOverlay();
     }
   };
-  const up = () => { dragActive = false; updateObservedOverlay(); };
+  const up = () => {
+    if (!dragActive) return;
+    dragActive = false; updateObservedOverlay();
+  };
+  const move = (event: PointerEvent | MouseEvent) => {
+    if (dragActive && (event.buttons & 1) === 0) {
+      dragActive = false; updateObservedOverlay();
+    }
+  };
   const visibility = () => {
     if (document.hidden) dragActive = false;
+    updateObservedOverlay();
+  };
+  const focus = () => {
+    if (dragActive) dragActive = false;
     updateObservedOverlay();
   };
   document.addEventListener('pointerdown', down, true);
   document.addEventListener('pointerup', up, true);
   document.addEventListener('pointercancel', up, true);
+  document.addEventListener('lostpointercapture', up, true);
+  document.addEventListener('pointermove', move, true);
+  document.addEventListener('mousemove', move, true);
   window.addEventListener('blur', up);
+  window.addEventListener('focus', focus);
   document.addEventListener('visibilitychange', visibility);
   refresh();
   const lifetime = ++sequence;
   return () => {
     observer.disconnect(); document.removeEventListener('pointerdown', down, true);
     document.removeEventListener('pointerup', up, true); document.removeEventListener('pointercancel', up, true);
+    document.removeEventListener('lostpointercapture', up, true);
+    document.removeEventListener('pointermove', move, true);
+    document.removeEventListener('mousemove', move, true);
     window.removeEventListener('blur', up);
+    window.removeEventListener('focus', focus);
     document.removeEventListener('visibilitychange', visibility);
     if (sequence === lifetime) { overlayCount = 0; dragActive = false; observedLayout = ''; }
   };

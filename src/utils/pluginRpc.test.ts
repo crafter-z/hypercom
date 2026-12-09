@@ -200,6 +200,13 @@ describe('权限过滤矩阵（调用时校验，评审 v2 P7）', () => {
     expect(checkOpAllowed('ui.statusBar.set', [])).toBeNull();
     expect(checkOpAllowed('ui.statusBar.remove', [])).toBeNull();
   });
+
+  it('requires both ui:view and shell:execute for view.bindLocalService with readable error text', () => {
+    expect(checkOpAllowed('view.bindLocalService', [])).toContain('ui:view');
+    expect(checkOpAllowed('view.bindLocalService', ['shell:execute'])).toContain('ui:view');
+    expect(checkOpAllowed('view.bindLocalService', ['ui:view'])).toBe('插件未授予 shell:execute 权限');
+    expect(checkOpAllowed('view.bindLocalService', ['ui:view', 'shell:execute'])).toBeNull();
+  });
 });
 
 describe('serial.send per-port 作用域（评审 v2 P10 / 复审补强）', () => {

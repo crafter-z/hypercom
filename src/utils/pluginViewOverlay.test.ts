@@ -115,4 +115,41 @@ describe('overlay suppression rejection consumers', () => {
       expect(suppress).toHaveBeenLastCalledWith(false, []);
     } finally { stop(); }
   });
+
+  it('clears active drag suppression on buttonless pointermove/mousemove, lostpointercapture, or focus', async () => {
+    const { startPluginViewOverlayGuard } = await import('./pluginViewOverlay');
+    const stop = startPluginViewOverlayGuard();
+    try {
+      const capture = vi.fn();
+      const target = Object.assign(new FakeElement(), {
+        closest: () => Object.assign(new FakeElement(), { setPointerCapture: capture }),
+      });
+      const pointerdown = listeners.get('pointerdown')! as (event: PointerEvent) => void;
+      const pointermove = listeners.get('pointermove')! as (event: PointerEvent) => void;
+      const lostcapture = listeners.get('lostpointercapture')!;
+
+      pointerdown({ button: 0, pointerId: 7, target } as unknown as PointerEvent);
+      await settle();
+      expect(capture).toHaveBeenCalledWith(7);
+      expect(suppress).toHaveBeenLastCalledWith(true, []);
+
+      pointermove({ buttons: 0 } as unknown as PointerEvent);
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(false, []);
+
+      pointerdown({ button: 0, pointerId: 8, target } as unknown as PointerEvent);
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(true, []);
+      lostcapture();
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(false, []);
+
+      pointerdown({ button: 0, pointerId: 9, target } as unknown as PointerEvent);
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(true, []);
+      windowListeners.get('focus')!();
+      await settle();
+      expect(suppress).toHaveBeenLastCalledWith(false, []);
+    } finally { stop(); }
+  });
 });

@@ -304,7 +304,7 @@ export async function executeHostApi(
     }
     case 'view.bindLocalService':
     case 'view.unbindLocalService':
-      return executePluginViewApi(pluginId, op, args, manifest);
+      return executePluginViewApi(pluginId, op, args, manifest, beforeSend);
     case 'view.publish':
     case 'view.sendBinary':
     case 'view.pickClientArtifact': {

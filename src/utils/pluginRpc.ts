@@ -185,10 +185,10 @@ export function checkOpAllowed(op: string, grantedPermissions: string[], args?: 
     }
     return `插件未授予 fs:open-dir、fs:write-dir 或 fs:export-dir 权限（当前授予: ${grantedPermissions.join(', ') || '无'}）`;
   }
-  if (op === 'view.bindLocalService' && !grantedPermissions.includes('shell:execute')) return '????? shell:execute ??';
   const required = OP_PERMISSIONS[op];
   if (required === null) return null;
   if (!grantedPermissions.includes(required)) return `插件未授予 ${required} 权限（当前授予: ${grantedPermissions.join(', ') || '无'}）`;
+  if (op === 'view.bindLocalService' && !grantedPermissions.includes('shell:execute')) return '插件未授予 shell:execute 权限';
   if (op === 'serial.beginSend' && args && typeof args === 'object' && 'kind' in args && args.kind === 'file'
     && !grantedPermissions.includes('fs:open')) return '插件未授予 fs:open 权限';
   return null;

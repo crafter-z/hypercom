@@ -63,13 +63,17 @@ const PluginRightDock: React.FC<PluginRightDockProps> = ({
     const observer = new ResizeObserver(update);
     observer.observe(element);
     window.addEventListener('resize', update);
+    window.addEventListener('focus', update);
     window.addEventListener('scroll', update, true);
+    document.addEventListener('visibilitychange', update);
     update();
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener('resize', update);
+      window.removeEventListener('focus', update);
       window.removeEventListener('scroll', update, true);
+      document.removeEventListener('visibilitychange', update);
       onPlaceRef.current({ x: 0, y: 0, width: 0, height: 0, zoomPercent }, false);
     };
   }, [

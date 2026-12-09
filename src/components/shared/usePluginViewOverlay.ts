@@ -18,7 +18,9 @@ export function usePluginViewOverlay(open = true, overlayRef?: RefObject<HTMLEle
       return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
     };
     // Cutout callers mount an invisible, measurable panel before this effect.
-    const guard = acquirePluginViewOverlay(element ? measure() : undefined);
+    const initialRect = element ? measure() : undefined;
+    if (initialRect) lastRect = JSON.stringify(initialRect);
+    const guard = acquirePluginViewOverlay(initialRect);
     const wait = (pending: Promise<void>) => {
       const current = ++revision;
       setReady(false);

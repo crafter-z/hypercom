@@ -928,9 +928,10 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "tray.show" => {
                         if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
                             let _ = window.unminimize();
+                            let _ = window.show();
                             let _ = window.set_focus();
+                            plugin::view_runtime::sync_host_window(app, "main");
                         }
                     }
                     "tray.quit" => request_editor_close(app, true),
@@ -947,9 +948,10 @@ pub fn run() {
                     {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
                             let _ = window.unminimize();
+                            let _ = window.show();
                             let _ = window.set_focus();
+                            plugin::view_runtime::sync_host_window(app, "main");
                         }
                     }
                 });
@@ -968,6 +970,15 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             let label = window.label();
+
+            if matches!(label, "main" | "quick-send")
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)
+                )
+            {
+                plugin::view_runtime::sync_host_window(window.app_handle(), label);
+            }
 
             // The frontend must approve save/discard before hiding or exiting.
             // Popout windows use their own close-requested editor guard.

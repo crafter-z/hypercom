@@ -1419,13 +1419,21 @@ export async function executePluginViewApi(pluginId: string, op: string, args: u
     if (!record.usesWorker || record.remote) throw new Error('local service requires a local Worker view');
     const serviceId = requireString(object, 'serviceId', 64);
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(serviceId)) throw new Error('invalid service id');
-    if (op === 'view.unbindLocalService') { await pluginViewService.unbindLocalService(record.binding.viewInstanceId, serviceId); return null; }
+    if (op === 'view.unbindLocalService') {
+      beforeSend?.();
+      await pluginViewService.unbindLocalService(record.binding.viewInstanceId, serviceId);
+      beforeSend?.();
+      return null;
+    }
     if (!useAppStore.getState().config.pluginConfigs.find(entry => entry.id === pluginId)?.grantedPermissions.includes('shell:execute')) throw new Error('shell:execute required');
     const { port, token, allowedMethods } = object;
     if (typeof port !== 'number' || !Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error('invalid service port');
     if (token !== undefined && (typeof token !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(token))) throw new Error('invalid service token');
     if (allowedMethods !== undefined && (!Array.isArray(allowedMethods) || !allowedMethods.length || allowedMethods.some(method => typeof method !== 'string' || !['GET','POST','PUT','DELETE','HEAD','PATCH'].includes(method)))) throw new Error('invalid service methods');
-    await pluginViewService.bindLocalService(record.binding.viewInstanceId, { serviceId, port, token: token as string | undefined, allowedMethods: allowedMethods as string[] | undefined }); return null;
+    beforeSend?.();
+    await pluginViewService.bindLocalService(record.binding.viewInstanceId, { serviceId, port, token: token as string | undefined, allowedMethods: allowedMethods as string[] | undefined });
+    beforeSend?.();
+    return null;
   }
   if (op === 'view.sendBinary') {
     if (!record.usesWorker) throw new Error('plugin view has no Worker binary peer');
@@ -1519,6 +1527,7 @@ async function handleNative(message: PluginNativeMessage): Promise<void> {
       if (record.retained) record.latest = record.retained;
       updateReadyState(record);
       await place(record);
+      await sendEnvironment(record);
       flush(record);
       record.binarySender?.pump();
       if (record.remote && record.remote.pendingBinaryChunks.length > 0) {

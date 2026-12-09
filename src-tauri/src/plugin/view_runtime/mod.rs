@@ -967,11 +967,24 @@ pub async fn send(
     {
         return Err(error("视图快照超过 256 KiB"));
     }
+    dispatch_to_document(source.app_handle(), session, id, document_id, &serialized).await
+}
+
+fn format_dispatch_script(serialized: &str) -> Result<String, CommandError> {
     // JSON is embedded as a string literal, never as plugin-provided JavaScript source.
-    let literal = serde_json::to_string(&serialized).map_err(|e| error(e.to_string()))?;
-    let app = source.app_handle().clone();
-    let sent_document = document_id.clone();
-    on_ui(&app, move || {
+    let literal = serde_json::to_string(serialized).map_err(|e| error(e.to_string()))?;
+    Ok(format!("globalThis.__hypercomViewDispatch(JSON.parse({literal}));"))
+}
+
+async fn dispatch_to_document(
+    app: &tauri::AppHandle,
+    session: Arc<Session>,
+    id: String,
+    sent_document: String,
+    serialized: &str,
+) -> Result<(), CommandError> {
+    let script = format_dispatch_script(serialized)?;
+    on_ui(app, move || {
         // Navigation may have started between validation and this dispatch;
         // never execute a stale document's message in its replacement.
         if !session.alive.load(Ordering::Acquire) {
@@ -982,14 +995,11 @@ pub async fn send(
         }
         #[cfg(windows)]
         {
-            windows::send(
-                &id,
-                &format!("globalThis.__hypercomViewDispatch(JSON.parse({literal}));"),
-            )
+            windows::send(&id, &script)
         }
         #[cfg(not(windows))]
         {
-            let _ = (id, literal);
+            let _ = (id, script);
             Err("不支持原生隔离视图".into())
         }
     })
@@ -1023,6 +1033,22 @@ fn retire_registry(id: Option<&str>, plugin: Option<&str>) -> Vec<String> {
         id.is_none_or(|id| id == session.binding.view_instance_id)
             && plugin.is_none_or(|plugin| !session.projected && plugin == session.binding.plugin_id)
     })
+}
+pub fn sync_host_window(app: &tauri::AppHandle, window_label: &str) {
+    if !matches!(window_label, "main" | "quick-send") {
+        return;
+    }
+    let handle = app.clone();
+    let label = window_label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(windows)]
+        if let Some(webview_window) = handle.get_webview_window(&label) {
+            let window = webview_window.as_ref().window();
+            windows::reapply_window(&window);
+        }
+        #[cfg(not(windows))]
+        let _ = (handle, label);
+    });
 }
 pub fn retire_host_window(app: &tauri::AppHandle, window_label: &str) {
     let ids =
@@ -2183,16 +2209,14 @@ pub async fn stage_binary(
         .stage(transfer_id.clone(), document_id.clone(), bytes)
         .map_err(error)?;
     let serialized = serde_json::json!({"type":"binary-ready", "documentId":document_id,"transferId":transfer_id,"transferType":transfer_type,"byteLength":byte_length}).to_string();
-    #[cfg(windows)]
-    let result = on_ui(source.app_handle(), move || {
-        windows::send(&instance_id, &serialized)
-    })
+    let result = dispatch_to_document(
+        source.app_handle(),
+        Arc::clone(&session),
+        instance_id,
+        document_id,
+        &serialized,
+    )
     .await;
-    #[cfg(not(windows))]
-    let result = {
-        let _ = (instance_id, serialized);
-        Err(error("native views require Windows"))
-    };
     if result.is_err() {
         session.fast_binary.remove(&transfer_id);
     }
@@ -2246,5 +2270,28 @@ mod fast_channel_tests {
             .is_err());
         store.clear();
         assert!(store.take("0", None).is_none());
+    }
+    #[test]
+    fn dispatch_script_wraps_binary_ready_json_as_string_literal() {
+        let serialized = serde_json::json!({
+            "type": "binary-ready",
+            "documentId": "doc-1",
+            "transferId": "transfer-1",
+            "transferType": "application/octet-stream",
+            "byteLength": 42,
+        })
+        .to_string();
+        let script = format_dispatch_script(&serialized).unwrap();
+        assert!(script.starts_with("globalThis.__hypercomViewDispatch(JSON.parse(\""));
+        assert!(script.ends_with("\"));"));
+        let literal =
+            &script["globalThis.__hypercomViewDispatch(JSON.parse(".len()..script.len() - 3];
+        let inner: String = serde_json::from_str(literal).unwrap();
+        let parsed: Value = serde_json::from_str(&inner).unwrap();
+        assert_eq!(parsed["type"], "binary-ready");
+        assert_eq!(parsed["documentId"], "doc-1");
+        assert_eq!(parsed["transferId"], "transfer-1");
+        assert_eq!(parsed["transferType"], "application/octet-stream");
+        assert_eq!(parsed["byteLength"], 42);
     }
 }

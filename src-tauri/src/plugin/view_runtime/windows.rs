@@ -14,7 +14,7 @@ use webview2_com::{
     StateChangedEventHandler,
 };
 use tauri_plugin_shell::ShellExt;
-use windows::{core::{w, Error, HSTRING, Interface, PCWSTR, PWSTR}, Win32::{Foundation::HWND, Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, RGN_ERROR, SetWindowRgn}, System::Com::CoTaskMemFree, UI::{Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS}}}};
+use windows::{core::{w, Error, HSTRING, Interface, PCWSTR, PWSTR}, Win32::{Foundation::HWND, Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, RGN_ERROR, SetWindowRgn}, System::Com::CoTaskMemFree, UI::{Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS}}}};
 use wry::{raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle}, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use super::{resources::{Resource, ResourceContents}, OcclusionRect, Rect, Session};
 #[path = "resource_response.rs"]
@@ -76,6 +76,12 @@ impl HasWindowHandle for ViewParent {
 impl Drop for ViewParent {
     fn drop(&mut self) { let _ = unsafe { DestroyWindow(self.0) }; }
 }
+#[derive(Clone)]
+struct SavedLayout {
+    rect: Rect,
+    occlusions: Option<Vec<OcclusionRect>>,
+    visible: bool,
+}
 struct Control {
     webview: WebView,
     // Field order keeps the private parent alive until Wry has been dropped.
@@ -87,6 +93,7 @@ struct Control {
     pending_downloads: Rc<RefCell<HashMap<String, PendingDownload>>>,
     session: Arc<Session>,
     revision: Option<u64>,
+    last_layout: Option<SavedLayout>,
 }
 impl Drop for Control {
     fn drop(&mut self) {
@@ -524,7 +531,7 @@ pub fn create(window: &tauri::Window, session: Arc<Session>, declaration: crate:
         cdp(&core, "Network.enable", "{}")?;
         cdp(&core, "Network.setBlockedURLs", "{\"urls\":[\"http://*\",\"ws://*\",\"wss://*\",\"file://*\",\"ftp://*\",\"tauri://*\",\"ipc://*\",\"asset://*\"]}")?;
     }
-    let control = Control { webview, parent, _context: context, _directory: directory_guard, profile_directory, downloads, pending_downloads, session: session.clone(), revision: None };
+    let control = Control { webview, parent, _context: context, _directory: directory_guard, profile_directory, downloads, pending_downloads, session: session.clone(), revision: None, last_layout: None };
     if !session.alive.load(Ordering::Acquire) { return Err("视图创建期间已退休".into()); }
     unsafe { core.Navigate(&HSTRING::from(shell_url)).map_err(|e| e.to_string())?; }
     CONTROLS.with(|controls| { controls.borrow_mut().insert(session.binding.view_instance_id.clone(), control); });
@@ -634,7 +641,7 @@ fn ensure_sibling_clipsiblings(host: HWND, own_child: HWND) {
                 let clip_bit = WS_CLIPSIBLINGS.0 as i32;
                 if (style & child_bit) != 0 && (style & clip_bit) == 0 {
                     SetWindowLongW(hwnd, GWL_STYLE, style | clip_bit);
-                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 }
             }
             child = GetWindow(hwnd, GW_HWNDNEXT).ok();
@@ -700,14 +707,39 @@ fn apply_control_layout(
         size: wry::dpi::PhysicalSize::new(target.width as u32, target.height as u32).into(),
     }).map_err(|e| e.to_string())?;
     sync_child_bounds(parent.0, target.width, target.height);
-    unsafe { webview.controller().NotifyParentWindowPositionChanged() }.map_err(|e| e.to_string())?;
     webview.zoom(target.zoom_percent / 100.0).map_err(|e| e.to_string())?;
     apply_occlusions(parent.0, occlusions, factor, target.origin_x, target.origin_y, target.width, target.height)?;
     // ViewParent must become visible before WebView2 SetIsVisible(true), otherwise
     // IsWindowVisible(webview_hwnd) is still false when the compositor resumes presentation.
     parent.set_visible(true);
     webview.set_visible(true).map_err(|e| e.to_string())?;
+    // Notify after both parent HWND and controller are visible so WebView2 wakes
+    // its compositor even when bounds stayed identical across hide/restore.
+    unsafe { webview.controller().NotifyParentWindowPositionChanged() }.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn apply_saved_layout(window: &tauri::Window, control: &Control, layout: &SavedLayout) -> Result<(), String> {
+    let host = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
+    let dpi = window.scale_factor().map_err(|e| e.to_string())?;
+    let size = window.inner_size().map_err(|e| e.to_string())?;
+    let factor = dpi * layout.rect.zoom_percent / 100.0;
+    let left = (layout.rect.x * factor).clamp(0.0, size.width as f64);
+    let top = (layout.rect.y * factor).clamp(0.0, size.height as f64);
+    let right = ((layout.rect.x + layout.rect.width) * factor).clamp(left, size.width as f64);
+    let bottom = ((layout.rect.y + layout.rect.height) * factor).clamp(top, size.height as f64);
+    let width = (right - left).round() as i32;
+    let height = (bottom - top).round() as i32;
+    let origin_x = left.round() as i32;
+    let origin_y = top.round() as i32;
+    let host_visible = layout.visible && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+    apply_control_layout(
+        &control.parent,
+        &control.webview,
+        LayoutTarget { host, origin_x, origin_y, width, height, zoom_percent: layout.rect.zoom_percent, visible: host_visible },
+        layout.occlusions.as_deref(),
+        factor,
+    )
 }
 
 pub fn update(window: &tauri::Window, id: &str, rect: Rect, occlusions: Option<Vec<OcclusionRect>>, visible: bool, revision: u64) -> Result<(), String> {
@@ -717,27 +749,26 @@ pub fn update(window: &tauri::Window, id: &str, rect: Rect, occlusions: Option<V
         if !control.session.alive.load(Ordering::Acquire) { return Err("视图已退休".into()); }
         if control.revision.is_some_and(|last| revision <= last) { return Ok(()); }
         control.revision = Some(revision);
-        let host = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
-        let dpi = window.scale_factor().map_err(|e| e.to_string())?;
-        let size = window.inner_size().map_err(|e| e.to_string())?;
-        let factor = dpi * rect.zoom_percent / 100.0;
-        let left = (rect.x * factor).clamp(0.0, size.width as f64);
-        let top = (rect.y * factor).clamp(0.0, size.height as f64);
-        let right = ((rect.x + rect.width) * factor).clamp(left, size.width as f64);
-        let bottom = ((rect.y + rect.height) * factor).clamp(top, size.height as f64);
-        let width = (right - left).round() as i32;
-        let height = (bottom - top).round() as i32;
-        let origin_x = left.round() as i32;
-        let origin_y = top.round() as i32;
-        let host_visible = visible && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
-        apply_control_layout(
-            &control.parent,
-            &control.webview,
-            LayoutTarget { host, origin_x, origin_y, width, height, zoom_percent: rect.zoom_percent, visible: host_visible },
-            occlusions.as_deref(),
-            factor,
-        )
+        let saved = SavedLayout { rect, occlusions, visible };
+        let result = apply_saved_layout(window, control, &saved);
+        control.last_layout = Some(saved);
+        result
     })
+}
+
+pub fn reapply_window(window: &tauri::Window) {
+    let label = window.label();
+    CONTROLS.with(|controls| {
+        let controls = controls.borrow();
+        for control in controls.values() {
+            if !control.session.alive.load(Ordering::Acquire) { continue; }
+            let target_label = control.session.binding.host_window.as_deref().unwrap_or("main");
+            if target_label != label { continue; }
+            if let Some(layout) = control.last_layout.as_ref() {
+                let _ = apply_saved_layout(window, control, layout);
+            }
+        }
+    });
 }
 pub fn send(id: &str, source: &str) -> Result<(), String> {
     CONTROLS.with(|controls| {

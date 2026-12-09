@@ -156,3 +156,52 @@ it('routes interactive stdin and rejects conflicting input', async () => {
   await expect(executePluginProcessApi(context, 'shell.start', { request: { ...request, stdin: '' }, options: { stdin: 'pipe' } })).rejects.toThrow();
   context.stop();
 });
+
+it('serializes concurrent unawaited writeStdin and closeStdin per task in call order', async () => {
+  const context = makeContext();
+  await executePluginProcessApi(context, 'shell.start', { request, options: { stdin: 'pipe' } });
+  const events: string[] = [];
+  const firstWrite = deferred<void>();
+  const secondWrite = deferred<void>();
+  const closeCall = deferred<void>();
+  const firstPayload = new Uint8Array(70 * 1024).fill(0x41);
+  const secondPayload = new Uint8Array([0x42, 0x43]);
+  service.writeStdin
+    .mockImplementationOnce(async () => {
+      events.push('write1:start');
+      await firstWrite.promise;
+      events.push('write1:end');
+    })
+    .mockImplementationOnce(async () => {
+      events.push('write2:start');
+      await secondWrite.promise;
+      events.push('write2:end');
+    });
+  service.closeStdin.mockImplementationOnce(async () => {
+    events.push('close:start');
+    await closeCall.promise;
+    events.push('close:end');
+  });
+
+  const p1 = executePluginProcessApi(context, 'shell.writeStdin', { taskId, data: firstPayload });
+  const p2 = executePluginProcessApi(context, 'shell.writeStdin', { taskId, data: secondPayload });
+  const p3 = executePluginProcessApi(context, 'shell.closeStdin', { taskId });
+
+  await vi.waitFor(() => expect(events).toEqual(['write1:start']));
+  expect(service.writeStdin).toHaveBeenCalledTimes(1);
+  expect(service.closeStdin).not.toHaveBeenCalled();
+
+  firstWrite.resolve();
+  await vi.waitFor(() => expect(events).toEqual(['write1:start', 'write1:end', 'write2:start']));
+  expect(service.writeStdin).toHaveBeenCalledTimes(2);
+  expect(service.closeStdin).not.toHaveBeenCalled();
+
+  secondWrite.resolve();
+  await vi.waitFor(() => expect(events).toEqual(['write1:start', 'write1:end', 'write2:start', 'write2:end', 'close:start']));
+  expect(service.closeStdin).toHaveBeenCalledTimes(1);
+
+  closeCall.resolve();
+  await Promise.all([p1, p2, p3]);
+  expect(events).toEqual(['write1:start', 'write1:end', 'write2:start', 'write2:end', 'close:start', 'close:end']);
+  context.stop();
+});

@@ -1128,4 +1128,46 @@ describe('remembered plugin pages survive a plugin reinstall', () => {
       expect(vi.mocked(pluginViewService.destroy)).toHaveBeenCalledWith(instanceId);
     } finally { stop(); }
   });
+
+  it('pushes updated environment after init settles when visibility changed in flight', async () => {
+    armNative([installed('install-a')], [entry('install-a')]);
+    const tabId = useAppStore.getState().addPluginTab({
+      kind: 'plugin', title: 'Tool', pluginId: plugin.id, installGeneration: 'install-a',
+      viewId: 'tool', boundPortId: null, instanceKey: 'env-in-flight-test', restoreOnStartup: true,
+    });
+    let nativeMessage!: (message: PluginNativeMessage) => void;
+    vi.mocked(pluginViewService.onMessage).mockImplementationOnce(async callback => { nativeMessage = callback; return () => {}; });
+    const stop = startPluginViewRuntime();
+    try {
+      await settle(60);
+      const instanceId = getPluginViewState(tabId).instanceId!;
+      markPluginViewWorkerReady(plugin.id, instanceId);
+      await settle(60);
+
+      let resolveInit!: () => void;
+      const initPending = new Promise<void>(done => { resolveInit = done; });
+      const envMessages: Array<Record<string, unknown>> = [];
+      vi.mocked(pluginViewService.send).mockImplementation(async (_id, message) => {
+        const parsed = (typeof message === 'string' ? JSON.parse(message) : message) as Record<string, unknown>;
+        if (parsed.type === 'init') await initPending;
+        if (parsed.type === 'environment') envMessages.push(parsed);
+      });
+
+      nativeMessage({ type: 'document', instanceId, documentId: 'doc-env' });
+      nativeMessage({ type: 'ready', instanceId, documentId: 'doc-env' });
+      await settle(20);
+      // Visibility changes while `init` is still awaiting send completion.
+      placePluginView(tabId, { x: 0, y: 0, width: 640, height: 480, zoomPercent: 100 }, true);
+      await settle(20);
+      expect(envMessages).toHaveLength(0);
+
+      resolveInit();
+      await settle(60);
+      expect(envMessages).toContainEqual(expect.objectContaining({
+        type: 'environment',
+        documentId: 'doc-env',
+        environment: expect.objectContaining({ visible: true }),
+      }));
+    } finally { stop(); }
+  });
 });
