@@ -213,6 +213,7 @@ pub const MAX_FAST_BINARY_SESSION_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_FAST_BINARY_ENTRIES: usize = 8;
 const FAST_BINARY_TTL: Duration = Duration::from_secs(60);
 struct StagedBinary {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     document_id: String,
     bytes: Vec<u8>,
     expires_at: Instant,
@@ -248,6 +249,7 @@ impl FastBinaryStore {
         );
         Ok(())
     }
+    #[cfg(any(windows, test))]
     pub fn take(&self, transfer_id: &str, expected_document_id: Option<&str>) -> Option<Vec<u8>> {
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|_, e| e.expires_at > Instant::now());

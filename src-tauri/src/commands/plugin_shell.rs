@@ -802,6 +802,8 @@ mod tests {
         assert_eq!(resolved.cwd.as_deref(), Some(expected_cwd.as_str()));
         let plugin_dir = resolved.env.get("HYPERCOM_PLUGIN_DIR").unwrap();
         let plugin_data_dir = resolved.env.get("HYPERCOM_PLUGIN_DATA_DIR").unwrap();
+        assert_eq!(plugin_dir, &os_path_string(&root));
+        assert_eq!(plugin_data_dir, &os_path_string(&root.join("data")));
         #[cfg(windows)]
         {
             assert!(!resolved.program.starts_with(r"\\?\"));
