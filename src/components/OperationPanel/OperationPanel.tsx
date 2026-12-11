@@ -5,6 +5,7 @@ import { useOperationStore, type ControlLines } from '../../stores/useOperationS
 import { clearTerminal } from '../../utils/terminal/viewportManager';
 import { useSerialSend, useSerialConnection } from '../../hooks';
 import { serialService, logService } from '../../services/tauri';
+import { ttyService } from '../../utils/ttyService';
 import { notifyError, notifyInfo } from '../../stores/useToastStore';
 import ReplayImportDialog from './ReplayImportDialog';
 import ConfirmDialog from '../shared/ConfirmDialog';
@@ -105,12 +106,17 @@ const OperationPanel: React.FC = () => {
   const { t } = useTranslation();
   const activePortId = useAppStore(s => getActivePortId(s));
   const activeTab = useAppStore((state) => state.tabs.find((tab) => tab.id === state.activeTabId));
+  const hasSerialTabs = useAppStore((state) => state.tabs.some((tab) => tab.kind === 'serial'));
   useAppStore((state) => activeTab?.kind === 'serial' ? state.ports.find((port) => port.id === activeTab.portId)?.displayView : undefined);
   useSyncExternalStore(subscribePluginViewState, () => activeTab ? getPluginViewState(activeTab.id).status : null);
   const rawPortId = activeTab?.kind === 'serial' && isRawSerialDisplay(activeTab) ? activeTab.portId : null;
   const collapsed = useSystemStore(s => s.ui.isOperationPanelCollapsed);
   const panelHeight = useSystemStore(s => s.ui.operationPanelHeight);
-  const [clearTarget, setClearTarget] = useState<{ tabId: string; portId: string } | null>(null);
+  const [clearTarget, setClearTarget] = useState<
+    | { kind: 'current'; tabId: string; portId: string }
+    | { kind: 'all'; portIds: string[] }
+    | null
+  >(null);
   const dataBits = useOperationStore(s => s.dataBits);
   const parity = useOperationStore(s => s.parity);
   const stopBits = useOperationStore(s => s.stopBits);
@@ -443,13 +449,34 @@ const OperationPanel: React.FC = () => {
   const handleClear = () => {
     const state = useAppStore.getState();
     const tab = state.tabs.find((item) => item.id === state.activeTabId);
-    if (tab?.kind === 'serial' && isRawSerialDisplay(tab)) setClearTarget({ tabId: tab.id, portId: tab.portId });
+    if (tab?.kind === 'serial' && isRawSerialDisplay(tab)) {
+      setClearTarget({ kind: 'current', tabId: tab.id, portId: tab.portId });
+    }
+  };
+
+  const handleClearAll = () => {
+    const portIds = Array.from(new Set(
+      useAppStore.getState().tabs
+        .filter((tab): tab is Extract<typeof tab, { kind: 'serial' }> => tab.kind === 'serial')
+        .map(tab => tab.portId),
+    ));
+    if (portIds.length > 0) setClearTarget({ kind: 'all', portIds });
   };
 
   const doClear = () => {
     const target = clearTarget;
     setClearTarget(null);
     if (!target) return;
+    if (target.kind === 'all') {
+      // Each implementation is a no-op when the port is not using that
+      // display engine, so this covers both TRX and TTY without duplicating
+      // mode detection or relying on a stale port snapshot.
+      for (const portId of target.portIds) {
+        clearTerminal(portId);
+        ttyService.clear(portId);
+      }
+      return;
+    }
     // A confirmation owns the original workspace tab, not a later focus or a
     // same-port replacement opened after that tab was closed.
     const tab = useAppStore.getState().tabs.find(item => item.id === target.tabId);
@@ -576,6 +603,14 @@ const OperationPanel: React.FC = () => {
               <button className="btn btn-icon btn-sm" title={t('sendSection.clearButton')} onClick={handleClear} disabled={!rawPortId}>
                 <Eraser size={14} />
               </button>
+              <button
+                className="btn btn-icon btn-sm"
+                title={t('sendSection.clearAllButton')}
+                onClick={handleClearAll}
+                disabled={!hasSerialTabs}
+              >
+                <Eraser size={14} />
+              </button>
               <span className="toolbar-sep" />
               <button className="btn btn-icon btn-sm" onClick={handleStartReplay} disabled={replay.isPicking || replay.isImporting} title={t('replay.import')}><History size={14} /></button>
               <span className="toolbar-sep" />
@@ -618,8 +653,8 @@ const OperationPanel: React.FC = () => {
       )}
       <ConfirmDialog
         open={clearTarget !== null}
-        title={t('operationPanel.clearTitle')}
-        message={t('operationPanel.clearMessage')}
+        title={clearTarget?.kind === 'all' ? t('operationPanel.clearAllTitle') : t('operationPanel.clearTitle')}
+        message={clearTarget?.kind === 'all' ? t('operationPanel.clearAllMessage') : t('operationPanel.clearMessage')}
         confirmLabel={t('confirmDialog.confirm')}
         cancelLabel={t('confirmDialog.cancel')}
         danger

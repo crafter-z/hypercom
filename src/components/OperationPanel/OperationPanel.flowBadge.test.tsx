@@ -10,6 +10,7 @@ import { resetFlowRuntime, setFlowStatus } from '../../utils/flowRuntime';
 import OperationPanel, { FlowRunningBadge } from './OperationPanel';
 import { serialService } from '../../services/tauri';
 import { getViewportManager, releaseViewportManager } from '../../utils/terminal/viewportManager';
+import { ttyService } from '../../utils/ttyService';
 
 /**
  * 折叠态流程徽标：操作面板收起后，运行中的增强流程必须仍然可见并可停止。
@@ -201,6 +202,31 @@ describe('clear confirmation target ownership', () => {
       await act(async () => container.querySelector<HTMLButtonElement>('.confirm-dialog .btn-danger-solid')!.click());
       expect(manager.buffer.length).toBe(1);
     } finally {
+      releaseViewportManager('COM1');
+    }
+  });
+
+  it('clears all TRX and TTY serial tabs after confirmation', async () => {
+    const trx = getViewportManager('COM1');
+    trx.appendLine({ timestamp: 1, direction: 'RX', content: 'trx', isHex: false });
+    useAppStore.getState().updatePort('COM1', { mode: 'trx' });
+    useAppStore.setState({
+      ports: [
+        ...useAppStore.getState().ports,
+        { id: 'COM2', name: 'COM2', status: 'connected', type: 'real', isHidden: false, mode: 'tty' },
+      ],
+    });
+    useAppStore.getState().openTab('COM2');
+    const ttyClear = vi.spyOn(ttyService, 'clear');
+    await renderPanel();
+    try {
+      await act(async () => container.querySelector<HTMLButtonElement>('[title="sendSection.clearAllButton"]')!.click());
+      expect(container.textContent).toContain('operationPanel.clearAllMessage');
+      await act(async () => container.querySelector<HTMLButtonElement>('.confirm-dialog .btn-danger-solid')!.click());
+      expect(trx.buffer.length).toBe(0);
+      expect(ttyClear).toHaveBeenCalledWith('COM2');
+    } finally {
+      ttyClear.mockRestore();
       releaseViewportManager('COM1');
     }
   });
