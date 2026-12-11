@@ -477,6 +477,27 @@ fn lock_windows_for_shutdown(app: &tauri::AppHandle) {
     }
 }
 
+/// Explicitly destroy all managed WebView windows before asking the runtime to exit.
+///
+/// The close approval has already been consumed before this function is reached.
+/// Do not use `close()` here: it emits `CloseRequested` and could re-enter the
+/// editor approval flow. `destroy()` is intentional during the final shutdown phase.
+fn destroy_windows_for_shutdown(app: &tauri::AppHandle) {
+    let mut windows: Vec<_> = app.webview_windows().into_values().collect();
+
+    // Destroy pop-outs first and the main window last. This gives existing
+    // `Destroyed` handlers a live main WebView while they retire pop-out/plugin
+    // hosts and clean up their metadata.
+    windows.sort_by_key(|window| window.label() == "main");
+
+    for window in windows {
+        let label = window.label().to_string();
+        if let Err(error) = window.destroy() {
+            log::warn!("Could not destroy window {label} during shutdown: {error}");
+        }
+    }
+}
+
 /// Start one asynchronous shutdown drain. The UI remains alive until serial
 /// readers/work, RX log tails, power inhibitors, and diagnostic logs are finalized.
 ///
@@ -535,6 +556,7 @@ fn request_shutdown(app: tauri::AppHandle) {
             ),
         }
         state.shutdown_complete.store(true, std::sync::atomic::Ordering::Release);
+        destroy_windows_for_shutdown(&app);
         app.exit(0);
     });
 }
@@ -1278,6 +1300,28 @@ mod tests {
         assert!(source.contains("window.hide()"));
     }
 
+    #[test]
+    fn shutdown_destroys_windows_before_requesting_runtime_exit() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+        )
+        .unwrap();
+        let start = source
+            .find("fn request_shutdown(app: tauri::AppHandle)")
+            .expect("request_shutdown must remain source-visible");
+        let body = &source[start..];
+        let destroy = body
+            .find("destroy_windows_for_shutdown(&app)")
+            .expect("shutdown must explicitly destroy windows");
+        let exit = body
+            .find("app.exit(0)")
+            .expect("shutdown must still request runtime exit");
+        assert!(destroy < exit, "managed windows must be destroyed before app.exit");
+        assert!(
+            body.contains("state.shutdown_complete.store"),
+            "shutdown completion state must remain recorded"
+        );
+    }
     #[test]
     fn missing_main_close_request_starts_shutdown_directly() {
         let source = std::fs::read_to_string(
