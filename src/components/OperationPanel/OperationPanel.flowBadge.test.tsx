@@ -220,7 +220,9 @@ describe('clear confirmation target ownership', () => {
     const ttyClear = vi.spyOn(ttyService, 'clear');
     await renderPanel();
     try {
-      await act(async () => container.querySelector<HTMLButtonElement>('[title="sendSection.clearAllButton"]')!.click());
+      const clearAllButton = container.querySelector<HTMLButtonElement>('[title="sendSection.clearAllButton"]')!;
+      expect(clearAllButton.textContent).toContain('sendSection.clearAllLabel');
+      await act(async () => clearAllButton.click());
       expect(container.textContent).toContain('operationPanel.clearAllMessage');
       await act(async () => container.querySelector<HTMLButtonElement>('.confirm-dialog .btn-danger-solid')!.click());
       expect(trx.buffer.length).toBe(0);

@@ -604,12 +604,12 @@ const OperationPanel: React.FC = () => {
                 <Eraser size={14} />
               </button>
               <button
-                className="btn btn-icon btn-sm"
+                className="btn btn-sm"
                 title={t('sendSection.clearAllButton')}
                 onClick={handleClearAll}
                 disabled={!hasSerialTabs}
               >
-                <Eraser size={14} />
+                <Eraser size={14} /> {t('sendSection.clearAllLabel')}
               </button>
               <span className="toolbar-sep" />
               <button className="btn btn-icon btn-sm" onClick={handleStartReplay} disabled={replay.isPicking || replay.isImporting} title={t('replay.import')}><History size={14} /></button>
