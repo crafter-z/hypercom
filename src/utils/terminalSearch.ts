@@ -17,6 +17,7 @@
 import type { TerminalLine, DisplayFormat, Encoding } from '../types';
 import { bytesToSpacedHex } from './hexFormat';
 import { getLineText } from './lineText';
+import { pad2 } from './timeFormat';
 
 /**
  * Returns the searchable text for a single terminal line, mirroring the
@@ -227,6 +228,6 @@ export function markSearchMatchesInHtml(
 
 export function formatLineForCopy(line: TerminalLine, encoding?: Encoding | string): string {
   const d = new Date(line.timestamp);
-  const ts = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+  const ts = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}`;
   return `[${ts}] ${line.direction} ${getLineText(line, encoding ?? 'UTF-8')}`;
 }

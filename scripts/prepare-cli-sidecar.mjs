@@ -1,9 +1,31 @@
 import { spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { chmodSync, copyFileSync, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
+
+function cargoTargetDir(root) {
+  if (process.env.CARGO_TARGET_DIR) {
+    return isAbsolute(process.env.CARGO_TARGET_DIR)
+      ? process.env.CARGO_TARGET_DIR
+      : resolve(root, process.env.CARGO_TARGET_DIR);
+  }
+
+  // The repository can be marked Low integrity on Windows. Build artifacts
+  // created there inherit that label, which breaks MSVC custom build scripts
+  // such as ring's C compilation. Keep local Windows artifacts in a
+  // normal-integrity path, matching scripts/tauri.mjs. CI keeps the
+  // repository-local layout because release tooling expects Cargo's default
+  // target tree there.
+  if (process.platform === 'win32' && process.env.GITHUB_ACTIONS !== 'true') {
+    const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+    return join(localAppData, 'HyperComBuild', 'target');
+  }
+
+  return join(root, 'src-tauri', 'hypercomctl', 'target');
+}
 
 function fallbackHostTriple() {
   const map = {
@@ -52,32 +74,38 @@ export function syncCliSidecar(root, targetTriple, executablePath) {
   return destination;
 }
 
+export function cliBuildPaths(root, target, { debug = false, useTargetFlag = true } = {}) {
+  const manifest = join(root, 'src-tauri', 'hypercomctl', 'Cargo.toml');
+  const targetDir = cargoTargetDir(root);
+  const profile = debug ? 'debug' : 'release';
+  const executable = useTargetFlag
+    ? join(targetDir, target, profile, executableName(target))
+    : join(targetDir, profile, executableName(target));
+  return { manifest, targetDir, executable };
+}
+
+export function buildCliBinary(root, target, { debug = false, locked = true, useTargetFlag = true } = {}) {
+  const { manifest, targetDir, executable } = cliBuildPaths(root, target, { debug, useTargetFlag });
+  const args = ['build'];
+  if (locked) args.push('--locked');
+  if (!debug) args.push('--release');
+  args.push('--manifest-path', manifest, '--target-dir', targetDir);
+  if (useTargetFlag) args.push('--target', target);
+
+  const result = spawnSync('cargo', args, { cwd: root, stdio: 'inherit' });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`cargo build for hypercomctl failed (${result.status ?? result.signal})`);
+  }
+  return executable;
+}
+
 export function prepareCliSidecar(root = defaultRoot, options = {}) {
   const debug = options.debug ?? (process.env.TAURI_ENV_DEBUG === 'true');
   const locked = options.locked ?? (!debug || process.env.CI === 'true');
   const host = hostTriple(root);
   const target = options.target || process.env.TAURI_ENV_TARGET_TRIPLE || host;
-  const crossTarget = target !== host;
-
-  const manifest = join(root, 'src-tauri', 'hypercomctl', 'Cargo.toml');
-  const targetDir = join(root, 'src-tauri', 'hypercomctl', 'target');
-  const args = ['build'];
-  if (locked) args.push('--locked');
-  if (!debug) args.push('--release');
-  args.push('--manifest-path', manifest, '--target-dir', targetDir);
-  if (crossTarget) args.push('--target', target);
-
-  const result = spawnSync('cargo', args, { cwd: root, stdio: 'inherit' });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(`cargo build for hypercomctl sidecar failed (${result.status ?? result.signal})`);
-  }
-
-  const profileDir = debug ? 'debug' : 'release';
-  const exe = executableName(target);
-  const executable = crossTarget
-    ? join(targetDir, target, profileDir, exe)
-    : join(targetDir, profileDir, exe);
+  const executable = buildCliBinary(root, target, { debug, locked, useTargetFlag: target !== host });
   return syncCliSidecar(root, target, executable);
 }
 

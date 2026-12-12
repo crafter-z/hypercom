@@ -12,7 +12,7 @@
 import type { TFunction } from 'i18next';
 import { fileService } from '../../services/tauri';
 import { hexToString, isValidHexInput, stringToHex } from '../../utils/hexUtils';
-import { formatTerminalTimestamp } from '../../utils/timeFormat';
+import { formatTerminalTimestamp, pad2 } from '../../utils/timeFormat';
 import { formatLineForCopy } from '../../utils/terminalSearch';
 import { getLineText } from '../../utils/lineText';
 import { notifyError } from '../../stores/useToastStore';
@@ -23,8 +23,7 @@ import type { Encoding, TerminalLine, TimestampFormat } from '../../types';
 /** File-name timestamp: YYYYMMDD-HHmmss (matches the export defaultPath). */
 function exportTimestamp(): string {
   const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
 }
 
 export interface TerminalContextMenuData {

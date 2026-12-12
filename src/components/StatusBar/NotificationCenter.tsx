@@ -9,6 +9,7 @@ import { useSystemStore } from '../../stores/useSystemStore';
 import ConfirmDialog from '../shared/ConfirmDialog';
 import { useOutsideDismiss } from '../shared/useOutsideDismiss';
 import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
+import { pad2 } from '../../utils/timeFormat';
 
 /** Badge caps at 99+ so the status bar chip never blows out. */
 const MAX_BADGE_COUNT = 99;
@@ -16,7 +17,6 @@ const MAX_BADGE_COUNT = 99;
 /** Notification row time — HH:MM:SS (issue #7-1: every notification carries a timestamp). */
 function formatNotifyTime(ts: number): string {
   const d = new Date(ts);
-  const pad2 = (n: number) => String(n).padStart(2, '0');
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 

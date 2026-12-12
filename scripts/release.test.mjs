@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
@@ -345,4 +345,30 @@ test('CLI assets must be complete and signed, but never go into desktop latest.j
     await writeFile(join(path, name), 'tampered CLI');
     await assert.rejects(buildManifest(options), /hypercomctl-.*: Minisign artifact signature verification failed/);
   }
+});
+
+test('standalone CLI signing uses the target-specific Cargo output, not the staged sidecar', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'hypercom-cli-signing-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const executable = join(root, 'custom-target', 'x86_64-pc-windows-msvc', 'release', 'hypercomctl.exe');
+  const staged = join(root, 'src-tauri', 'binaries', 'hypercomctl-x86_64-pc-windows-msvc.exe');
+  const signer = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
+  await mkdir(dirname(executable), { recursive: true });
+  await mkdir(dirname(staged), { recursive: true });
+  await mkdir(dirname(signer), { recursive: true });
+  await writeFile(executable, 'locked release binary');
+  await writeFile(staged, 'regenerated desktop sidecar');
+  await writeFile(signer, `
+    const { copyFileSync } = require('node:fs');
+    const file = process.argv.at(-1);
+    copyFileSync(file, file + '.sig');
+  `);
+  const output = join(root, 'release-assets');
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import { signReleaseCli } from ${JSON.stringify(new URL('./release-cli.mjs', import.meta.url).href)};
+    await signReleaseCli(process.cwd(), 'release-assets', '1.2.3', 'windows-x86_64');
+  `], { cwd: root, env: { ...process.env, CARGO_TARGET_DIR: 'custom-target' } });
+  const asset = join(output, 'hypercomctl-1.2.3-windows-x86_64.exe');
+  assert.equal(await readFile(asset, 'utf8'), 'locked release binary');
+  assert.equal(await readFile(`${asset}.sig`, 'utf8'), 'locked release binary');
 });

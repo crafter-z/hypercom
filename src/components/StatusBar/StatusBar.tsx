@@ -11,6 +11,7 @@ import { useSystemStatus } from '../../hooks';
 import { readJsHeapMb } from '../../utils/jsHeap';
 import { trafficStats } from '../../utils/trafficStats';
 import { safeCssColor } from '../../utils/cssColor';
+import { pad2 } from '../../utils/timeFormat';
 import {
   dispatchPluginStatusBarClick,
   getPluginStatusBarSnapshot,
@@ -34,7 +35,7 @@ function formatDuration(ms: number): string {
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
 }
 
 interface RateSnapshot {

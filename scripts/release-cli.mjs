@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { syncCliSidecar } from './prepare-cli-sidecar.mjs';
+import { buildCliBinary, cliBuildPaths, syncCliSidecar } from './prepare-cli-sidecar.mjs';
 
 const targets = {
   'windows-x86_64': 'x86_64-pc-windows-msvc',
@@ -11,7 +11,7 @@ const targets = {
 };
 
 export function cliAssetName(version, platform) {
-  if (!Object.hasOwn(targets, platform)) throw new Error(`Unsupported CLI platform: ${platform}`);
+  targetFor(platform);
   return `hypercomctl-${version}-${platform}${platform === 'windows-x86_64' ? '.exe' : ''}`;
 }
 
@@ -27,23 +27,20 @@ export function cliPlatform(os, desktopArgs) {
   throw new Error(`No CLI target for ${os} with desktop build args ${JSON.stringify(desktopArgs)}`);
 }
 
+function targetFor(platform) {
+  if (!Object.hasOwn(targets, platform)) throw new Error(`Unsupported CLI platform: ${platform}`);
+  return targets[platform];
+}
+
 function run(program, args, cwd) {
   const result = spawnSync(program, args, { cwd, stdio: 'inherit' });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${program} failed (${result.status ?? result.signal})`);
 }
 
-function buildPaths(root, platform) {
-  const manifest = join(root, 'src-tauri', 'hypercomctl', 'Cargo.toml');
-  const targetDir = join(root, 'src-tauri', 'hypercomctl', 'target');
-  const target = targets[platform];
-  const exe = platform === 'windows-x86_64' ? 'hypercomctl.exe' : 'hypercomctl';
-  return { manifest, targetDir, target, executable: join(targetDir, target, 'release', exe) };
-}
-
 export function buildReleaseCli(root, platform) {
-  const { manifest, targetDir, target, executable } = buildPaths(root, platform);
-  run('cargo', ['build', '--locked', '--release', '--manifest-path', manifest, '--target-dir', targetDir, '--target', target], root);
+  const target = targetFor(platform);
+  const executable = buildCliBinary(root, target);
   if (platform === 'darwin-aarch64' ? process.arch === 'arm64' : process.arch === 'x64') {
     run(executable, ['--version'], root);
   }
@@ -52,7 +49,9 @@ export function buildReleaseCli(root, platform) {
 
 export async function signReleaseCli(root, directory, version, platform) {
   const name = cliAssetName(version, platform);
-  const { executable } = buildPaths(root, platform);
+  const target = targetFor(platform);
+  // The subsequent desktop build may regenerate the staged sidecar. Sign the Cargo release output.
+  const { executable } = cliBuildPaths(root, target);
   await mkdir(directory, { recursive: true });
   const path = join(directory, name);
   await copyFile(executable, path);
