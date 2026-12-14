@@ -33,7 +33,8 @@ import {
   isSendCommand,
   runsMultipleRounds,
 } from '../../utils/commandSteps';
-import { notifyInfo } from '../../stores/useToastStore';
+import { notifyError, notifyInfo } from '../../stores/useToastStore';
+import { writeClipboardText } from '../../utils/clipboard';
 import { AfterDelayField } from '../shared/AfterDelayField';
 import { useContextMenu, type ContextMenuEntry } from '../shared/ContextMenu';
 import { NumericInput } from '../shared/NumericInput';
@@ -101,9 +102,7 @@ function isNumericInputTarget(target: EventTarget | null): target is HTMLInputEl
 }
 
 function copyText(text: string) {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(text).then(() => notifyInfo('quickSend.copied')).catch(() => {});
-  }
+  void writeClipboardText(text).then(() => notifyInfo('quickSend.copied')).catch(notifyError);
 }
 
 interface QuickSendListProps {

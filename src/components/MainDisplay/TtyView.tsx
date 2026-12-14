@@ -79,8 +79,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuEntry[] } | null>(null);
   const [confirmSwitchTrx, setConfirmSwitchTrx] = useState(false);
 
-  const handleCopy = useCallback(() => {
-    const text = termRef.current?.getSelection();
+  const copySelection = useCallback((text = termRef.current?.getSelection()) => {
     if (text) void writeClipboardText(text).catch(notifyError);
   }, []);
 
@@ -166,7 +165,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
           const selected = term.getSelection();
           if (selected) {
             event.preventDefault();
-            void writeClipboardText(selected).catch(notifyError);
+            copySelection(selected);
             return false;
           }
         } else if (key === 'v') {
@@ -370,15 +369,15 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
   const handleContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    const hasSelection = !!termRef.current?.hasSelection();
+    const selected = termRef.current?.getSelection() ?? '';
     const items: ContextMenuEntry[] = [
-      { label: t('contextMenu.copy'), icon: <Copy size={14} />, disabled: !hasSelection, onClick: handleCopy },
+      { label: t('contextMenu.copy'), icon: <Copy size={14} />, disabled: !selected, onClick: () => copySelection(selected) },
       { label: t('contextMenu.paste'), icon: <ClipboardPaste size={14} />, disabled: flowRunning || portStatus !== 'connected' || !canWrite || isLoaned, onClick: () => { void handlePaste(); } },
       { type: 'separator' },
       { label: t('sendSection.clearButton'), icon: <Trash2 size={14} />, onClick: handleClear },
     ];
     setContextMenu({ x: e.clientX, y: e.clientY, items });
-  }, [t, handleCopy, handlePaste, handleClear, flowRunning, portStatus, canWrite, isLoaned]);
+  }, [t, copySelection, handlePaste, handleClear, flowRunning, portStatus, canWrite, isLoaned]);
 
   return (
     <div ref={rootRef} className={`tty-view${hidden ? ' tty-view-hidden' : ''}`}>
@@ -407,7 +406,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
             className="icon-btn"
             title={t('tty.action.copy')}
             aria-label={t('contextMenu.copy')}
-            onClick={handleCopy}
+            onClick={() => copySelection()}
           >
             <Copy size={13} />
           </button>

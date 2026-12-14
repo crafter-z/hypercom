@@ -173,6 +173,20 @@ describe('TtyView UX controls and shortcuts', () => {
     expect(host.querySelector('.tty-disconnected-hint')).toBeNull();
   });
 
+  it('copies the selection captured at TTY menu open even if xterm changes it', async () => {
+    await act(async () => root.render(<TtyView portId="COM3" />));
+    const term = mocks.termInstances[0];
+    const ttyContainer = host.querySelector('.tty-container')!;
+    await act(async () => { ttyContainer.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+    term.getSelection.mockReturnValue('changed');
+    const copy = [...host.querySelectorAll<HTMLButtonElement>('[role="menu"] button')].find(button => button.textContent === 'contextMenu.copy')!;
+    await act(async () => copy.click());
+    expect(mocks.writeClipboardText).toHaveBeenCalledWith('selected-tty');
+    const sigint = new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, cancelable: true });
+    expect(term.customKeyHandler?.(sigint)).toBe(true);
+    expect(sigint.defaultPrevented).toBe(false);
+  });
+
   it('supports right-click context menu, Ctrl+Shift+C/V, Ctrl+Wheel zoom with refit, and Switch to TRX confirmation', async () => {
     useAppStore.getState().updatePort('COM3', { status: 'connected' });
     await act(async () => root.render(<TtyView portId="COM3" />));

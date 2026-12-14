@@ -39,6 +39,8 @@ type EditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll';
 interface SelectionSnapshot {
   start: number;
   end: number;
+  direction: 'forward' | 'backward' | 'none';
+  value: string;
 }
 
 interface TextEditMenuState {
@@ -49,7 +51,12 @@ interface TextEditMenuState {
   snapshot: SelectionSnapshot | null;
   /** contentEditable document selection (null when nothing inside the target). */
   savedRange: Range | null;
+  /** Immutable menu-open text, not a later read of a moving DOM Range. */
+  text: string;
+  html: string | null;
 }
+
+type CapturedSelection = Pick<TextEditMenuState, 'snapshot' | 'savedRange' | 'text' | 'html'>;
 
 /** Inputs whose value supports caret/selection APIs. Other types (`number`,
  *  `date`, `range`, `color`…) throw InvalidStateError from setSelectionRange. */
@@ -71,28 +78,33 @@ function editableTarget(t: EventTarget | null): HTMLElement | null {
 }
 
 /** Snapshot the target's current selection so a later menu click can restore it. */
-function captureSelection(target: HTMLElement): Pick<TextEditMenuState, 'snapshot' | 'savedRange'> {
+function captureSelection(target: HTMLElement): CapturedSelection {
   if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
     const el = target as HTMLInputElement | HTMLTextAreaElement;
-    return {
-      snapshot: supportsTextSelection(el)
-        ? { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 }
-        : null,
-      savedRange: null,
-    };
+    const snapshot = el.type !== 'password' && supportsTextSelection(el) ? {
+      start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0,
+      direction: el.selectionDirection ?? 'none' as const, value: el.value,
+    } : null;
+    const text = snapshot ? el.value.slice(snapshot.start, snapshot.end) : '';
+    return { snapshot, savedRange: null, text, html: null };
   }
-  const sel = window.getSelection();
-  let savedRange: Range | null = null;
-  if (sel && sel.rangeCount > 0) {
-    const range = sel.getRangeAt(0);
-    if (target.contains(range.commonAncestorContainer)) savedRange = range.cloneRange();
-  }
-  return { snapshot: null, savedRange };
+  const sel = target.ownerDocument.getSelection();
+  const range = sel?.rangeCount ? sel.getRangeAt(0) : null;
+  const savedRange = range && target.contains(range.commonAncestorContainer) ? range.cloneRange() : null;
+  return { snapshot: null, savedRange, text: savedRange ? sel!.toString() : '', html: savedRange ? target.innerHTML : null };
 }
 
 /** Run an edit command on the (re-focused) target. */
-async function runEditCommand(target: HTMLElement, snapshot: SelectionSnapshot | null, savedRange: Range | null, cmd: EditCommand): Promise<void> {
+async function runEditCommand(target: HTMLElement, captured: CapturedSelection, cmd: EditCommand): Promise<void> {
   if (!target.isConnected) return;
+  const { snapshot, savedRange, text, html } = captured;
+  const field = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
+    ? target as HTMLInputElement | HTMLTextAreaElement : null;
+  const copying = cmd === 'copy' || cmd === 'cut';
+  if (copying && (!text || field?.type === 'password' || field?.disabled || (cmd === 'cut' && field?.readOnly))) return;
+  const selectionStillValid = snapshot ? field?.value === snapshot.value && supportsTextSelection(field)
+    : !savedRange || (target.innerHTML === html && target.contains(savedRange.commonAncestorContainer) && !savedRange.collapsed);
+  if (cmd === 'cut' && !selectionStillValid) return;
   // Restore focus — a mousedown on the menu blurred the field and dropped its
   // selection; without this, copy/cut operate on an empty document selection.
   target.focus({ preventScroll: true });
@@ -111,10 +123,9 @@ async function runEditCommand(target: HTMLElement, snapshot: SelectionSnapshot |
     return;
   }
 
-  if (snapshot && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
-    const el = target as HTMLInputElement | HTMLTextAreaElement;
-    if (supportsTextSelection(el)) el.setSelectionRange(snapshot.start, snapshot.end);
-  } else if (savedRange) {
+  if (selectionStillValid && snapshot && field) {
+    field.setSelectionRange(snapshot.start, snapshot.end, snapshot.direction);
+  } else if (selectionStillValid && savedRange) {
     const sel = window.getSelection();
     sel?.removeAllRanges();
     sel?.addRange(savedRange);
@@ -127,16 +138,6 @@ async function runEditCommand(target: HTMLElement, snapshot: SelectionSnapshot |
     return;
   }
 
-  const field = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
-    ? target as HTMLInputElement | HTMLTextAreaElement : null;
-  // Native password fields must not become readable via our clipboard helper.
-  if (field?.type === 'password' || field?.disabled || (cmd === 'cut' && field?.readOnly)) return;
-  const valueBefore = field?.value;
-  const htmlBefore = target.innerHTML;
-  const text = field && snapshot
-    ? field.value.slice(snapshot.start, snapshot.end)
-    : savedRange?.toString() ?? '';
-  if (!text) return;
   const anchor = savedRange ? {
     start: savedRange.startContainer, startOffset: savedRange.startOffset,
     end: savedRange.endContainer, endOffset: savedRange.endOffset,
@@ -148,7 +149,7 @@ async function runEditCommand(target: HTMLElement, snapshot: SelectionSnapshot |
   // Clipboard IPC is asynchronous: never delete newer input or a selection the
   // user moved while the write was pending. A failed write never reaches here.
   if (field) {
-    if (!snapshot || field.readOnly || field.disabled || field.value !== valueBefore
+    if (!snapshot || field.readOnly || field.disabled || field.value !== snapshot.value
       || field.selectionStart !== snapshot.start || field.selectionEnd !== snapshot.end) return;
     if (document.execCommand?.('delete')) return;
     // Fallback only for deletion, never cut/copy: the text is already written.
@@ -157,7 +158,7 @@ async function runEditCommand(target: HTMLElement, snapshot: SelectionSnapshot |
     field.setRangeText('', snapshot.start, snapshot.end, 'start');
   } else {
     const current = window.getSelection();
-    if (!anchor || !current || current.rangeCount === 0 || target.innerHTML !== htmlBefore) return;
+    if (!anchor || !current || current.rangeCount === 0 || target.innerHTML !== html) return;
     const range = current.getRangeAt(0);
     if (range.startContainer !== anchor.start || range.startOffset !== anchor.startOffset
       || range.endContainer !== anchor.end || range.endOffset !== anchor.endOffset) return;
@@ -168,26 +169,20 @@ async function runEditCommand(target: HTMLElement, snapshot: SelectionSnapshot |
   target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteByCut' }));
 }
 
-interface TextEditContextMenuProps {
-  x: number;
-  y: number;
-  target: HTMLElement;
-  snapshot: SelectionSnapshot | null;
-  savedRange: Range | null;
+interface TextEditContextMenuProps extends TextEditMenuState {
   onClose: () => void;
 }
 
-const TextEditContextMenu: React.FC<TextEditContextMenuProps> = ({ x, y, target, snapshot, savedRange, onClose }) => {
+const TextEditContextMenu: React.FC<TextEditContextMenuProps> = ({ x, y, target, onClose, ...captured }) => {
   const { t } = useTranslation();
 
   const field = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
     ? target as HTMLInputElement | HTMLTextAreaElement : null;
-  const hasSelection = snapshot ? snapshot.start !== snapshot.end : !!savedRange && !savedRange.collapsed;
-  const canCopy = hasSelection && field?.type !== 'password' && !field?.disabled;
+  const canCopy = !!captured.text && field?.type !== 'password' && !field?.disabled;
   const readOnly = !!field && (field.readOnly || field.disabled);
 
   const action = (cmd: EditCommand) => () => {
-    void runEditCommand(target, snapshot, savedRange, cmd).catch(notifyError);
+    void runEditCommand(target, captured, cmd).catch(notifyError);
   };
   const item = (
     cmd: EditCommand,
@@ -235,8 +230,7 @@ export function useTextEditContextMenu() {
       const target = editableTarget(e.target);
       if (target) {
         e.preventDefault();
-        const { snapshot, savedRange } = captureSelection(target);
-        setState({ x: e.clientX, y: e.clientY, target, snapshot, savedRange });
+        setState({ x: e.clientX, y: e.clientY, target, ...captureSelection(target) });
       } else {
         // Non-editable targets: never show the webview's native menu either
         // (this hook replaces App.tsx's old global contextmenu suppressor and
@@ -252,9 +246,7 @@ export function useTextEditContextMenu() {
       const field = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
         ? target as HTMLInputElement | HTMLTextAreaElement : null;
       if (field?.type === 'password' || field?.disabled) return;
-      const { snapshot, savedRange } = captureSelection(target);
-      const text = field && snapshot
-        ? field.value.slice(snapshot.start, snapshot.end) : savedRange?.toString() ?? '';
+      const { text } = captureSelection(target);
       if (!text) return;
       e.preventDefault();
       void writeClipboardText(text).catch(notifyError);
@@ -269,11 +261,7 @@ export function useTextEditContextMenu() {
 
   const element = state ? (
     <TextEditContextMenu
-      x={state.x}
-      y={state.y}
-      target={state.target}
-      snapshot={state.snapshot}
-      savedRange={state.savedRange}
+      {...state}
       onClose={hide}
     />
   ) : null;

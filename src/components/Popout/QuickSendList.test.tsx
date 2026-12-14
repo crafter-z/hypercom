@@ -6,6 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import QuickSendList from './QuickSendList';
 import type { SendCommandSet } from '../../types';
 
+const clipboard = vi.hoisted(() => ({ write: vi.fn(), error: vi.fn(), info: vi.fn() }));
+vi.mock('../../utils/clipboard', () => ({ writeClipboardText: clipboard.write }));
+vi.mock('../../stores/useToastStore', async importOriginal => ({
+  ...await importOriginal<typeof import('../../stores/useToastStore')>(),
+  notifyError: clipboard.error, notifyInfo: clipboard.info,
+}));
+
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }), initReactI18next: { type: '3rdParty', init: () => {} } }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -151,6 +158,22 @@ describe('command deck send mode', () => {
     });
     expect(tabs[1].getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector('.quicksend-empty')).not.toBeNull();
+  });
+
+  it('copies command content through the shared writer and reports failures', async () => {
+    const failure = new Error('clipboard busy');
+    clipboard.write.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const tile = container.querySelector('.quicksend-tile')!;
+    async function copyContent() {
+      await act(async () => { tile.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+      const copy = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent?.includes('quickSend.copyContent'))!;
+      await act(async () => copy.click());
+    }
+    await copyContent();
+    await copyContent();
+    expect(clipboard.write.mock.calls).toEqual([['A'], ['A']]);
+    expect(clipboard.info).toHaveBeenCalledExactlyOnceWith('quickSend.copied');
+    expect(clipboard.error).toHaveBeenCalledExactlyOnceWith(failure);
   });
 
   it('opens right-click context menu to jump straight into editing a command', () => {

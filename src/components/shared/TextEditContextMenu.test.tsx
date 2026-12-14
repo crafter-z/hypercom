@@ -80,6 +80,21 @@ describe('global text-edit clipboard actions', () => {
     expect(input.selectionEnd).toBe(10);
   });
 
+  it('copies menu-open text but refuses to cut stale offsets after an edit', async () => {
+    const input = field();
+    await open(input);
+    input.value = 'alpha zeta gamma';
+    await activate('copy');
+    expect(writeClipboard).toHaveBeenCalledExactlyOnceWith('beta');
+    input.setSelectionRange(6, 10);
+    await open(input);
+    input.value = 'alpha xxxx gamma';
+    await activate('cut');
+    expect(writeClipboard).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe('alpha xxxx gamma');
+    expect(execCommand).not.toHaveBeenCalled();
+  });
+
   it('waits for successful writing before cutting and updates controlled input state', async () => {
     await act(async () => root.render(<Harness controlled />));
     const input = container.querySelector('input')!;
