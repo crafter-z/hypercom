@@ -1,5 +1,5 @@
 /**
- * Terminal right-click menu factory (pure — no React, no store access).
+ * Terminal right-click actions. Selection is captured by the owning view.
  *
  * Builds the ContextMenuEntry[] for TerminalView: clipboard actions for the
  * resolved selection range, HEX <-> text conversions of the browser
@@ -12,7 +12,7 @@
 import type { TFunction } from 'i18next';
 import { fileService } from '../../services/tauri';
 import { hexToString, isValidHexInput, stringToHex } from '../../utils/hexUtils';
-import { formatTerminalTimestamp, pad2 } from '../../utils/timeFormat';
+import { formatTerminalTimestamp, isSameRound, pad2 } from '../../utils/timeFormat';
 import { formatLineForCopy } from '../../utils/terminalSearch';
 import { getLineText } from '../../utils/lineText';
 import { notifyError } from '../../stores/useToastStore';
@@ -28,99 +28,42 @@ function exportTimestamp(): string {
 
 export interface TerminalContextMenuData {
   portId: string;
-  /** Live line buffer (read from the store at menu-build time). */
-  lines: TerminalLine[];
-  /** Resolved copy range; null disables "copy selected lines". */
-  range: { start: number; end: number } | null;
+  hasLines: boolean;
+  hasVisibleRows: boolean;
+  /** A full history snapshot is only needed on copy-all/export. */
+  getLines: () => TerminalLine[];
+  selectedLines: TerminalLine[];
+  /** Reads the menu-open snapshot, never the live document selection. */
+  selection: (() => string) | null;
   timestampMode: 'perLine' | 'perRound';
-  /** On-demand first-in-round check (O(1) per line); entries muted to '-' when not first in round. */
-  isFirstInRound: (idx: number) => boolean;
   connectedAt: number | null;
   timestampFormat: TimestampFormat;
   /** Current encoding — lazily decodes RX lines without `content` (issue #14). */
   encoding?: Encoding | string;
   t: TFunction;
-  /** Select-all needs the scroll container ref, so it stays a callback. */
   onSelectAll: () => void;
   /** Opens/focuses local terminal search (Ctrl+F). */
   onFind?: () => void;
   /** Clears writable terminal buffer (Ctrl+L). Omitted for read-only views. */
   onClear?: () => void;
-  /** Captured before opening/focusing the menu; empty means no selection. */
-  browserSelectionText?: string;
-}
-
-/**
- * Selection text that ignores layout visibility.
- *
- * `Selection.toString()` walks the LAYOUT — content inside display:none
- * (rows the renderer parks while their selection is pinned, issue #18)
- * is omitted, so copying a selection whose rows scrolled out of the
- * viewport would yield ''. Cloning each range's subtree instead copies
- * every text node the Range anchors, parked or not. Line boundaries are
- * preserved because each row is a block-level div.
- */
-export function selectionText(root?: HTMLElement): string {
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) return '';
-  const parts: string[] = [];
-  for (let i = 0; i < sel.rangeCount; i++) {
-    const r = sel.getRangeAt(i);
-    if (r.collapsed || (root && (!root.contains(r.startContainer) || !root.contains(r.endContainer)))) continue;
-    const div = document.createElement('div');
-    div.appendChild(r.cloneContents());
-    // Clone textContent includes parked rows even when their live nodes are
-    // display:none; unlike Selection.toString it does not add block line
-    // breaks itself.
-    const rows = div.querySelectorAll('.terminal-line');
-    rows.forEach((row, index) => { if (index < rows.length - 1) row.append('\n'); });
-    div.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-    const text = div.textContent ?? '';
-    if (text) parts.push(text);
-  }
-  return parts.join('\n');
 }
 
 export function buildTerminalContextMenuItems(
   data: TerminalContextMenuData
 ): ContextMenuEntry[] {
   const {
-    portId, lines, range, timestampMode, isFirstInRound,
+    portId, hasLines, hasVisibleRows, getLines, selectedLines, selection, timestampMode,
     connectedAt, timestampFormat, encoding, t, onSelectAll, onFind, onClear,
   } = data;
-  // Capture once, before ContextMenu moves focus; callbacks must not read a
-  // possibly collapsed/replaced document selection at activation time.
-  const browserSelectionText = data.browserSelectionText ?? selectionText();
-  const hasBrowserSelection = browserSelectionText.length > 0;
-  const hasLines = lines.length > 0;
-
-  // Timestamp cell for a given line index, honoring per-round muting.
-  const lineTimestamp = (idx: number): string =>
-    timestampMode === 'perRound' && idx > 0 && !isFirstInRound(idx)
-      ? '-'
-      : formatTerminalTimestamp(lines, idx, connectedAt, timestampFormat);
-
-  const copySelected = () => {
-    if (!range) return;
-    const text = lines.slice(range.start, range.end + 1).map((l) => formatLineForCopy(l, encoding)).join('\n');
-    if (text) void writeClipboardText(text).catch(notifyError);
-  };
-
-  const copyAll = () => {
-    const text = lines.map((l) => formatLineForCopy(l, encoding)).join('\n');
-    if (text) void writeClipboardText(text).catch(notifyError);
-  };
-
-  // issue #18: Chromium's Selection.toString() serializes by LAYOUT
-  // visibility — rows the renderer parks (display:none, selection pinned)
-  // drop out of it. Range.cloneContents() is a pure tree clone and keeps
-  // parked rows' text, so copy what the Range anchors, not what is visible.
-  const copyBrowserSelection = () => {
-    const text = browserSelectionText;
-    if (text) void writeClipboardText(text).catch(notifyError);
-  };
+  const copy = (text: string) => { if (text) void writeClipboardText(text).catch(notifyError); };
+  const copyLines = (lines: TerminalLine[]) => copy(lines.map(line => formatLineForCopy(line, encoding)).join('\n'));
 
   const exportLines = async (ext: 'txt' | 'csv') => {
+    const lines = getLines();
+    if (!lines.length) return;
+    const lineTimestamp = (idx: number): string =>
+      timestampMode === 'perRound' && idx > 0 && isSameRound(lines[idx - 1], lines[idx])
+        ? '-' : formatTerminalTimestamp(lines, idx, connectedAt, timestampFormat);
     const enc = encoding ?? 'UTF-8';
     const body = ext === 'txt'
       ? lines.map((l, idx) => `[${lineTimestamp(idx)}] ${l.direction} ${getLineText(l, enc)}`).join('\n')
@@ -143,32 +86,32 @@ export function buildTerminalContextMenuItems(
   };
 
   const entries: ContextMenuEntry[] = [
-    { label: t('terminalView.contextMenu.copy'), onClick: copyBrowserSelection, disabled: !hasBrowserSelection },
-    { label: t('terminal.context.copySelectedLines'), onClick: copySelected, disabled: range === null },
-    { label: t('terminal.context.copyAll'), onClick: copyAll, disabled: !hasLines },
+    { label: t('terminalView.contextMenu.copy'), onClick: () => copy(selection?.() ?? ''), disabled: !selection },
+    { label: t('terminal.context.copySelectedLines'), onClick: () => copyLines(selectedLines), disabled: !selectedLines.length },
+    { label: t('terminal.context.copyAll'), onClick: () => copyLines(getLines()), disabled: !hasLines },
     { type: 'separator' },
-    { label: t('terminalView.contextMenu.selectAll'), onClick: onSelectAll, disabled: !hasLines },
+    { label: t('terminalView.contextMenu.selectAll'), onClick: onSelectAll, disabled: !hasVisibleRows },
     ...(onFind ? [{ label: t('terminalView.contextMenu.find'), onClick: onFind }] : []),
     { type: 'separator' },
     {
       label: t('terminalView.contextMenu.copyAsHex'),
-      disabled: !hasBrowserSelection,
+      disabled: !selection,
       onClick: () => {
-        const text = browserSelectionText;
-        if (text) void writeClipboardText(stringToHex(text)).catch(notifyError);
+        const text = selection?.() ?? '';
+        if (text) copy(stringToHex(text));
       },
     },
     {
       label: t('terminalView.contextMenu.hexToText'),
-      disabled: !hasBrowserSelection,
+      disabled: !selection,
       onClick: () => {
-        const text = browserSelectionText;
+        const text = selection?.() ?? '';
         if (!text) return;
         if (!text.trim() || !isValidHexInput(text)) {
           notifyError(t('sendSection.hexInput.invalid'));
           return;
         }
-        void writeClipboardText(hexToString(text)).catch(notifyError);
+        copy(hexToString(text));
       },
     },
     { type: 'separator' },

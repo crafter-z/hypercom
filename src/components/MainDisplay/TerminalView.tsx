@@ -31,16 +31,17 @@ import { controlService } from '../../services/tauri';
 import { isRemotePortId } from '../../utils/portCapabilities';
 import '../../styles/terminal-empty.css';
 import { getViewportManager, type TerminalViewportManager } from '../../utils/terminal/viewportManager';
-import type { TerminalState } from '../../types';
+import type { TerminalLine, TerminalState } from '../../types';
 import { TerminalRenderer, type RendererConfig } from '../../utils/terminal/TerminalRenderer';
 import { CONFIG_BOUNDS } from '../../utils/bounds';
 import { isAtBottom } from '../../utils/followLogic';
-import { isSameRound } from '../../utils/timeFormat';
+import { readTerminalTextSelection, terminalSelectionRanges } from '../../utils/terminal/terminalSelection';
+import { getSearchableText } from '../../utils/terminalSearch';
 import { getAvailablePluginViews, getTabViewPreference, selectSerialPluginView } from '../../utils/pluginViewRuntime';
 import { notifyError, notifySuccess } from '../../stores/useToastStore';
 import ContextMenu, { type ContextMenuEntry } from '../shared/ContextMenu';
 import PluginViewPicker from '../shared/PluginViewPicker';
-import { buildTerminalContextMenuItems, selectionText } from './terminalContextMenu';
+import { buildTerminalContextMenuItems } from './terminalContextMenu';
 import { writeClipboardText } from '../../utils/clipboard';
 import { useTerminalDisplay } from './useTerminalDisplay';
 import { useTerminalSearch } from './useTerminalSearch';
@@ -81,7 +82,6 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
   const [reclaimingLoan, setReclaimingLoan] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuEntry[] } | null>(null);
-  const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [, forceRender] = useState(0);
 
   // Display config from the stores (selector-grained — only these re-render
@@ -136,7 +136,11 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
 
   useEffect(() => {
     adapterRef.current?.setAvailability({ available: true, visible: !hidden });
-    if (hidden) navigationRef.current?.release();
+    if (hidden) {
+      navigationRef.current?.release();
+      vm.clearSelection();
+      setContextMenu(null);
+    }
   }, [hidden, vm, tabId]);
 
   const previousGroup = useRef<string | null>(null);
@@ -232,10 +236,15 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
     if (group?.members.find(member => member.slotId === tabId)?.status === 'held' && group.ownerParticipantId !== adapter.participantId) timelineCoordinator.realign(tabId);
   }, [tabId]);
   useEffect(() => {
-    const realignAfterSelection = () => { if (window.getSelection()?.isCollapsed) resumeHeldAlignment(); };
+    let hadTextSelection = vm.hasTextSelection;
+    const realignAfterSelection = () => {
+      const hasTextSelection = vm.hasTextSelection;
+      if (!hidden && hadTextSelection && !vm.hasSelection) resumeHeldAlignment();
+      hadTextSelection = hasTextSelection;
+    };
     document.addEventListener('selectionchange', realignAfterSelection);
     return () => document.removeEventListener('selectionchange', realignAfterSelection);
-  }, [resumeHeldAlignment]);
+  }, [hidden, vm, resumeHeldAlignment]);
 
   const onSearchNavigate = useCallback(() => {
     navigationRef.current?.cancel();
@@ -322,8 +331,6 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
 
   // Explicit intent owns the lease. Bare scroll only samples that lease, never
   // acquires ownership or writes scrollLocked (including trusted programmatic scroll).
-  const lastClickSeqRef = useRef<number | null>(null);
-  const contextLineSeqRef = useRef<number | null>(null);
   useEffect(() => {
     const element = containerRef.current;
     if (!element) return;
@@ -431,19 +438,18 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
 
   // Scrollbar drag / middle-click autoscroll: hold the gesture until pointer-up.
   const handlePointerDown = useCallback(
-    (e: React.PointerEvent) => {
+    (e: React.PointerEvent<HTMLDivElement>) => {
       const element = e.currentTarget;
       const rect = element.getBoundingClientRect();
       const verticalScrollbar = e.target === element && e.clientX >= rect.left + element.clientWidth && e.clientY < rect.top + element.clientHeight;
       if (e.button === 1 || (e.button === 0 && verticalScrollbar)) navigationRef.current?.begin(e.pointerId);
-      // Left-button drag on a row starts a native cross-row text selection.
-      // The renderer pins rows the live Range anchors to (selectionchange +
-      // per-render syncPins) — no freeze protocol. Clear any stale selection
-      // first so pins never outlive their browser Range. Scrollbar presses
-      // hit the container itself (no data-seq) and don't touch pins.
+      // Native drag and Shift+click both detach independent follow. Shift+click
+      // is a whole-row action, not a browser text-range extension.
       if (e.button === 0 && TerminalRenderer.seqFromEventTarget(e.target) !== null) {
-        const sel = window.getSelection();
-        if (sel && !sel.isCollapsed) sel.removeAllRanges();
+        if (e.shiftKey) {
+          e.preventDefault();
+          element.focus({ preventScroll: true });
+        } else if (vm.hasRowSelection) vm.setSelectedRange(null);
         // 拖选 = 主动浏览/选择历史数据：脱离滚动锁定。否则 follow pin 在
         // 数据快速刷新时每帧把 scrollTop 钉在增长中的底部，被选中行随内容
         // 增长滚出视口 → 输出区空白。解锁后视口固定，选区稳定；settle 不
@@ -458,96 +464,64 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
 
   const handlePointerUp = useCallback((event: React.PointerEvent) => navigationRef.current?.release(event.pointerId), []);
 
-  // Row click: select range (shift extends from the anchor seq).
-  const handleRowClick = useCallback(
-    (e: React.MouseEvent) => {
-      const seq = TerminalRenderer.seqFromEventTarget(e.target);
-      if (seq === null) return;
-      if (e.shiftKey && lastClickSeqRef.current !== null) {
-        const start = Math.min(lastClickSeqRef.current, seq);
-        const end = Math.max(lastClickSeqRef.current, seq);
-        setSelectedRange({ start, end });
-        vm.setSelectedRange({ start, end });
-        return;
-      }
-      lastClickSeqRef.current = seq;
-      setSelectedRange(null);
-      vm.setSelectedRange(null);
-      resumeHeldAlignment();
-    },
-    [vm, resumeHeldAlignment],
-  );
+  const handleRowClick = useCallback((e: React.MouseEvent) => {
+    vm.selectRow(TerminalRenderer.seqFromEventTarget(e.target), e.shiftKey);
+    if (!vm.hasSelection) resumeHeldAlignment();
+  }, [vm, resumeHeldAlignment]);
 
   const handleSelectAll = useCallback(() => {
-    const sel = window.getSelection();
-    if (sel && containerRef.current) {
-      const range = document.createRange();
-      range.selectNodeContents(containerRef.current);
-      sel.removeAllRanges();
-      sel.addRange(range);
+    containerRef.current?.focus({ preventScroll: true });
+    vm.selectAllVisibleRows();
+  }, [vm]);
+
+  const formatRowSelection = (lines: readonly TerminalLine[]) =>
+    lines.map(line => getSearchableText(line, displayFormat, encoding)).join('\n');
+  const readNativeSelection = (output: HTMLElement) => readTerminalTextSelection(output, function* (from, to) {
+    for (const { seq, line } of vm.visibleRecords(from, to)) {
+      yield { seq, text: getSearchableText(line, displayFormat, encoding) };
     }
-  }, []);
+  });
 
-  // Right-click: record the seq; build the menu from the buffer snapshot.
-  const handleContextMenu = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      const seq = TerminalRenderer.seqFromEventTarget(e.target);
-      contextLineSeqRef.current = seq;
-      const vmLive = vm;
-      const snapshot = vmLive.buffer.snapshot();
-      // The menu works on snapshot ARRAY indices — convert the seq-based
-      // selection range (clamped to the live window).
-      const firstSeq = vmLive.buffer.firstSeq;
-      const lastSeq = vmLive.buffer.lastSeq;
-      const clampSeq = (s: number): number | null => (s >= firstSeq && s <= lastSeq ? s : null);
-      const seqRange =
-        selectedRange !== null
-          ? { start: clampSeq(selectedRange.start), end: clampSeq(selectedRange.end) }
-          : seq !== null
-            ? { start: clampSeq(seq), end: clampSeq(seq) }
-            : null;
-      const range =
-        seqRange && seqRange.start !== null && seqRange.end !== null
-          ? { start: seqRange.start - firstSeq, end: seqRange.end - firstSeq }
-          : null;
-      const isFirstInRound = (idx: number): boolean => {
-        if (idx <= 0) return true;
-        const prev = snapshot[idx - 1];
-        const cur = snapshot[idx];
-        if (!prev || !cur) return true;
-        return !isSameRound(prev, cur);
-      };
-      const items = buildTerminalContextMenuItems({
-        portId: portId ?? sourceId ?? tabId ?? 'replay', // export label, never a send target
-        lines: snapshot,
-        browserSelectionText: selectionText(containerRef.current ?? undefined),
-        range,
-        timestampMode,
-        isFirstInRound,
-        connectedAt: connectedAt ?? null,
-        timestampFormat,
-        encoding,
-        t,
-        onSelectAll: handleSelectAll,
-        onFind: openOrFocusSearch,
-        onClear: portId && !vmLive.readonlySource ? () => vmLive.clear() : undefined,
+  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const native = readNativeSelection(e.currentTarget);
+    const row = TerminalRenderer.seqFromEventTarget(e.target);
+    const logical = native.seqs.length ? [] : vm.snapshotSelectedRows();
+    const selectedLines = logical.length ? logical : (native.seqs.length ? native.seqs : row === null ? [] : [row])
+      .flatMap(seq => {
+        const line = vm.buffer.getBySeq(seq);
+        return line ? [line] : [];
       });
-      setContextMenu({ x: e.clientX, y: e.clientY, items });
-      contextLineSeqRef.current = null;
-    },
-    [vm, portId, sourceId, tabId, selectedRange, timestampMode, connectedAt, timestampFormat, encoding, t, handleSelectAll, openOrFocusSearch],
-  );
+    const { firstSeq, lastSeq } = vm.buffer;
+    const generation = vm.sourceGeneration;
+    const items = buildTerminalContextMenuItems({
+      portId: portId ?? sourceId ?? tabId ?? 'replay', // export label, never a send target
+      hasLines: vm.buffer.length > 0,
+      hasVisibleRows: vm.getVisibleCount() > 0,
+      getLines: () => vm.sourceGeneration === generation ? vm.buffer.snapshot(firstSeq, lastSeq) : [],
+      selectedLines,
+      selection: native.text ? () => native.text : logical.length ? () => formatRowSelection(logical) : null,
+      timestampMode,
+      connectedAt: connectedAt ?? null,
+      timestampFormat,
+      encoding,
+      t,
+      onSelectAll: handleSelectAll,
+      onFind: openOrFocusSearch,
+      onClear: portId && !vm.readonlySource ? () => vm.clear() : undefined,
+    });
+    setContextMenu({ x: e.clientX, y: e.clientY, items });
+  };
 
-  const handleCopy = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
+  const handleCopy = (event: React.ClipboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented) return;
-    const text = selectionText(event.currentTarget);
+    const text = readNativeSelection(event.currentTarget).text || formatRowSelection(vm.snapshotSelectedRows());
     if (!text) return;
-    // Handle the browser's copy event, not a broad Ctrl+C keydown: this keeps
-    // unrelated shortcuts and native editable-control behavior intact.
+    // Handle native selections via the copy event, leaving editable controls
+    // and shortcuts in the rest of the app alone.
     event.preventDefault();
     void writeClipboardText(text).catch(notifyError);
-  }, []);
+  };
 
   const handleSearchClose = useCallback(() => {
     closeSearch();
@@ -577,18 +551,37 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
 
   // Output-only shortcuts must not clear from editable toolbar fields, or
   // bubble to the global active-tab handler and clear a different pane.
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.target !== e.currentTarget) return;
+    const key = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      if (key === 'a') {
+        e.preventDefault();
+        handleSelectAll();
+        return;
+      }
+      // With no native Range, the browser need not dispatch a copy event.
+      if (key === 'c' && vm.hasRowSelection && !terminalSelectionRanges(e.currentTarget).length) {
+        e.preventDefault();
+        const text = formatRowSelection(vm.snapshotSelectedRows());
+        if (text) void writeClipboardText(text).catch(notifyError);
+        return;
+      }
+    }
+    if (key === 'escape' && !searchOpen && vm.hasSelection) {
+      e.preventDefault();
+      vm.clearSelection();
+      resumeHeldAlignment();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
       e.stopPropagation();
       if (portId) vm.clear(); // imported documents are read-only
       return;
     }
-    if (e.target === e.currentTarget &&
-      ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) {
-      beginGesture();
-    }
-  }, [vm, portId, beginGesture]);
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) beginGesture();
+  };
 
   const setScrollLock = useCallback((locked: boolean) => {
     // Pin and jump-to-bottom are new explicit intents: an old wheel/scrollbar
@@ -864,6 +857,7 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
           x={contextMenu.x}
           y={contextMenu.y}
           items={contextMenu.items}
+          trigger={containerRef.current}
           onClose={() => setContextMenu(null)}
         />
       )}

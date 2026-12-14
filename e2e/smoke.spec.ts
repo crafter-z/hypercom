@@ -97,6 +97,62 @@ test.describe('HyperCom smoke tests', () => {
     );
   }
 
+  test('TRX drag, Shift-click and virtualized select-all copy the intended payload', async ({ page }) => {
+    await openCom1Tab(page, true);
+    await page.evaluate(() => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        if (command === 'plugin:clipboard-manager|write_text') {
+          document.body.dataset.copied = (args as { text: string }).text;
+          return;
+        }
+        return invoke(command, args);
+      };
+    });
+    const lines = Array.from({ length: 150 }, (_, i) => 'payload-' + String(i).padStart(3, '0'));
+    await dispatchSerialData(page, 'COM1', lines.join('\n') + '\n');
+    const view = page.locator('.serial-content-layer[data-port-id="COM1"] .terminal-view');
+    await expect(view.locator('.terminal-line').first()).toBeVisible();
+    await page.locator('.serial-content-layer[data-port-id="COM1"] .terminal-jump-btn.top').click();
+    const first = view.locator('.terminal-content').getByText(lines[0], { exact: true });
+    const third = view.locator('.terminal-content').getByText(lines[2], { exact: true });
+    await expect(first).toBeInViewport();
+    const a = (await first.boundingBox())!;
+    const b = (await third.boundingBox())!;
+    await page.mouse.move(a.x + 1, a.y + a.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width - 1, b.y + b.height / 2, { steps: 8 });
+    await page.mouse.up();
+    await page.keyboard.press('Control+c');
+    await expect(page.locator('body')).toHaveAttribute('data-copied', lines.slice(0, 3).join('\n'));
+
+    // Scroll the native Range outside the rendered window, then use the
+    // same browser shortcut: parked text still has to reach the writer.
+    await view.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    await expect(first).not.toBeVisible();
+    await page.evaluate(() => { delete document.body.dataset.copied; });
+    await page.keyboard.press('Control+c');
+    await expect(page.locator('body')).toHaveAttribute('data-copied', lines.slice(0, 3).join('\n'));
+    await view.evaluate(element => { element.scrollTop = 0; });
+    await expect(first).toBeInViewport();
+    await first.click();
+    await third.click({ modifiers: ['Shift'] });
+    await expect(view.locator('.terminal-line.selected')).toHaveCount(3);
+    expect(await page.evaluate(() => window.getSelection()?.isCollapsed)).toBe(true);
+    await page.evaluate(() => { delete document.body.dataset.copied; });
+    await page.keyboard.press('Control+c');
+    await expect(page.locator('body')).toHaveAttribute('data-copied', lines.slice(0, 3).join('\n'));
+
+    await third.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '全选', exact: true }).click();
+    await expect(view).toBeFocused();
+    expect(await view.locator('.terminal-line').count()).toBeLessThan(lines.length);
+    await page.keyboard.press('Control+c');
+    await expect(page.locator('body')).toHaveAttribute('data-copied', lines.join('\n'));
+    await page.keyboard.press('Escape');
+    await expect(view.locator('.terminal-line.selected')).toHaveCount(0);
+  });
+
   test('disconnected guidance never covers retained log rows and returns after clearing', async ({ page }) => {
     await openCom1Tab(page);
     await expect(page.locator('.terminal-empty')).toBeVisible();
@@ -571,8 +627,7 @@ test.describe('HyperCom smoke tests', () => {
     await page.mouse.move(startX, endY, { steps: 5 });
 
     // 拖选期间滚轮向上滚动 —— 起点行滚出视口（issue #17 场景）。
-    // 滚动量须保持选区 ≤ MAX_PINNED_ROWS(600)：15 × 400px ≈ 375 行，
-    // 超限是渲染器的设计上限（pin 集合主动放弃 → 选区随之消亡）。
+    // 滚动量保持在原生选区的停车行预算之内。
     for (let i = 0; i < 15; i++) {
       await page.mouse.wheel(0, -400);
       await page.waitForTimeout(16);

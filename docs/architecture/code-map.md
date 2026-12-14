@@ -21,6 +21,7 @@
 | RX 管线 | `src/utils/rxAssembler.ts`：`RxLineAssembler`；`src/utils/rxPipeline.ts`：`RxPipeline`、`getRxPipeline` | 原始字节组行、rAF 批写、断线/编码切换 flush；主应用只装配一次 |
 | TTY I/O | `src/utils/ttyService.ts`：`ttyService` | per-port 解码、队列、键盘 `send`、显式 `sendData`、`disconnect` |
 | 终端缓冲/渲染 | `src/utils/terminal/TerminalBuffer.ts`：`TerminalBuffer`；`TerminalRenderer.ts`：`TerminalRenderer`；`viewportManager.ts`：`getViewportManager` | 行缓冲脱离 React；显示、搜索、回放复用同一引擎 |
+| 终端选择/复制 | `src/utils/terminal/terminalSelection.ts`：`readTerminalTextSelection`；`viewportManager.ts`：`selectRow`、`selectAllVisibleRows`、`visibleRecords`；`src/utils/clipboard.ts`：`writeClipboardText` | 文字选择按输出区归属；整行选择按 seq 和显示投影；宿主剪贴板共用写入入口 |
 | 终端搜索/过滤 | `src/utils/terminalSearch.ts`；`src/utils/lineFilter.ts`；`src/utils/terminal/search/`：`TerminalSearchSession`；`src/components/MainDisplay/globalTerminalSearch.ts`：`registerGlobalTerminalSearch` | 普通搜索留 manager 快路径；高级匹配只在 Worker，会话增量/取消；组件不扫描或重复解码 |
 | 搜索高级条件入口 | `src/components/MainDisplay/SearchAdvancedOptions.tsx`：`SearchAdvancedOptions`、`countAdvancedSearchOptions` | 本地/全局共用二级浮层，不重复控件、不负责匹配；浮层定位和焦点复用 shared hooks |
 | 顺序/流程调度 | `src/utils/sequential.ts`：`runSequential`；`src/utils/flowRuntime.ts`；`src/utils/flowSchedule.ts`：`advanceFlow` | 循环发送和命令步骤共用 |

@@ -26,8 +26,8 @@
  *     display:none.
  * - Unpinned rows recycle/rewrite freely even mid-drag — no global freeze,
  *   no fullRedraw suppression, no setSelecting API.
- * - `document.selectionchange` (watcher installed while pins exist) clears
- *   dead selections → next render recycles parked rows. Head-trimmed pinned
+ * - `document.selectionchange` schedules the next pin sync and recycles
+ *   rows no longer selected. Head-trimmed pinned
  *   rows park with frozen content until the selection clears (self-limiting
  *   via MAX_PINNED_ROWS).
  *
@@ -85,13 +85,10 @@
  *     Why: Chromium discards/clips a Range when an anchored node is re-parented.
  *     Symptom: selection collapses mid-drag, or rows reorder after re-entering
  *     the window ([30..35, 8..29, 36..44] style corruption).
- * R13 Pinned rows skip content rewrites (innerHTML replacement rebuilds the anchor
- *     text node and kills the Range); any structural change
- *     (`bumpFilterVersion`/`invalidate`/`clear`/`detach`) clears pins; a pin set
- *     beyond MAX_PINNED_ROWS drops itself instead of pinning unbounded DOM.
- *     Why: Range anchors point at live text nodes.
- *     Symptom: selection dies whenever data streams in, or Select-All pins the
- *     entire DOM.
+ * R13 Pin membership — computed from actual DOM Range intersections, bounded
+ *     by MAX_PINNED_ROWS (prioritizing the endpoints). Repaint defers pinned text updates;
+ *     source replacement and explicit selection clear release the Range.
+ *
  * R14 Default fixed mode: geometry comes only from config.rowHeight, with no
  *     row measurements. Optional text-only soft wrap uses TerminalWrapLayout:
  *     batched window measurements, bounded sparse heights, record+offset anchors.
@@ -116,12 +113,11 @@ import type {
   TimestampFormat,
 } from '../../types';
 import { countVisibleSeqs, mapScrollTop, physicalRowCount, sourceTimeMs, type TerminalSource, type TerminalGeometryAnchor } from './TerminalSource';
-import { bytesToSpacedHex } from '../hexFormat';
-import { getLineText } from '../lineText';
 import { applyHighlightSets, escapeHtml } from '../highlightEngine';
 import { renderProtocolLine } from '../protocolRenderer';
 import { formatTerminalTimestampAdj, isSameRound } from '../timeFormat';
-import { markSearchMatchesInHtml } from '../terminalSearch';
+import { getSearchableText, markSearchMatchesInHtml } from '../terminalSearch';
+import { clearTerminalTextSelection, terminalSelectionRanges } from './terminalSelection';
 import { TerminalWrapLayout, type WrapProjection, type WrapRow } from './TerminalWrapLayout';
 
 export interface RendererConfig {
@@ -137,13 +133,6 @@ export interface RendererConfig {
   timestampMode: 'perLine' | 'perRound';
   highlightRuleSets: HighlightRuleSet[];
   connectedAt: number | null;
-}
-
-/** One live selection range translated into the buffer's seq space
- *  (startSeq ≤ endSeq, inclusive — the whole span holds selected text). */
-interface SelectionSeqSpan {
-  startSeq: number;
-  endSeq: number;
 }
 
 /** Per-render view description, built by the viewport manager. */
@@ -183,10 +172,7 @@ const OVERSCAN_ROWS = 12;
  *  a setLimits shrink can move the head arbitrarily far — the anchor restores
  *  the reading position only for the latter (issue #10). */
 const LARGE_TRIM_ROWS = 2_500;
-/** Cap on pinned rows: a selection spanning more rows than this breaks its
- *  own pins (rows recycle) instead of pinning unbounded DOM. Chromium's
- *  wheel-during-drag extends the range, so this is reachable; 600 rows of
- *  continuously selected content is far beyond any plausible reading use. */
+/** Bound the number of real DOM rows retained by a native Range. */
 const MAX_PINNED_ROWS = 600;
 /** Detached-node pool cap — bounds DOM churn during fast scrolls. */
 const POOL_CAP = 64;
@@ -229,7 +215,7 @@ export class TerminalRenderer {
   /** Live native selection → seq spans ("pins"). Pinned rows are never
    *  re-parented: they stay flow rows in-window, or park (display:none)
    *  outside it. See class doc. */
-  private selectionSpans: SelectionSeqSpan[] | null = null;
+  private pinnedSeqs = new Set<number>();
   /** document.selectionchange watcher (installed on first pin). */
   private selectionWatcher: (() => void) | null = null;
   private renderedSearchQuery = '';
@@ -299,6 +285,7 @@ export class TerminalRenderer {
   /** Detach from the container. Active rows + pool are dropped — a subsequent
    *  attach is a full rebuild (`attachToContainer` sets fullRedraw). */
   detach(): void {
+    this.clearTextSelection();
     if (this.onScrollHandler && this.container) {
       this.container.removeEventListener('scroll', this.onScrollHandler);
       this.onScrollHandler = null;
@@ -321,12 +308,12 @@ export class TerminalRenderer {
     // let a re-attach restore the reading position (see attachToContainer).
     this.active.clear();
     this.pool = [];
-    this.clearPins();
     this.fullRedraw = true;
   }
 
   /** Drop all DOM rows (clear). Pool is discarded — seqs are invalid. */
   clear(): void {
+    this.clearTextSelection();
     this.wrapLayout?.clear();
     this.active.clear();
     this.pool = [];
@@ -350,20 +337,15 @@ export class TerminalRenderer {
     this.detach();
   }
 
-  /** Mark every row dirty (config change / buffer replacement). Structural
-   *  changes (R13) also drop selection pins — their anchors may be rewritten. */
+  /** Mark every row dirty after replacing or refreshing the source. */
   invalidate(): void {
-    this.clearPins();
     this.wrapLayout?.clear();
     this.fullRedraw = true;
   }
 
-  /** Invalidate cached visIdx positions (filter/search list changed).
-   *  A view change underneath a live selection invalidates it — pins are
-   *  dropped (matches Chromium's own clipping semantics on structure change). */
+  /** Invalidate cached visIdx positions; the next pass still respects live pins. */
   bumpFilterVersion(): void {
     this.filterVersion++;
-    this.clearPins();
     this.fullRedraw = true;
   }
 
@@ -392,113 +374,52 @@ export class TerminalRenderer {
 
   // ==================== Selection pins ====================
 
-  /** Refresh the pin set from the browser's live selection. Rows intersected
-   *  by any live range are protected (see class doc). Called at the top of
-   *  every render pass. */
+  /** Pin existing nodes actually intersected by the Range, not every seq
+   * between two endpoints. Filtered seqs can be arbitrarily far apart,
+   * and fresh nodes inside a gap still need their initial content. */
   private syncPins(): void {
-    this.selectionSpans = this.captureSelectionSeqSpans();
-    if (this.selectionSpans === null) {
-      // Whole-layer selection (Select-All) has no row anchors: a previously
-      // installed watcher has nothing to protect and must not leak.
-      if (this.selectionWatcher) this.clearPins();
-      return;
+    const ranges = this.container ? terminalSelectionRanges(this.container) : [];
+    if (!ranges.length) { this.clearPins(); return; }
+    this.pinnedSeqs.clear();
+    // Browser-wide Ctrl+A never belongs to this container. An element-bound
+    // Range, however, can be produced by dragging across its edge; pin those
+    // existing rows just like ranges whose endpoints are both text nodes.
+    // Keep the native endpoints even after the pin budget fills up. Interior
+    // nodes can be recycled; copy fills any remaining gaps from the source.
+    for (const range of ranges) {
+      for (const node of [range.startContainer, range.endContainer]) {
+        const seq = TerminalRenderer.seqFromEventTarget(node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement);
+        if (seq !== null && this.active.has(seq) && this.pinnedSeqs.size < MAX_PINNED_ROWS) this.pinnedSeqs.add(seq);
+      }
     }
-    this.ensureWatcher();
-    let pinnedRows = 0;
-    for (const span of this.selectionSpans) pinnedRows += span.endSeq - span.startSeq + 1;
-    if (pinnedRows > MAX_PINNED_ROWS) this.clearPins();
+    for (const [seq, { node }] of this.active) {
+      if (this.pinnedSeqs.size >= MAX_PINNED_ROWS) break;
+      if (ranges.some(range => range.intersectsNode(node))) this.pinnedSeqs.add(seq);
+    }
+    if (this.pinnedSeqs.size && !this.selectionWatcher) {
+      this.selectionWatcher = () => this.onRenderNeeded?.();
+      this.container?.ownerDocument.addEventListener('selectionchange', this.selectionWatcher);
+    }
   }
 
-  /** Drop all pins (and the watcher). Parked rows recycle on the next stale
-   *  pass; the visual `.selected` path (shift+click) is pin-independent. */
   clearPins(): void {
-    this.selectionSpans = null;
+    this.pinnedSeqs.clear();
     if (this.selectionWatcher) {
-      document.removeEventListener('selectionchange', this.selectionWatcher);
+      this.container?.ownerDocument.removeEventListener('selectionchange', this.selectionWatcher);
       this.selectionWatcher = null;
     }
   }
 
   /** Test/dev hook: number of active rows currently pinned. */
-  pinnedCount(): number {
-    if (this.selectionSpans === null) return 0;
-    let n = 0;
-    for (const seq of this.active.keys()) {
-      if (this.seqInSelection(seq)) n++;
-    }
-    return n;
-  }
+  pinnedCount(): number { return this.pinnedSeqs.size; }
 
-  /** Install the document-level watcher once a pin exists: the moment the
-   *  browser drops the selection (click elsewhere, Esc, programmatic clear),
-   *  schedule a render so parked rows recycle on the next pass. */
-  private ensureWatcher(): void {
-    if (this.selectionWatcher || typeof document === 'undefined') return;
-    this.selectionWatcher = () => {
-      if (this.selectionSpans === null) return;
-      if (this.hasLiveSelection()) return;
-      this.clearPins();
-      this.onRenderNeeded?.();
-    };
-    document.addEventListener('selectionchange', this.selectionWatcher);
+  clearTextSelection(): void {
+    if (this.container) clearTerminalTextSelection(this.container);
+    this.clearPins();
   }
 
   hasLiveSelection(): boolean {
-    const sel = window.getSelection?.();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
-    const layer = this.contentLayer;
-    if (!layer) return false;
-    for (let i = 0; i < sel.rangeCount; i++) {
-      const r = sel.getRangeAt(i);
-      if (r.collapsed) continue;
-      if (layer.contains(r.startContainer) || layer.contains(r.endContainer)) return true;
-    }
-    return false;
-  }
-
-  /** Translate the live browser selection into pinned seq spans. Whole-layer
-   *  selections (Select-All — endpoints on the container/layer) are excluded:
-   *  they do not anchor on row nodes and would pin the entire DOM. */
-  private captureSelectionSeqSpans(): SelectionSeqSpan[] | null {
-    const sel = window.getSelection?.();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
-    const container = this.container;
-    const layer = this.contentLayer;
-    if (!container || !layer) return null;
-    const spans: SelectionSeqSpan[] = [];
-    for (let i = 0; i < sel.rangeCount; i++) {
-      const r = sel.getRangeAt(i);
-      if (r.collapsed) continue;
-      if (r.startContainer === container || r.endContainer === container) continue;
-      if (r.startContainer === layer || r.endContainer === layer) continue;
-      if (!layer.contains(r.startContainer) && !layer.contains(r.endContainer)) continue;
-      const a = this.seqFromNode(r.startContainer);
-      const b = this.seqFromNode(r.endContainer);
-      if (a === null || b === null) continue;
-      spans.push({ startSeq: Math.min(a, b), endSeq: Math.max(a, b) });
-    }
-    return spans.length > 0 ? spans : null;
-  }
-
-  /** Closest row seq for any node inside a row (or null outside rows). */
-  private seqFromNode(node: Node): number | null {
-    let el: Element | null = node instanceof Element ? node : node.parentElement;
-    while (el && el !== this.contentLayer) {
-      if (el.hasAttribute?.('data-seq')) {
-        const n = Number(el.getAttribute('data-seq'));
-        return Number.isFinite(n) ? n : null;
-      }
-      el = el.parentElement;
-    }
-    return null;
-  }
-
-  private seqInSelection(seq: number): boolean {
-    if (this.selectionSpans === null) return false;
-    for (const s of this.selectionSpans) {
-      if (seq >= s.startSeq && seq <= s.endSeq) return true;
-    }
-    return false;
+    return !!this.container && terminalSelectionRanges(this.container).length > 0;
   }
 
   // ==================== Main render pass ====================
@@ -516,7 +437,7 @@ export class TerminalRenderer {
 
     // Refresh pin state from the live selection every pass (cheap; keeps
     // pins honest even if a selectionchange was coalesced away).
-    if (this.hasLiveSelection()) this.syncPins();
+    this.syncPins();
 
     const rowHeight = this.config.rowHeight;
     const firstSeq = buffer.firstSeq;
@@ -548,8 +469,8 @@ export class TerminalRenderer {
     if (this.wrapping) {
       const layout = this.wrapLayout ??= new TerminalWrapLayout(rowHeight, this.anchorSeq);
       layout.render(container, headSpacer, tailSpacer, this.wrappedProjection(buffer, view), rowHeight,
-        view.followEnabled && !view.gestureActive && view.frozenSeq === null,
-        view.gestureActive, this.hasLiveSelection(),
+        view.followEnabled && !view.gestureActive && view.frozenSeq === null && !this.pinnedSeqs.size,
+        view.gestureActive, this.pinnedSeqs.size > 0,
         (first, last) => this.renderWindow(buffer, view, frozen, first, last, true)!,
         () => this.onRenderNeeded?.());
       this.anchorSeq = layout.anchor?.seq ?? this.anchorSeq;
@@ -577,7 +498,7 @@ export class TerminalRenderer {
     // even though `locked` remains true (issue #18). followEnabled is already
     // paused-aware, but the renderer also guards directly so a follow pin
     // cannot fire while frozen.
-    const follow = view.followEnabled && !view.gestureActive && view.frozenSeq === null;
+    const follow = view.followEnabled && !view.gestureActive && view.frozenSeq === null && !this.pinnedSeqs.size;
     const headAdvance = firstSeq - this.lastRenderedFirstSeq;
     // Restore the reading position on ANY head trim (non-follow, no gesture,
     // no live selection): a small rolling-window eviction advances firstSeq by
@@ -590,7 +511,7 @@ export class TerminalRenderer {
       !this.suppressAnchorRestore &&
       !follow &&
       !view.gestureActive &&
-      this.selectionSpans === null &&
+      !this.pinnedSeqs.size &&
       (this.restoreAnchorOnAttach ||
         headAdvance >= LARGE_TRIM_ROWS ||
         (headAdvance > 0 && this.anchorSeq !== null && this.anchorSeq >= firstSeq));
@@ -669,7 +590,7 @@ export class TerminalRenderer {
     for (const [seq, row] of this.active) {
       const visIdx = this.seqToVisIdx(seq, view, buffer, frozen);
       if (visIdx !== null && row.version === this.filterVersion && visIdx >= firstVisIdx && visIdx <= lastVisIdx) continue;
-      if (this.seqInSelection(seq)) row.node.style.display = 'none';
+      if (this.pinnedSeqs.has(seq)) row.node.style.display = 'none';
       else { this.recycle(row); this.active.delete(seq); }
     }
     for (let visIdx = firstVisIdx; visIdx <= lastVisIdx; visIdx++) {
@@ -692,7 +613,7 @@ export class TerminalRenderer {
       const needsWrite = isNew || row.deferredRedraw || this.fullRedraw || searchChanged ||
         (currentMatchChanged && (seq === this.renderedCurrentMatchSeq || seq === view.currentMatchSeq)) ||
         row.node.dataset.renderedSeq !== String(seq);
-      const dirty = !!needsWrite && !this.seqInSelection(seq);
+      const dirty = !!needsWrite && !this.pinnedSeqs.has(seq);
       row.deferredRedraw = !!needsWrite && !dirty;
       if (dirty) {
         this.writeRowContent(row.node, line, seq, buffer, view);
@@ -922,11 +843,7 @@ export class TerminalRenderer {
     if (line.parsedFields && line.parsedFields.length > 0) {
       html = renderProtocolLine(line, c.encoding, c.displayFormat === 'hex');
     } else {
-      const displayText =
-        c.displayFormat === 'hex' && line.rawData
-          ? bytesToSpacedHex(line.rawData)
-          : getLineText(line, c.encoding);
-      html = applyHighlightSets(displayText, c.highlightRuleSets);
+      html = applyHighlightSets(getSearchableText(line, c.displayFormat, c.encoding), c.highlightRuleSets);
     }
 
     const spans = view.searchSpansForSeq?.(seq);

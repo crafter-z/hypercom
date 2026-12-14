@@ -6,7 +6,7 @@ export async function runTerminalWrapChecks(page: Page) {
     const root = '/src/';
     const { TerminalBuffer } = await import(root + 'utils/terminal/TerminalBuffer.ts');
     const { TerminalRenderer } = await import(root + 'utils/terminal/TerminalRenderer.ts');
-    const { selectionText } = await import(root + 'components/MainDisplay/terminalContextMenu.ts');
+    const { readTerminalTextSelection } = await import(root + 'utils/terminal/terminalSelection.ts');
     const container = document.createElement('div'); container.className = 'terminal-view';
     Object.assign(container.style, { position: 'fixed', top: '0', left: '0', width: '420px', height: '260px', fontSize: '14px', lineHeight: '21px', fontFamily: 'Consolas, monospace', zIndex: '99999' });
     document.body.append(container);
@@ -50,11 +50,11 @@ export async function runTerminalWrapChecks(page: Page) {
       const content = container.querySelector('[data-seq="210"] .terminal-content')!;
       const selection = window.getSelection()!; selection.removeAllRanges();
       const range = document.createRange(); range.selectNodeContents(content); selection.addRange(range);
-      const selectedText = selectionText(), firstChild = content.firstChild;
+      const selectedText = readTerminalTextSelection(container).text, firstChild = content.firstChild;
       container.style.width = '310px'; render();
-      const selectionPreserved = content.firstChild === firstChild && selectionText() === selectedText;
+      const selectionPreserved = content.firstChild === firstChild && readTerminalTextSelection(container).text === selectedText;
       renderer.scrollToSeq(500, 'start', buffer, view); render();
-      const parkedCopy = selectionText() === selectedText;
+      const parkedCopy = readTerminalTextSelection(container).text === selectedText;
       selection.removeAllRanges(); document.dispatchEvent(new Event('selectionchange')); render();
       const pinsReleased = !container.querySelector('[data-seq="210"]');
       view = { ...view, searchQuery: '', matchSet: null, currentMatchSeq: -1 };

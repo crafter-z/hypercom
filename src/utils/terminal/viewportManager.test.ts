@@ -268,6 +268,25 @@ describe('TerminalViewportManager replaceAll / clear / applyLimits', () => {
   });
 });
 
+describe('TerminalViewportManager row selection', () => {
+  it('shrinks a selection on eviction without selecting new records or reusing a retired anchor', () => {
+    const vm = new TerminalViewportManager('selection', { maxLines: 3 });
+    const line = (content: string) => ({ ...makeLine(content), content });
+    vm.appendLines(['a', 'b', 'c'].map(line));
+    const first = vm.buffer.firstSeq;
+    vm.selectRow(first, false);
+    vm.selectRow(first + 1, true);
+    vm.appendLine(line('d'));
+    expect(vm.snapshotSelectedRows().map(line => line.content)).toEqual(['b']);
+    vm.selectRow(first + 3, true);
+    expect(vm.snapshotSelectedRows().map(line => line.content)).toEqual(['d']);
+    vm.applyLimits({ maxLines: 1 });
+    vm.appendLine(line('e'));
+    expect(vm.hasRowSelection).toBe(false);
+    vm.dispose();
+  });
+});
+
 describe('TerminalViewportManager subscription', () => {
   it('notifies listeners on render passes (data ingest)', () => {
     // No renderer attached — requestRender is skipped, so subscribe fires

@@ -576,45 +576,47 @@ describe('TerminalRenderer selection pins (issue #18)', () => {
     expect(container.querySelector('[data-seq="5"]')).toBeNull();
   });
 
-  it('clears pins when the selection spans more than MAX_PINNED_ROWS (600)', () => {
+  it('pins sparse filtered results by actual DOM rows, not the distance between seqs', () => {
     fill(buf, range1000(0));
-    container.scrollTop = 0;
-    renderer.render(buf, identityView({ followEnabled: false }));
-    // Build a live selection anchored at row 0. Then scroll far and extend
-    // the range's endpoint to a row whose seq makes the span 0..630 = 631
-    // rows > 600 → the renderer must drop pins entirely (rows recycle
-    // normally). Chromium's wheel-during-drag extends the range the same way.
-    const sel = window.getSelection()!;
-    const range = document.createRange();
-    const a = container.querySelector('[data-seq="0"] .terminal-content') as HTMLElement;
-    const b = container.querySelector('[data-seq="10"] .terminal-content') as HTMLElement;
-    range.setStart(a.firstChild!, 0);
-    range.setEnd(b.firstChild!, 1);
-    sel.addRange(range);
-    renderer.render(buf, identityView({ followEnabled: false })); // syncPins: 0..10
-    expect(renderer.pinnedCount()).toBe(11);
-
-    container.scrollTop = 620 * ROW_HEIGHT;
-    renderer.render(buf, identityView({ followEnabled: false }));
-    // Row 0 is parked (pinned); re-anchor the range end deep below.
-    const c = container.querySelector('[data-seq="630"] .terminal-content') as HTMLElement;
-    range.setEnd(c.firstChild!, 1);
-    sel.removeAllRanges();
-    sel.addRange(range);
-    renderer.render(buf, identityView({ followEnabled: false }));
-    // Span 0..630 = 631 rows > 600 → pins cleared entirely.
-    expect(renderer.pinnedCount()).toBe(0);
-    // Rows recycle normally: nothing parked.
-    const parked = Array.from(container.querySelectorAll('.terminal-line')).filter(
-      (r) => (r as HTMLElement).style.display === 'none',
-    );
-    expect(parked.length).toBe(0);
-    // And a normal selection still pins afterwards.
+    const view = identityView({ visibleSeqs: [0, 500, 999], followEnabled: false });
+    renderer.render(buf, view);
+    selectRows(0, 999);
+    renderer.render(buf, view);
+    expect(renderer.pinnedCount()).toBe(3);
     clearSelection();
+  });
+
+  it('bounds retained nodes without dropping the endpoints of a large native Range', () => {
+    Object.defineProperty(container, 'clientHeight', { value: ROW_HEIGHT * 610, configurable: true });
+    fill(buf, range1000(0));
+    const view = identityView({ followEnabled: false });
+    renderer.render(buf, view);
+    const selection = selectRows(0, 609);
+    const { startContainer, endContainer } = selection.getRangeAt(0);
+    renderer.render(buf, view);
+    expect(renderer.pinnedCount()).toBe(600);
+    Object.defineProperty(container, 'clientHeight', { value: CLIENT_HEIGHT });
+    container.scrollTop = 800 * ROW_HEIGHT;
+    renderer.render(buf, view);
+    expect(selection.getRangeAt(0).startContainer).toBe(startContainer);
+    expect(selection.getRangeAt(0).endContainer).toBe(endContainer);
+    expect(renderer.pinnedCount()).toBe(600);
+    clearSelection();
+  });
+
+  it('writes newly exposed rows between existing Range endpoints', () => {
+    fill(buf, range1000(0));
     renderer.render(buf, identityView({ followEnabled: false }));
-    selectRows(620, 625);
+    const selection = selectRows(0, 10);
     renderer.render(buf, identityView({ followEnabled: false }));
-    expect(renderer.pinnedCount()).toBe(6);
+    container.scrollTop = 80 * ROW_HEIGHT;
+    renderer.render(buf, identityView({ followEnabled: false }));
+    const range = selection.getRangeAt(0);
+    range.setEnd(container.querySelector('[data-seq="80"] .terminal-content')!.firstChild!, 1);
+    container.scrollTop = 40 * ROW_HEIGHT;
+    renderer.render(buf, identityView({ followEnabled: false }));
+    expect(container.querySelector('[data-seq="40"] .terminal-content')?.textContent).toBe('40');
+    clearSelection();
   });
 
   it('pinnedCount reflects the active pinned rows and drops to zero after clear', () => {

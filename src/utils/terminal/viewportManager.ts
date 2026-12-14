@@ -143,7 +143,10 @@ export class TerminalViewportManager {
     this.searchRevealAll = false;
     this.revealedHit = null;
     this.searchOverlayVersion++;
-    if (changedVisibility) this.rebuildTimeIndex();
+    if (changedVisibility) {
+      this.clearSelection();
+      this.rebuildTimeIndex();
+    }
     this.renderer?.bumpFilterVersion();
     this.requestRender();
   }
@@ -155,6 +158,7 @@ export class TerminalViewportManager {
       if (line && !linePassesFilter(line, this.filterDirection, this.filterKeyword, this.getEncoding(), this.filterHideAsciiNoise)) {
         // An explicit hit navigation may temporarily reveal filtered records,
         // without copying a million-entry filter array or changing user settings.
+        this.clearSelection();
         this.searchRevealAll = true;
         this.rebuildTimeIndex();
         this.renderer?.bumpFilterVersion();
@@ -166,6 +170,7 @@ export class TerminalViewportManager {
   // Display pass-through.
   private frozenSeq: number | null = null;
   private selectedRange: { start: number; end: number } | null = null;
+  private selectionAnchor: number | null = null;
   private locked = true;
   private gestureActive = false;
   /** Labels used by the current match lists, not a second display-state source. */
@@ -232,6 +237,7 @@ export class TerminalViewportManager {
         this.dropTrimmedSeq(s);
       }
     }
+    if (trimmed) this.trimRowSelection();
     this.requestRender();
     return trimmed;
   }
@@ -263,7 +269,6 @@ export class TerminalViewportManager {
     // Keep the pause state aligned with the UI toggle: a paused view freezes
     // at the (now empty) tail instead of silently resuming follow.
     this.frozenSeq = wasPaused ? this.buffer.lastSeq : null;
-    this.selectedRange = null;
     this.filtered = { seqs: [], offset: 0 };
     this.matches = { seqs: [], offset: 0 };
     this.currentMatch = 0;
@@ -282,6 +287,7 @@ export class TerminalViewportManager {
       this.matchSetCache?.delete(seq);
     }
     this.sourceRevisionValue++;
+    this.trimRowSelection();
     this.pruneTrimmed();
     this.requestRender();
   }
@@ -292,6 +298,7 @@ export class TerminalViewportManager {
   setFilter(direction: DirectionFilter, keyword: string, hideAsciiNoise = false): void {
     const noiseChanged = hideAsciiNoise !== this.filterHideAsciiNoise;
     if (noiseChanged || direction !== this.filterDirection || keyword !== this.filterKeyword) {
+      this.clearSelection();
       this.searchContextGeneration = ++nextSearchGeneration;
       this.revealedHit = null;
     }
@@ -309,7 +316,7 @@ export class TerminalViewportManager {
 
   /** Visible line count for the FilterBar readout (respects pause). */
   getVisibleCount(): number {
-    return countVisibleSeqs(this.buffer, this.filterActive && !this.searchRevealAll ? this.filtered.seqs : null, this.filtered.offset, this.frozenSeq);
+    return countVisibleSeqs(this.buffer, this.visibleSeqs(), this.filtered.offset, this.frozenSeq);
   }
 
   setPaused(paused: boolean): void {
@@ -485,9 +492,86 @@ export class TerminalViewportManager {
 
   setSelectedRange(range: { start: number; end: number } | null): void {
     this.selectedRange = range;
-    this.requestRender();
+    this.trimRowSelection();
+    this.requestRender(false);
   }
 
+  private trimRowSelection(): void {
+    const { firstSeq, lastSeq } = this.buffer;
+    if (this.selectionAnchor !== null && this.selectionAnchor < firstSeq) this.selectionAnchor = null;
+    if (!this.selectedRange) return;
+    const start = Math.max(firstSeq, this.selectedRange.start);
+    const end = Math.min(lastSeq, this.selectedRange.end);
+    this.selectedRange = start <= end ? { start, end } : null;
+  }
+
+  selectRow(seq: number | null, extend: boolean): void {
+    if (seq !== null && (seq < this.buffer.firstSeq || seq > this.buffer.lastSeq)) seq = null;
+    if (extend && seq !== null) {
+      this.renderer?.clearTextSelection();
+      const anchor = this.selectionAnchor ??= seq;
+      this.setSelectedRange({ start: Math.min(anchor, seq), end: Math.max(anchor, seq) });
+    } else {
+      this.selectionAnchor = seq;
+      this.setSelectedRange(null);
+    }
+  }
+
+  selectAllVisibleRows(): void {
+    this.clearSelection();
+    const count = this.getVisibleCount();
+    if (!count) return;
+    const seqs = this.visibleSeqs();
+    const start = seqs?.[this.filtered.offset] ?? this.buffer.firstSeq;
+    const end = seqs?.[this.filtered.offset + count - 1] ?? start + count - 1;
+    this.selectionAnchor = start;
+    this.setSelectedRange({ start, end });
+  }
+
+  clearSelection(): void {
+    this.renderer?.clearTextSelection();
+    this.selectionAnchor = null;
+    this.setSelectedRange(null);
+  }
+
+  get hasRowSelection(): boolean { return this.selectedRange !== null; }
+  get hasTextSelection(): boolean { return !!this.renderer?.hasSelection; }
+  get hasSelection(): boolean { return this.hasRowSelection || this.hasTextSelection; }
+
+  private visibleSeqs(): number[] | null {
+    return this.filterActive && !this.searchRevealAll ? this.filtered.seqs : null;
+  }
+
+  /** Only surviving rows in the effective projection, not hidden intermediate
+   * seqs. Read on copy, never on selection/scroll/render. */
+  snapshotSelectedRows(): TerminalLine[] {
+    if (!this.selectedRange) return [];
+    const { start, end } = this.selectedRange;
+    return Array.from(this.visibleRecords(start, end), record => record.line);
+  }
+
+  /** Read retained, visible records in an inclusive interval. Used only at
+   * copy time, including when a drag crosses a virtualized gap. */
+  *visibleRecords(from: number, to: number): Iterable<{ seq: number; line: TerminalLine }> {
+    const start = Math.max(from, this.buffer.firstSeq);
+    const end = Math.min(to, this.frozenSeq ?? to, this.buffer.lastSeq);
+    if (start > end) return;
+    const seqs = this.visibleSeqs();
+    if (seqs) {
+      const first = upperBoundSeq(seqs, start - 1, this.filtered.offset);
+      const last = upperBoundSeq(seqs, end, first);
+      for (let i = first; i < last; i++) {
+        const seq = seqs[i];
+        const line = this.buffer.getBySeq(seq);
+        if (line) yield { seq, line };
+      }
+    } else {
+      for (let seq = start; seq <= end; seq++) {
+        const line = this.buffer.getBySeq(seq);
+        if (line) yield { seq, line };
+      }
+    }
+  }
 
   setLocked(locked: boolean): void {
     this.locked = locked;
@@ -637,7 +721,7 @@ export class TerminalViewportManager {
     }
     const found = this.lookupTime(request.timeMs);
     if (found.seq === undefined) return found;
-    if (this.selectedRange || this.renderer?.hasSelection) {
+    if (this.hasSelection) {
       this.heldTimelineRequest = request;
       return { status: 'held', actualTimeMs: this.readTimelineAnchor()?.timeMs ?? null };
     }
@@ -695,6 +779,9 @@ export class TerminalViewportManager {
   }
 
   private invalidateSource(): void {
+    this.selectionAnchor = null;
+    this.selectedRange = null;
+    this.renderer?.clearTextSelection();
     this.searchRevealAll = false;
     this.searchContextGeneration = ++nextSearchGeneration;
     this.advancedSnapshot = null;
@@ -804,7 +891,7 @@ export class TerminalViewportManager {
       const renderer = this.renderer;
       if (!renderer?.attached || this.destroyed) return;
       let seekApplied = false;
-      if (this.heldTimelineRequest && !renderer.hasSelection && !this.selectedRange) {
+      if (this.heldTimelineRequest && !this.hasSelection) {
         const held = this.heldTimelineRequest;
         this.heldTimelineRequest = null;
         if (!held.signal?.aborted && (held.isCurrent?.() ?? true)) void this.seekTimeline(held);
@@ -813,7 +900,7 @@ export class TerminalViewportManager {
       if (seek) {
         if (seek.options.signal?.aborted || !(seek.options.isCurrent?.() ?? true) || seek.generation !== this.sourceGeneration) {
           this.finishPendingSeek('aborted');
-        } else if (renderer.hasSelection || this.selectedRange) {
+        } else if (this.hasSelection) {
           this.finishPendingSeek('held');
         } else if (seek.followTail) {
           if (!this.timelineLiveFollow) this.finishPendingSeek('aborted');
@@ -853,11 +940,9 @@ export class TerminalViewportManager {
     const advanced = !!this.advancedSpec || !!this.revealedHit;
     const currentHit = this.revealedHit && this.isSearchHitValid(this.revealedHit)
       ? this.revealedHit : this.advancedSnapshot?.hits[this.currentMatch];
-    const locked = this.timelineGrouped
-      ? this.timelineLiveFollow && !this.selectedRange && !this.renderer?.hasSelection
-      : this.locked;
+    const locked = (this.timelineGrouped ? this.timelineLiveFollow : this.locked) && !this.hasSelection;
     return {
-      visibleSeqs: this.filterActive && !this.searchRevealAll ? this.filtered.seqs : null,
+      visibleSeqs: this.visibleSeqs(),
       visibleSeqsOffset: this.filterActive && !this.searchRevealAll ? this.filtered.offset : 0,
       frozenSeq: this.frozenSeq,
       matchSet: searchActive && !advanced ? this.cachedMatchSet() : null,

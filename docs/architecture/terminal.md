@@ -7,7 +7,7 @@ TRX 行级终端的行缓冲与渲染，**脱离 React 调度**。数据路径�
 | 模块 | 文件 | 职责 |
 |---|---|---|
 | `TerminalBuffer` | `src/utils/terminal/TerminalBuffer.ts` | 环形缓冲区：O(1) 追加/裁剪、稳定 seq（裁剪只移动 [firstSeq,lastSeq] 窗口，存活行 seq 不变）、`maxLines` 行容量（超限**逐行覆盖最旧**，滚动窗口）、`snapshot`/`replaceAll`/`clear`/`setLimits` |
-| `TerminalRenderer` | `src/utils/terminal/TerminalRenderer.ts` | 直接 DOM 引擎（流式布局）：contentLayer = `[headSpacer][行…][tailSpacer]`，行是**普通文档流**子元素（默认固定行高，软换行时按需测量），spacer 承载屏外空间——**DOM 顺序 == 视觉顺序由结构保证**（旧 absolute+translateY 格子与整套顺序维护机制——insertRowInOrder/每帧排序修复/脱链防御——结构性删除）；新行只相对 spacer 或更大 visIdx 的行插入（`findFlowAnchor`，含已停车行）；**选区钉住**：活选区触及的行永不回收/不重写——窗内=文档流行、窗外=**原地停车**（`display:none`，同父不换父，探针证实 Chromium 换父即丢选区），`selectionchange` 监听器在选区消失后下一帧回收停车行，`MAX_PINNED_ROWS=600` 超限优雅降级；同帧钉底、head 前进即锚点恢复（`LARGE_TRIM_ROWS` 只保留给 `setLimits` 收缩的大跳变，重新 attach（弹窗回贴/换容器）也按 `anchorSeq` 还原阅读位置）、`seqToVisIdx`/`visIdxToSeq` 支持过滤列表、frozen null 归一化全部保留 |
+| `TerminalRenderer` | `src/utils/terminal/TerminalRenderer.ts` | 直接 DOM 引擎（流式布局）：contentLayer = `[headSpacer][行…][tailSpacer]`，行是**普通文档流**子元素（默认固定行高，软换行时按需测量），spacer 承载屏外空间——**DOM 顺序 == 视觉顺序由结构保证**（旧 absolute+translateY 格子与整套顺序维护机制——insertRowInOrder/每帧排序修复/脱链防御——结构性删除）；新行只相对 spacer 或更大 visIdx 的行插入（`findFlowAnchor`，含已停车行）；**选区钉住**：活选区触及的行永不回收/不重写——窗内=文档流行、窗外=**原地停车**（`display:none`，同父不换父，探针证实 Chromium 换父即丢选区），`selectionchange` 监听器在选区消失后下一帧回收停车行，`MAX_PINNED_ROWS=600` 超限时优先保留端点；同帧钉底、head 前进即锚点恢复（`LARGE_TRIM_ROWS` 只保留给 `setLimits` 收缩的大跳变，重新 attach（弹窗回贴/换容器）也按 `anchorSeq` 还原阅读位置）、`seqToVisIdx`/`visIdxToSeq` 支持过滤列表、frozen null 归一化全部保留 |
 | `TerminalViewportManager` | `src/utils/terminal/viewportManager.ts` | 实时/只读来源枢纽：renderer 生命周期、增量/可取消分块过滤搜索、frozen 上界、时间索引、rAF latest-wins seek；`subscribe` 仅几何/非 React render 通知，`subscribeReadouts` 只在数据/计数/加载状态变化时刷新壳；搜索 Set 增量维护 |
 | 适配面 | `viewportManager.ts` 模块级函数 | `appendTerminalLine(s)`/`clearTerminal`/`replaceTerminalLines`/`snapshotTerminalLines`/`normalizeReceivedTerminalLines`/`releaseViewportManager`/`getViewportManager`，另有 `hasViewportManager`/`getManagerPortIds` 查询（不创建实例）——非 React 调用方（TX 回显/工具输出/回放/弹窗/热键/配置限额同步）一律走这里，**不再碰 useTerminalStore 的行 API** |
 
@@ -35,7 +35,10 @@ renderer 使用有界物理高度映射，避免百万行 × 大字号直接要�
 
 - **frozen 归一化**：frozen 参数为 null 时必须归一化为 `Number.MAX_SAFE_INTEGER`（原始 `seq > null` 会把所有行判为隐藏）。
 - **stale 判定用实时列表位置**：head trim 前进 firstSeq（及 filtered.offset）后，active 行缓存的 visIdx 字段整体过期——stale 检查若按字段判定，被裁行/幸存行永不回收 → **DOM 行数无限增长**（e2e 实测 6669 vs 正常 27）、每帧 O(n) 渲染 → 输出区上下抖动。`seqToVisIdx`（identity O(1)、过滤模式**二分**）是每帧 stale 检查的唯一判定来源，越界即回收。修复后 DOM 恒 ≤ 窗口+overscan（e2e 断言 ≤40）。
-- **选区钉住替代全局冻结**：旧 `isSelecting` 全局冻结（拖选期间停一切回收/重写）+ `setSelecting` API 已删。新语义：活选区触及的行（`captureSelectionSeqSpans` 把 Range 端点映射到 seq 区间）**永不回收、永不重写、永不换父**——窗外停车 `display:none`（同父，Chromium 探针证实 remove+换父即丢 Range，删除非端点行只裁剪）；`document.selectionchange` 监听器在选区消失时清 pins 并调度渲染；**停车行占真实文档流槽位**——`findFlowAnchor` 必须把停车行当插入锚点候选（曾漏 → 复现乱序 [30..35, 8..29, 36..44]），只跳过 seqToVisIdx 为 null（已被裁出缓冲）的行；**`Selection.toString()` 按布局可见性序列化**（Chromium）——停车行文本会从中消失，键盘与右键菜单复制均用根限定的 `selectionText(root)`（`Range.cloneContents` 纯树克隆，`terminalContextMenu.ts` 导出）并经 `writeClipboardText` 写入，菜单在打开前快照选区，聚焦菜单后不再现读别的选区；`MAX_PINNED_ROWS=600` 超限（拖选+滚轮延伸）优雅放弃 pins。soak 测试（`TerminalRenderer.soak.test.ts`）随机操作序列按编号断言结构化不变式（R1–R6：DOM 有界/可见行 seq 升序/seq 在窗内或停车/spacer 对齐/data-seq 唯一/过滤列表一致）。完整 R1–R15 渲染契约见下节清单（`TerminalRenderer.ts` 文件头注释逐条给出「为什么」与违反症状）。
+- **原生文字选区**：`terminalSelection.ts` 的 `terminalSelectionRanges` 只接受从本输出区开始的 Range，并裁掉输出区外的部分。`TerminalRenderer.syncPins` 按 Range 实际相交的已渲染行钉住节点，而不是按首尾 seq 相减；窗外选中行同父原地停车（`display:none`），`findFlowAnchor` 仍将它们作为插入锚点。`MAX_PINNED_ROWS` 限制实际钉住的 DOM 行数，超限时优先保留端点，其余可回收，不冻结渲染。`selectionchange` 重新同步 pins，释放之前推迟的重绘。
+- **复制正文**：`readTerminalTextSelection` 按 Range 截取正文，保留停车行、选中换行和空白，不把时间戳、方向标记或视觉折行混进剪贴板。如果拖选跨过虚拟列表未挂载的区间，`TerminalViewportManager.visibleRecords` 只补齐仍保留且符合显示投影的记录。键盘和右键共用该序列化路径，菜单在抢焦点前捕获选区。
+- **逻辑整行选区**：`TerminalViewportManager.selectRow` / `selectAllVisibleRows` 以稳定 seq 保存 Shift+点击 / 全选，不受窗口是否挂载对应行的限制。`snapshotSelectedRows` 只读筛选、暂停和缓冲保留边界内的记录；流入新行不扩张既有范围，裁剪收缩范围，清屏、换源和改变筛选清除选区。普通复制用当前文本/HEX 正文；「复制选中行」保留整行日志格式；「复制全部」和导出不受筛选/暂停影响。
+- 渲染结构不变式见 `TerminalRenderer.ts` 与 `TerminalRenderer.soak.test.ts`；原生文字、整行选择、弹出菜单与剪贴板路径由 `terminalSelection.test.ts`、`TerminalView.clipboard.test.tsx` 和 `e2e/smoke.spec.ts` 覆盖。
 
 ### TerminalRenderer 渲染契约（R1–R15）
 
@@ -55,7 +58,7 @@ renderer 使用有界物理高度映射，避免百万行 × 大字号直接要�
 | R10 | 跟随钉底在 `render()` 内同帧完成（padding 感知、浏览器绘制前）。 |
 | R11 | 暂停（`frozenSeq !== null`）抑制跟随钉底，`locked` 仍为 true。 |
 | R12 | 选区钉住：活 Range 触及的行永不换父；`findFlowAnchor` 必须把停车行当锚点候选。 |
-| R13 | 钉住行跳过内容重写；结构性变更（`bumpFilterVersion` / `invalidate` / `clear` / `detach`）清 pins；超 `MAX_PINNED_ROWS` 自弃（不钉住无界 DOM）。 |
+| R13 | `syncPins` 只钉住 Range 实际相交的已挂载节点，内容重写推迟到解除钉住后；超 `MAX_PINNED_ROWS` 优先保留端点，允许回收中间行，保持 DOM 有界。 |
 | R14 | 默认固定行高、零测量；显式文本软换行用 `TerminalWrapLayout` 的屏内批量测量和累计高度，不得只开 CSS 换行而沿用固定几何。 |
 | R15 | 行 DOM 结构镜像 `TerminalRow`：`.terminal-line` + 可选 `.terminal-timestamp`、`.terminal-direction`、`.terminal-content`。 |
 
