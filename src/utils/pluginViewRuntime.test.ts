@@ -645,6 +645,41 @@ describe('independent pages, navigation documents and binary transport', () => {
     } finally { stop(); }
   });
 
+  it('falls back to chunked binary transport when stageBinary rejects raw IPC', async () => {
+    enableNative();
+    workerSession();
+    const { instanceId, nativeMessage, stop } = await openNative('tool');
+    const service = pluginViewService as typeof pluginViewService & { stageBinary?: ReturnType<typeof vi.fn> };
+    const prevStageBinary = service.stageBinary;
+    service.stageBinary = vi.fn().mockRejectedValue(new Error('视图高速二进制通道要求原始二进制请求体'));
+    try {
+      markPluginViewWorkerReady(plugin.id, instanceId);
+      await settle();
+      const payload = new Uint8Array(VIEW_BINARY_CHUNK_BYTES + 123);
+      for (let index = 0; index < payload.length; index++) payload[index] = (index * 17 + 3) & 0xff;
+      const chunks: Array<{ documentId: string; transferId: string; seq: number; done: boolean; data: string }> = [];
+      vi.mocked(pluginViewService.send).mockImplementation(async (_id, message) => {
+        const value = sentMessage(message);
+        if (!isBinaryChunk(value)) return;
+        chunks.push(value);
+        queueMicrotask(() => nativeMessage({ type: 'binary-ack', instanceId, documentId: value.documentId, transferId: value.transferId, seq: value.seq, done: value.done, ok: true }));
+      });
+      await executePluginViewApi(plugin.id, 'view.sendBinary', { instanceId, type: 'fallback', bytes: payload }, plugin.manifest);
+      expect(service.stageBinary).toHaveBeenCalledTimes(1);
+      expect(chunks.length).toBe(2);
+      const joined = new Uint8Array(payload.length);
+      let offset = 0;
+      for (const chunk of chunks) {
+        const part = decodeViewBinaryBase64(chunk.data);
+        joined.set(part, offset); offset += part.length;
+      }
+      expect(joined).toEqual(payload);
+    } finally {
+      service.stageBinary = prevStageBinary;
+      stop();
+    }
+  });
+
   it('rejects a queued binary send when navigation replaces its document', async () => {
     enableNative();
     workerSession();

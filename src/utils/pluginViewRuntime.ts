@@ -440,7 +440,14 @@ function binarySenderFor(record: ViewRecord): ViewBinarySender {
       documentId: () => (live(record) ? record.documentId : null),
       ready: () => live(record) && record.nativeReady && record.documentId !== null,
       sendFast: !record.remote && typeof pluginViewService.stageBinary === 'function' ? async args => {
-        await pluginViewService.stageBinary(record.binding.viewInstanceId, args.documentId, args.transferId, args.transferType, args.bytes); return true;
+        try {
+          await pluginViewService.stageBinary(record.binding.viewInstanceId, args.documentId, args.transferId, args.transferType, args.bytes);
+          return true;
+        } catch (error) {
+          if (!live(record) || record.documentId !== args.documentId) throw error;
+          console.debug('[pluginView] fast binary staging failed, falling back to chunked transport', error);
+          return false;
+        }
       } : undefined,
       send: message => pluginViewService.send(record.binding.viewInstanceId, message),
     }, { budget: viewBinaryBudget, owner: record.binding.pluginId });
