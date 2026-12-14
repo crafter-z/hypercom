@@ -258,10 +258,42 @@ fn require_allowed_url(
     Ok(())
 }
 
+/// 判定目标 URL 主机是否为本机回环地址（127.0.0.0/8、::1、localhost / *.localhost）。
+/// 本地伴随服务（Sidecar）始终监听回环端口，不应被系统/插件 HTTP 代理劫持而返回 407/504。
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.len() > ".localhost".len()
+                    && host[host.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost")
+        }
+        None => false,
+    }
+}
+
 /// 进程级 Client 缓存（按插件代理配置分桶）。重定向与 Referer 固定为手动语义：
 /// `Policy::none()` 保证不会被框架悄悄跟随，`referer(false)` 保证不泄漏来源。
 static HTTP_CLIENTS: LazyLock<Mutex<HashMap<Option<String>, Client>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 专用于回环目标（127.0.0.1 / [::1] / localhost）的直连 Client，强制 `no_proxy()`。
+static DIRECT_HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .build()
+        .map_err(|e| format!("HTTP direct client 初始化失败: {e}"))
+});
+
+fn shared_direct_client() -> Result<Client, CommandError> {
+    DIRECT_HTTP_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|e| CommandError::Other(e.clone()))
+}
 
 fn shared_client(proxy: Option<&str>) -> Result<Client, CommandError> {
     let key = proxy.map(str::to_owned);
@@ -766,7 +798,12 @@ async fn send_with_redirects(request: RedirectRequest<'_>) -> Result<reqwest::Re
     let mut redirects = 0usize;
     loop {
         require_allowed_url(whitelist, &url, "重定向 URL")?;
-        let mut builder = client.request(method.clone(), url.clone());
+        let hop_client = if is_loopback_url(&url) {
+            shared_direct_client()?
+        } else {
+            client.clone()
+        };
+        let mut builder = hop_client.request(method.clone(), url.clone());
         for (name, value) in &headers {
             builder = builder.header(name.clone(), value.clone());
         }
@@ -1623,6 +1660,65 @@ mod tests {
         assert!(registry
             .get("req", "com.example.test", "gen")
             .is_err());
+    }
+
+    #[test]
+    fn loopback_url_detection_matches_rfc_loopback_hosts_only() {
+        for raw in [
+            "http://127.0.0.1:54321/api/v1/health",
+            "http://127.0.0.2:8080/",
+            "http://[::1]:54321/api/v1/health",
+            "http://localhost:8723/events",
+            "http://LOCALHOST:8723/events",
+            "http://sub.localhost:8723/events",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(is_loopback_url(&url), "expected loopback: {raw}");
+        }
+        for raw in [
+            "https://example.com/",
+            "http://192.168.1.10:8080/",
+            "http://notlocalhost.example/",
+            "http://localhost.evil.com/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(!is_loopback_url(&url), "expected non-loopback: {raw}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn loopback_requests_bypass_configured_http_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = serve_test_requests(listener, 1, |_index, _request, stream| {
+            write_test_response(stream, "200 OK", &[("Content-Length", "0")]);
+        });
+        // Point the primary client at an unreachable proxy; loopback must still
+        // succeed via the direct no_proxy() client.
+        let proxied_client = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .build()
+            .unwrap();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let response = send_with_redirects(RedirectRequest {
+            client: &proxied_client,
+            method: Method::GET,
+            url: Url::parse(&format!("http://{addr}/api/v1/health")).unwrap(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            redirect: RedirectMode::Error,
+            whitelist: &[],
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            cancel_rx: &mut cancel_rx,
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let requests = thread.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/v1/health");
     }
 
     #[test]
