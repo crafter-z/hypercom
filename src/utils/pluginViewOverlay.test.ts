@@ -76,16 +76,36 @@ describe('overlay suppression rejection consumers', () => {
     await modal.ready;
     expect(suppress).toHaveBeenLastCalledWith(true, [first, second]);
     menu.release();
+    await settle();
     expect(suppress).toHaveBeenLastCalledWith(true, [second]);
     modal.release();
+    await settle();
     expect(suppress).toHaveBeenLastCalledWith(false, [second]);
     const moved = { ...second, x: 280 };
     await nested.updateRect(moved);
     expect(suppress).toHaveBeenLastCalledWith(false, [moved]);
     nested.release();
+    await settle();
     expect(suppress).toHaveBeenLastCalledWith(false, []);
   });
 
+  it('serializes rapid modal transitions and applies the latest state after the first native update settles', async () => {
+    let resolveFirst!: () => void;
+    const first = new Promise<void>(resolve => { resolveFirst = resolve; });
+    let calls = 0;
+    suppress.mockImplementation(() => {
+      calls++;
+      return calls === 1 ? first : Promise.resolve();
+    });
+    const { acquirePluginViewOverlay } = await import('./pluginViewOverlay');
+    const guard = acquirePluginViewOverlay();
+    guard.release();
+    expect(suppress).toHaveBeenCalledTimes(1);
+    resolveFirst();
+    await guard.ready;
+    expect(suppress).toHaveBeenCalledTimes(2);
+    expect(suppress).toHaveBeenLastCalledWith(false, []);
+  });
   it('clears active drag suppression on window blur or document hide', async () => {
     const { startPluginViewOverlayGuard } = await import('./pluginViewOverlay');
     const stop = startPluginViewOverlayGuard();

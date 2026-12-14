@@ -11,20 +11,44 @@ let overlayCount = 0;
 let dragActive = false;
 let sequence = 0;
 let observedLayout = '';
-let suppressionPending: Promise<void> = Promise.resolve();
+let desiredLayout: { key: string; blocked: boolean; occlusions: OverlayRect[] } | null = null;
+let suppressionPending: Promise<void> | null = null;
 
 function update(): Promise<void> {
   const blocked = activeGuards > 0 || overlayCount > 0 || dragActive || document.hidden || cutouts.size > 64;
   const occlusions = cutouts.size <= 64 ? [...cutouts.values()] : [];
   const layout = JSON.stringify([blocked, occlusions]);
-  if (layout === observedLayout) return suppressionPending;
-  observedLayout = layout;
-  suppressionPending = suppressPluginViews(blocked, occlusions).catch((error) => {
-    // Do not cache a rejected handshake for an unchanged layout: host modals
-    // would stay hidden forever after a transient native destroy failure.
-    if (observedLayout === layout) observedLayout = '';
-    throw error;
-  });
+  desiredLayout = { key: layout, blocked, occlusions };
+  if (layout === observedLayout) return suppressionPending ?? Promise.resolve();
+  // Overlay changes can happen again before the native child has finished the
+  // previous hide/show transition (closing a dialog immediately after opening
+  // it is enough to reproduce this). Do not issue overlapping native layout
+  // updates: an older hide can otherwise complete after the newer show and
+  // leave the plugin page blank. The drain always applies the latest desired
+  // state before resolving any caller waiting for readiness.
+  if (!suppressionPending) {
+    const pending = (async () => {
+      while (desiredLayout && desiredLayout.key !== observedLayout) {
+        const next: { key: string; blocked: boolean; occlusions: OverlayRect[] } = desiredLayout;
+        try {
+          await suppressPluginViews(next.blocked, next.occlusions);
+          observedLayout = next.key;
+        } catch (error) {
+          // If another layout superseded the failed transition, continue with
+          // that newer state. Otherwise keep the layout uncached so a later
+          // open/retry can perform the handshake again.
+          if (desiredLayout?.key !== next.key) continue;
+          observedLayout = '';
+          throw error;
+        }
+      }
+    })();
+    suppressionPending = pending;
+    pending.then(
+      () => { if (suppressionPending === pending) suppressionPending = null; },
+      () => { if (suppressionPending === pending) suppressionPending = null; },
+    );
+  }
   return suppressionPending;
 }
 
@@ -43,7 +67,7 @@ export function acquirePluginViewOverlay(rect?: OverlayRect): {
   return {
     ready,
     updateRect: next => {
-      if (released || !rect) return suppressionPending;
+      if (released || !rect) return suppressionPending ?? Promise.resolve();
       cutouts.set(key, next);
       return update();
     },
@@ -115,6 +139,9 @@ export function startPluginViewOverlayGuard(): () => void {
     window.removeEventListener('blur', up);
     window.removeEventListener('focus', focus);
     document.removeEventListener('visibilitychange', visibility);
-    if (sequence === lifetime) { overlayCount = 0; dragActive = false; observedLayout = ''; }
+    if (sequence === lifetime) {
+      overlayCount = 0; dragActive = false; observedLayout = '';
+      desiredLayout = null; suppressionPending = null;
+    }
   };
 }
