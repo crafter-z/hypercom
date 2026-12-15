@@ -30,13 +30,12 @@ export function PluginSettingsInstallProgress({ state, onCancel }: {
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const ready = usePluginViewOverlay();
   const dialogRef = React.useRef<HTMLDivElement>(null);
   const titleId = React.useId();
   const statusId = React.useId();
   const canCancel = canCancelDirectoryInstall(state);
+  const ready = usePluginViewOverlay(true, dialogRef, true);
   useDialogLifecycle({ open: ready, dialogRef, onClose: onCancel, disableEscape: !canCancel });
-  if (!ready) return null;
   const phase = state.progress?.phase ?? 'waiting';
   const cancelling = state.cancel === 'pending' || state.cancel === 'accepted';
   const publishing = phase === 'committing' || state.cancel === 'tooLate';
@@ -51,7 +50,7 @@ export function PluginSettingsInstallProgress({ state, onCancel }: {
         total: formatByteSize(copying.totalBytes),
       })
     : undefined;
-  return <div className="modal-overlay" role="presentation" onClick={event => event.stopPropagation()}>
+  return <div data-plugin-view-cutout style={{ visibility: ready ? undefined : 'hidden' }} className="modal-overlay" role="presentation" onClick={event => event.stopPropagation()}>
     <div ref={dialogRef} className="modal-dialog-compact plugin-permission-dialog" tabIndex={-1}
       role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={statusId}>
       <h3 id={titleId}>{t('plugins.installProgress.title')}</h3>

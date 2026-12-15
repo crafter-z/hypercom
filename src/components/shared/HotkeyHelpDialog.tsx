@@ -2,7 +2,6 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSystemStore } from '../../stores/useSystemStore';
 import { X } from 'lucide-react';
-import { usePluginViewOverlay } from './usePluginViewOverlay';
 import Modal from './Modal';
 
 interface ShortcutRow {
@@ -89,9 +88,8 @@ const HotkeyHelpDialog: React.FC = () => {
   const { t } = useTranslation();
   const isOpen = useSystemStore((s) => s.ui.isHotkeyHelpOpen);
   const setUIState = useSystemStore((s) => s.setUIState);
-  const overlayReady = usePluginViewOverlay(isOpen);
 
-  if (!isOpen || !overlayReady) return null;
+  if (!isOpen) return null;
 
   const isMac = isMacPlatform();
   const close = () => setUIState({ isHotkeyHelpOpen: false });

@@ -1,5 +1,6 @@
 import React, { useCallback, useRef } from 'react';
 import { useDialogLifecycle } from './useDialogLifecycle';
+import { usePluginViewOverlay } from './usePluginViewOverlay';
 
 export interface ModalProps {
   open: boolean;
@@ -31,11 +32,14 @@ const Modal: React.FC<ModalProps> = ({
     if (typeof externalDialogRef === 'function') externalDialogRef(element);
     else (externalDialogRef as React.MutableRefObject<HTMLDivElement | null>).current = element;
   }, [externalDialogRef]);
-  useDialogLifecycle({ open, dialogRef, onClose, disableEscape, initialFocusRef });
+  const ready = usePluginViewOverlay(open, dialogRef, true);
+  useDialogLifecycle({ open: open && ready, dialogRef, onClose, disableEscape, initialFocusRef });
 
   if (!open) return null;
   return (
     <div
+      data-plugin-view-cutout
+      style={{ visibility: ready ? undefined : 'hidden' }}
       className={overlayClassName ? `modal-overlay ${overlayClassName}` : 'modal-overlay'}
       onClick={event => { if (event.target === event.currentTarget) onOverlayClick?.(event); }}
     >

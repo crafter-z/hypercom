@@ -9,7 +9,6 @@ import type { AppConfig } from '../../../types';
 import { CONFIG_BOUNDS } from '../../../utils/bounds';
 import { NumericInput } from '../../shared/NumericInput';
 import Modal from '../../shared/Modal';
-import { usePluginViewOverlay } from '../../shared/usePluginViewOverlay';
 
 interface DirChangeDialogProps {
   oldDir: string;
@@ -28,10 +27,9 @@ const DirChangeDialog: React.FC<DirChangeDialogProps> = ({
 }) => {
   const { t } = useTranslation();
   const titleId = useId();
-  const overlayReady = usePluginViewOverlay();
   return (
     <Modal
-      open={overlayReady}
+      open
       onClose={migrating ? undefined : onCancel}
       disableEscape={migrating}
       labelledBy={titleId}

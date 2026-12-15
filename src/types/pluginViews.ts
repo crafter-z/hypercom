@@ -56,6 +56,8 @@ export interface PluginViewportRect {
 
 export interface PluginViewRect extends PluginViewportRect {
   zoomPercent: number;
+  /** Host modal: keep the native child painting but reject background input. */
+  inputBlocked?: boolean;
 }
 
 /** Native -> frontend view event. Every document-scoped event carries the

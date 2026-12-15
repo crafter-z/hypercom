@@ -21,6 +21,7 @@ const PLUGIN_ID = 'com.example.hypercom-e2e';
 /** demo worker：PING → PONG 旁注；断流通知写旁注。普通脚本（无 ESM）。 */
 const DEMO_WORKER = `
 var reloadRxCount = 0;
+self.plugin.views.onOpen(() => {});
 self.plugin.on('ui.buttonClick', async function (event) {
   if (event.buttonId === 'fs-run') {
     try {
@@ -221,6 +222,18 @@ const mock = (granted: string[]) => `
         if (args && args.event) eventListeners[args.event] = args.handler;
         return id;
       }
+      if (cmd === 'create_plugin_view' && state.layouts) {
+        const instanceId = args.binding.viewInstanceId;
+        setTimeout(() => window.__TAURI_INTERNALS__.dispatchEvent('plugin:view-message', {
+          type: 'ready', instanceId, documentId: 'e2e-doc',
+        }), 0);
+        return null;
+      }
+      if (cmd === 'send_plugin_view_message' && state.layouts) return null;
+      if (cmd === 'update_plugin_view' && state.layouts) {
+        state.layouts.push(structuredClone(args));
+        return null;
+      }
       if (cmd === 'create_plugin_view') throw new Error('Native plugin view unavailable in browser e2e');
       if (cmd === 'destroy_plugin_view') return null;
       if (cmd === 'plugin:app|version') return '1.0.0-e2e';
@@ -386,6 +399,37 @@ test.describe('插件系统（issue #17）', () => {
     await expect(page.locator('.plugin-view-picker-option-label').filter({ hasText: 'E2E Tool' })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('listbox', { name: '打开插件工具页…' })).toHaveCount(0);
+  });
+
+  test('设置保持打开、展开和关闭时插件不被整体隐藏', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openApp(page, ['ui:view']);
+    await page.evaluate(() => Object.assign(window.__PLUGIN_E2E__!, { layouts: [] }));
+    await page.locator('.tab-bar-actions .plugin-view-picker-trigger').click();
+    await page.locator('.plugin-view-picker-option-label').filter({ hasText: 'E2E Tool' }).click();
+    const layouts = () => page.evaluate(() => (window.__PLUGIN_E2E__ as unknown as {
+      layouts: { instanceId: string; visible: boolean; rect: { inputBlocked?: boolean }; occlusions: unknown[] }[];
+    }).layouts);
+    await expect.poll(async () => (await layouts()).at(-1)?.visible).toBe(true);
+    const before = await layouts();
+    const instanceId = before.at(-1)!.instanceId;
+    await page.locator('.titlebar-right button[aria-label="设置"]').click();
+    const dialog = page.locator('.modal-dialog');
+    await expect(dialog).toBeVisible();
+    const checkDialog = async () => {
+      expect((await layouts()).slice(before.length).every(layout => layout.visible)).toBe(true);
+      await expect.poll(async () => (await layouts()).at(-1)).toMatchObject({
+        instanceId, visible: true, rect: { inputBlocked: true }, occlusions: [await dialog.boundingBox()],
+      });
+    };
+    await checkDialog();
+    await dialog.getByRole('button', { name: '扩大编辑空间' }).click();
+    await expect(dialog).toHaveClass(/modal-dialog-expanded/);
+    await checkDialog();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(async () => (await layouts()).at(-1)).toMatchObject({ instanceId, visible: true, occlusions: [] });
+    expect((await layouts()).at(-1)?.rect.inputBlocked).not.toBe(true);
   });
 
   test('终端插件选择器按内容占宽，与联动按钮没有预留空白', async ({ page }) => {

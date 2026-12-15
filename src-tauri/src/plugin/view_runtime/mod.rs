@@ -152,6 +152,8 @@ pub struct Rect {
     pub width: f64,
     pub height: f64,
     pub zoom_percent: f64,
+    #[serde(default)]
+    pub input_blocked: bool,
 }
 
 #[derive(Default)]
@@ -1520,6 +1522,7 @@ mod tests {
             width: 200.0,
             height: 100.0,
             zoom_percent: 125.0,
+            input_blocked: false,
         };
         assert!(validate_rect(&rect).is_ok());
         rect.x = f64::NAN;

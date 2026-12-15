@@ -69,13 +69,13 @@ export function PluginPermissionDialog({ review, working, onCancel, onApply }: {
   const manifest = plugin.manifest;
   const [selected, setSelected] = React.useState(() => initialReviewSelection(plugin, intent === 'install'));
   const [trustWeb, setTrustWeb] = React.useState(false);
-  const ready = usePluginViewOverlay();
   const ref = React.useRef<HTMLDivElement>(null);
   const cancelRef = React.useRef<HTMLButtonElement>(null);
   const titleId = React.useId();
   const descriptionId = React.useId();
+  const ready = usePluginViewOverlay(!!manifest, ref, true);
   useDialogLifecycle({ open: ready, dialogRef: ref, initialFocusRef: cancelRef, onClose: onCancel, disableEscape: working });
-  if (!ready || !manifest) return null;
+  if (!manifest) return null;
   const editable = intent !== 'enable';
   const previous = effectivePermissions(plugin);
   const declared = reviewablePermissions(plugin);
@@ -87,7 +87,7 @@ export function PluginPermissionDialog({ review, working, onCancel, onApply }: {
   const staysDisabled = intent !== 'manage' && needsTrust && !trustWeb;
   const noChange = intent === 'manage' && !trustWeb && !delta.added.length && !delta.removed.length;
 
-  return <div className="modal-overlay" role="presentation" onClick={event => { event.stopPropagation(); if (!working) onCancel(); }}>
+  return <div data-plugin-view-cutout style={{ visibility: ready ? undefined : 'hidden' }} className="modal-overlay" role="presentation" onClick={event => { event.stopPropagation(); if (!working) onCancel(); }}>
     <div ref={ref} tabIndex={-1} className="modal-dialog-compact plugin-permission-dialog animate-slide-up" role="dialog" aria-modal="true"
       aria-labelledby={titleId} aria-describedby={descriptionId} onClick={event => event.stopPropagation()}>
       <h3 id={titleId} className="modal-dialog-title">{t('plugins.review.title', { name: manifest.name })}</h3>

@@ -1,7 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
-import { usePluginViewOverlay } from './usePluginViewOverlay';
 import Modal from './Modal';
 
 interface LicenseRow {
@@ -66,8 +65,6 @@ interface LicensesDialogProps {
 
 const LicensesDialog: React.FC<LicensesDialogProps> = ({ onClose }) => {
   const { t } = useTranslation();
-  const overlayReady = usePluginViewOverlay();
-  if (!overlayReady) return null;
 
   return (
     <Modal

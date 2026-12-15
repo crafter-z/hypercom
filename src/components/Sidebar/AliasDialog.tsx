@@ -1,6 +1,5 @@
 import React, { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
 import Modal from '../shared/Modal';
 
 export interface AliasDialogProps {
@@ -18,9 +17,7 @@ const AliasDialog: React.FC<AliasDialogProps> = ({
 }) => {
   const [value, setValue] = useState(currentAlias);
   const { t } = useTranslation();
-  const overlayReady = usePluginViewOverlay();
   const inputRef = useRef<HTMLInputElement>(null);
-  if (!overlayReady) return null;
 
   const handleSave = () => onSave(value.trim());
 

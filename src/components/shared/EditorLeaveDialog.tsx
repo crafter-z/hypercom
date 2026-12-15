@@ -156,10 +156,10 @@ export const EditorLeaveDialog: React.FC = () => {
   const [working, setWorking] = useState(false);
   const requestRef = useRef(0);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const overlayReady = usePluginViewOverlay(state.open);
+  const overlayReady = usePluginViewOverlay(state.open, dialogRef, true);
   useDialogLifecycle({ open: state.open && overlayReady, dialogRef,
     disableEscape: working, onClose: () => { void respondEditorLeave('continue'); } });
-  if (!state.open || !overlayReady) return null;
+  if (!state.open) return null;
 
   const respond = async (action: 'save' | 'discard' | 'continue') => {
     if (working) return;
@@ -177,7 +177,7 @@ export const EditorLeaveDialog: React.FC = () => {
     if (request === requestRef.current) setWorking(false);
   };
   return (
-    <div className="modal-overlay editor-leave-overlay" role="presentation">
+    <div data-plugin-view-cutout style={{ visibility: overlayReady ? undefined : 'hidden' }} className="modal-overlay editor-leave-overlay" role="presentation">
       <div ref={dialogRef} tabIndex={-1} className="modal-dialog-compact editor-leave-dialog" role="dialog" aria-modal="true" aria-labelledby="editor-leave-title">
         <h2 id="editor-leave-title">{t('editor.leaveTitle')}</h2>
         <p>{t('editor.leaveMessage')}</p>

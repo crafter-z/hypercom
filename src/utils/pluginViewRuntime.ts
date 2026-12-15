@@ -37,6 +37,7 @@ let started = false;
 let runtimeGeneration = 0;
 let reconcileQueued = false;
 let overlayBlocked = false;
+let modalInputBlocked = false;
 let currentOcclusions: PluginViewportRect[] = [];
 let quickSendPopoutActive = false;
 let pendingQuickSendPlacement: { rect: PluginViewRect; visible: boolean; occlusions?: PluginViewportRect[] } | null = null;
@@ -1123,7 +1124,7 @@ async function place(record: ViewRecord): Promise<void> {
   const occlusions = record.binding.hostWindow === 'quick-send' ? (record.occlusions ?? []) : currentOcclusions;
   await pluginViewService.update(
     record.binding.viewInstanceId,
-    record.rect,
+    modalInputBlocked && record.binding.hostWindow !== 'quick-send' ? { ...record.rect, inputBlocked: true } : record.rect,
     record.visible && !isOverlayBlockedFor(record) && record.nativeReady && record.workerReady,
     ++record.layoutRevision,
     occlusions,
@@ -1152,9 +1153,10 @@ export function placeQuickSendPluginView(rect: PluginViewRect, visible: boolean,
   if (normalized !== undefined) record.occlusions = normalized;
   placePluginView(QUICK_SEND_SLOT_ID, rect, visible);
 }
-export async function suppressPluginViews(suppressed: boolean, occlusions: PluginViewportRect[] = []): Promise<void> {
+export async function suppressPluginViews(suppressed: boolean, occlusions: PluginViewportRect[] = [], inputBlocked = false): Promise<void> {
   currentOcclusions = normalizeOcclusions(occlusions);
   overlayBlocked = suppressed;
+  modalInputBlocked = inputBlocked;
   await Promise.all([...records.values()]
     .filter(record => record.binding.hostWindow !== 'quick-send')
     .map(async record => {
@@ -1573,6 +1575,7 @@ async function handleNative(message: PluginNativeMessage): Promise<void> {
       if (
         record.visible &&
         !isOverlayBlockedFor(record) &&
+        !modalInputBlocked &&
         (record.binding.placement === 'serial-content' || record.binding.placement === 'workspace-tab')
       ) {
         useAppStore.getState().setActiveTab(record.binding.tabId);
@@ -1657,7 +1660,7 @@ export function startPluginViewRuntime(): () => void {
     if (!started || runtimeGeneration !== generation) return;
     started = false; for (const unsubscribe of unsubscribers) unsubscribe(); nativeUnlisten?.(); nativeUnlisten = null;
     for (const record of [...records.values()]) retire(record, null);
-    overlayBlocked = false; currentOcclusions = []; quickSendPopoutActive = false; pendingQuickSendPlacement = null;
+    overlayBlocked = false; modalInputBlocked = false; currentOcclusions = []; quickSendPopoutActive = false; pendingQuickSendPlacement = null;
     states = {}; failures.clear(); tabSessions.clear(); openParams.clear(); dismissed.clear(); rates.clear(); actionTokens.clear(); reportedRejections.clear(); emit();
   };
 }

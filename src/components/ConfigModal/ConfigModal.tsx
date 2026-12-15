@@ -34,7 +34,6 @@ import RemoteSettings from './pages/RemoteSettings';
 import Modal from '../shared/Modal';
 import HelpContextButton from '../Help/HelpContextButton';
 
-import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
 
 interface NavItem {
   id: string;
@@ -148,7 +147,6 @@ const ConfigModal: React.FC = () => {
   const isConfigOpen = useSystemStore((s) => s.ui.isConfigOpen);
   const configActiveTab = useSystemStore((s) => s.ui.configActiveTab);
   const isHotkeyHelpOpen = useSystemStore((s) => s.ui.isHotkeyHelpOpen);
-  const overlayReady = usePluginViewOverlay(isConfigOpen);
   const toggleConfigModal = useSystemStore((s) => s.toggleConfigModal);
   const setConfigActiveTab = useSystemStore((s) => s.setConfigActiveTab);
   const { saveConfig } = useConfigPersistence();
@@ -212,7 +210,7 @@ const ConfigModal: React.FC = () => {
   }), [saveConfig]);
   useEffect(() => {
     if (contentRef.current) contentRef.current.inert = saving;
-  }, [saving, isConfigOpen, overlayReady]);
+  }, [saving, isConfigOpen]);
 
   // Each settings page owns the same scroll container. Reset it when the user
   // switches pages (or reopens the modal) so a long page can't leave the next
@@ -406,7 +404,7 @@ const ConfigModal: React.FC = () => {
 
   return (
     <Modal
-      open={isConfigOpen && overlayReady}
+      open={isConfigOpen}
       onClose={handleCancel}
       disableEscape={isHotkeyHelpOpen}
       labelledBy={CONFIG_TITLE_ID}

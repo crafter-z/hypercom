@@ -20,12 +20,11 @@ const QuickStartModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const { t } = useTranslation();
 
   const dialogRef = useRef<HTMLDivElement>(null);
-  const ready = usePluginViewOverlay();
+  const ready = usePluginViewOverlay(true, dialogRef, true);
   useDialogLifecycle({ open: ready, dialogRef, onClose });
-  if (!ready) return null;
 
   return (
-    <div className="guide-quickstart-backdrop" onClick={onClose}>
+    <div data-plugin-view-cutout style={{ visibility: ready ? undefined : 'hidden' }} className="guide-quickstart-backdrop" onClick={onClose}>
       <div
         ref={dialogRef}
         tabIndex={-1}

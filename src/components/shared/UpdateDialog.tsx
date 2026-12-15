@@ -12,7 +12,6 @@ import { parseChangelog, splitBold } from '../../utils/changelog';
 import { updateTiming, beginUpdateInstall, finishUpdateInstall, dismissUpdate } from '../../utils/updateService';
 import type { UpdateProgressPayload } from '../../types';
 import { X, Download, Clock, Ban, ExternalLink } from 'lucide-react';
-import { usePluginViewOverlay } from './usePluginViewOverlay';
 import Modal from './Modal';
 import { requestEditorLeave } from '../../utils/editorLeave';
 
@@ -42,7 +41,6 @@ const UpdateDialog: React.FC = () => {
   const { t } = useTranslation();
   const isOpen = useSystemStore((s) => s.ui.isUpdateOpen);
   const candidate = useSystemStore((s) => s.ui.updateCandidate);
-  const overlayReady = usePluginViewOverlay(isOpen && candidate !== null);
   const setUIState = useSystemStore((s) => s.setUIState);
   const { saveConfig } = useConfigPersistence();
 
@@ -73,7 +71,7 @@ const UpdateDialog: React.FC = () => {
     }
   }, [isOpen]);
 
-  if (!isOpen || !candidate || !overlayReady) return null;
+  if (!isOpen || !candidate) return null;
 
   const busy = downloading || saving;
   const remindLater = () => {

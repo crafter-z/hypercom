@@ -66,12 +66,12 @@ describe('context menu over native plugin views', () => {
     await rightClick([item]);
     const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
     expect(menu.style.visibility).toBe('visible');
-    expect(suppress).toHaveBeenLastCalledWith(false, [rootRect]);
+    expect(suppress).toHaveBeenLastCalledWith(false, [rootRect], false);
     expect(suppress.mock.calls.every(([blocked]) => !blocked)).toBe(true);
 
     await press(menu.querySelector('[role="menuitem"]')!, 'Escape');
     expect(document.querySelector('[role="menu"]')).toBeNull();
-    expect(suppress).toHaveBeenLastCalledWith(false, []);
+    expect(suppress).toHaveBeenLastCalledWith(false, [], false);
   });
 
   it('waits for the submenu cutout and releases it without removing the parent cutout', async () => {
@@ -83,7 +83,7 @@ describe('context menu over native plugin views', () => {
 
     await press(parentItem, 'ArrowRight');
     const submenu = document.querySelector<HTMLElement>('.context-submenu')!;
-    expect(suppress).toHaveBeenLastCalledWith(false, [rootRect, submenuRect]);
+    expect(suppress).toHaveBeenLastCalledWith(false, [rootRect, submenuRect], false);
     expect(submenu.style.visibility).toBe('hidden');
     expect(document.activeElement).toBe(parentItem);
 
@@ -95,7 +95,7 @@ describe('context menu over native plugin views', () => {
     await press(childItem, 'ArrowLeft');
     expect(document.querySelector('.context-submenu')).toBeNull();
     expect(document.activeElement).toBe(parentItem);
-    expect(suppress).toHaveBeenLastCalledWith(false, [rootRect]);
+    expect(suppress).toHaveBeenLastCalledWith(false, [rootRect], false);
     expect(suppress.mock.calls.every(([blocked]) => !blocked)).toBe(true);
   });
 });

@@ -23,7 +23,8 @@ describe('quick-start dialog shares modal lifecycle', () => {
     const trigger = host.querySelector<HTMLButtonElement>('.guide-card-quickstart-link')!;
     trigger.focus();
     await act(async () => trigger.click());
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(getComputedStyle(host.querySelector('[role="dialog"]')!).visibility).toBe('hidden');
+    expect(document.activeElement).toBe(trigger);
     overlay.ready = true;
     await act(async () => root.render(<GuideCard {...props} />));
     const close = host.querySelector<HTMLButtonElement>('.guide-quickstart-footer button')!;

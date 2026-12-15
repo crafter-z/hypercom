@@ -44,7 +44,8 @@ const NotificationCenter: React.FC = () => {
   const toggleConfigModal = useSystemStore((s) => s.toggleConfigModal);
   const [clearConfirm, setClearConfirm] = useState(false);
   const [seenIds, setSeenIds] = useState<ReadonlySet<string>>(() => new Set());
-  const overlayReady = usePluginViewOverlay(centerOpen);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const overlayReady = usePluginViewOverlay(centerOpen, panelRef);
 
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -100,8 +101,8 @@ const NotificationCenter: React.FC = () => {
         )}
       </button>
 
-      {centerOpen && overlayReady && (
-        <div className="notify-panel" role="dialog" aria-label={t('notify.title')}>
+      {centerOpen && (
+        <div ref={panelRef} data-plugin-view-cutout style={{ visibility: overlayReady ? undefined : 'hidden' }} className="notify-panel" role="dialog" aria-label={t('notify.title')}>
           <div className="notify-header">
             <span className="notify-title">{t('notify.title')} <span className="notify-title-count">{count}</span></span>
             <button

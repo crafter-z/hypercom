@@ -12,13 +12,11 @@ import { runPluginManualCheck } from '../../utils/pluginUpdateService';
 import { useToastStore } from '../../stores/useToastStore';
 import { channelLabelKey, GITHUB_REPO_URL } from '../../utils/channel';
 import type { ReleaseChannel } from '../../types';
-import { usePluginViewOverlay } from './usePluginViewOverlay';
 import HelpContextButton from '../Help/HelpContextButton';
 
 const AboutDialog: React.FC = () => {
   const { t } = useTranslation();
   const isOpen = useSystemStore((s) => s.ui.isAboutOpen);
-  const overlayReady = usePluginViewOverlay(isOpen);
   const setUIState = useSystemStore((s) => s.setUIState);
   const [version, setVersion] = useState('');
   const [showLicenses, setShowLicenses] = useState(false);
@@ -42,7 +40,7 @@ const AboutDialog: React.FC = () => {
       .catch((e) => console.debug('[AboutDialog] getVersion failed:', e));
   }, [isOpen]);
 
-  if (!isOpen || !overlayReady) return null;
+  if (!isOpen) return null;
 
   const close = () => setUIState({ isAboutOpen: false });
 

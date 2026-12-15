@@ -34,7 +34,9 @@ const UninstallProgress: React.FC<{ name: string; startedAt: number }> = ({ name
   const { t } = useTranslation();
   const [elapsed, setElapsed] = React.useState(0);
   const dialogRef = React.useRef<HTMLDivElement>(null);
-  useDialogLifecycle({ open: true, dialogRef, disableEscape: true });
+  const panelRef = React.useRef<HTMLDivElement>(null);
+  const overlayReady = usePluginViewOverlay(true, panelRef, true);
+  useDialogLifecycle({ open: overlayReady, dialogRef, disableEscape: true });
   React.useEffect(() => {
     const tick = () => setElapsed(Math.floor((Date.now() - startedAt) / 1000));
     tick();
@@ -42,8 +44,8 @@ const UninstallProgress: React.FC<{ name: string; startedAt: number }> = ({ name
     return () => clearInterval(timer);
   }, [startedAt]);
   const label = t('plugins.uninstalling', { name });
-  return <div ref={dialogRef} tabIndex={-1} className="plugin-uninstall-overlay" role="alertdialog" aria-modal="true" aria-busy="true" aria-label={label}>
-    <div className="plugin-uninstall-panel">
+  return <div ref={dialogRef} data-plugin-view-cutout style={{ visibility: overlayReady ? undefined : 'hidden' }} tabIndex={-1} className="plugin-uninstall-overlay" role="alertdialog" aria-modal="true" aria-busy="true" aria-label={label}>
+    <div ref={panelRef} className="plugin-uninstall-panel">
       <div className="plugin-uninstall-title">{label}</div>
       <div className="plugin-uninstall-bar" role="progressbar" aria-valuetext={label}><span className="plugin-uninstall-bar-fill" /></div>
       <p className="plugin-uninstall-hint">{t('plugins.uninstallProgressHint')}</p>
@@ -60,11 +62,10 @@ function ClearWebDataDialog({ plugin, working, onCancel, onAccept }: {
   plugin: PluginView; working: boolean; onCancel: () => void; onAccept: () => void;
 }) {
   const { t } = useTranslation();
-  const ready = usePluginViewOverlay();
   const ref = React.useRef<HTMLDivElement>(null);
+  const ready = usePluginViewOverlay(true, ref, true);
   useDialogLifecycle({ open: ready, dialogRef: ref, onClose: onCancel, disableEscape: working });
-  if (!ready) return null;
-  return <div className="modal-overlay" role="presentation" onClick={event => event.stopPropagation()}>
+  return <div data-plugin-view-cutout style={{ visibility: ready ? undefined : 'hidden' }} className="modal-overlay" role="presentation" onClick={event => event.stopPropagation()}>
     <div ref={ref} tabIndex={-1} className="modal-dialog-compact plugin-permission-dialog" role="dialog" aria-modal="true" aria-labelledby="clear-web-title" aria-describedby="clear-web-description">
       <h3 id="clear-web-title">{t('plugins.clearWebDataTitle')}</h3>
       <p><strong>{plugin.manifest?.name ?? plugin.id}</strong> · {plugin.manifest?.version}</p>

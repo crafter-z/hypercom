@@ -2,8 +2,8 @@ import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { acquirePluginViewOverlay } from '../../utils/pluginViewOverlay';
 import { notifyError } from '../../stores/useToastStore';
 
-/** Menus cut only their own rectangle out of native children; modals hide them. */
-export function usePluginViewOverlay(open = true, overlayRef?: RefObject<HTMLElement | null>): boolean {
+/** Measure the panel, never its full-screen backdrop. Modals also block native input. */
+export function usePluginViewOverlay(open = true, overlayRef?: RefObject<HTMLElement | null>, modal = false): boolean {
   const [ready, setReady] = useState(false);
   const refreshRef = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
@@ -20,7 +20,7 @@ export function usePluginViewOverlay(open = true, overlayRef?: RefObject<HTMLEle
     // Cutout callers mount an invisible, measurable panel before this effect.
     const initialRect = element ? measure() : undefined;
     if (initialRect) lastRect = JSON.stringify(initialRect);
-    const guard = acquirePluginViewOverlay(initialRect);
+    const guard = acquirePluginViewOverlay(initialRect, modal);
     const wait = (pending: Promise<void>) => {
       const current = ++revision;
       setReady(false);
@@ -51,8 +51,8 @@ export function usePluginViewOverlay(open = true, overlayRef?: RefObject<HTMLEle
       wait(guard.updateRect(rect));
     };
     refreshRef.current = refresh;
-    const observer = element ? new ResizeObserver(refresh) : null;
-    if (element) observer!.observe(element);
+    const observer = element && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(refresh) : null;
+    if (element) observer?.observe(element);
     window.addEventListener('resize', refresh);
     window.addEventListener('scroll', refresh, true);
     return () => {
@@ -63,7 +63,7 @@ export function usePluginViewOverlay(open = true, overlayRef?: RefObject<HTMLEle
       window.removeEventListener('scroll', refresh, true);
       guard.release();
     };
-  }, [open, overlayRef]);
+  }, [open, overlayRef, modal]);
   // Placement can change without a resize (e.g. clamping a menu to an edge).
   useLayoutEffect(() => { refreshRef.current?.(); });
   return open && ready;

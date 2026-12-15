@@ -120,7 +120,8 @@ const StatusBar: React.FC = () => {
   const detailsRef = useRef<HTMLDivElement>(null);
   const closeDetails = useCallback(() => setDetailsOpen(false), []);
   useOutsideDismiss(detailsRef, closeDetails, detailsOpen);
-  const detailsReady = usePluginViewOverlay(detailsOpen);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const detailsReady = usePluginViewOverlay(detailsOpen, panelRef);
 
   // F.4: rate + duration state (updated once per second, NOT on every serial event)
   const [rateDisplay, setRateDisplay] = useState<RateDisplay | null>(null);
@@ -304,7 +305,7 @@ const StatusBar: React.FC = () => {
           <button type="button" className="icon-btn" aria-expanded={detailsOpen}
             title={t('statusBar.details')} aria-label={t('statusBar.details')}
             onClick={() => setDetailsOpen(open => !open)}><Info size={13} /></button>
-          {detailsOpen && detailsReady && <div className="statusbar-details-panel" role="dialog" aria-label={t('statusBar.details')}>
+          {detailsOpen && <div ref={panelRef} data-plugin-view-cutout style={{ visibility: detailsReady ? undefined : 'hidden' }} className="statusbar-details-panel" role="dialog" aria-label={t('statusBar.details')}>
             <strong>{t('statusBar.details')}</strong>
             <span>{t('statusBar.processMem')}: {systemStatus.memoryUsedMb} MB · CPU {systemStatus.cpuUsage.toFixed(1)}%</span>
             {jsHeap > 0 && <span>{t('statusBar.jsHeap')}: {jsHeap} MB</span>}

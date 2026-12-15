@@ -6,7 +6,6 @@ import { diagLogService, fileService } from '../../services/tauri';
 import { X, RefreshCw, Trash2, Download, ArrowDownToLine } from 'lucide-react';
 import { clearDiagLog, parseDiagLogLine } from '../../utils/diagLog';
 import { notifyError, notifySuccess } from '../../stores/useToastStore';
-import { usePluginViewOverlay } from './usePluginViewOverlay';
 import ConfirmDialog from './ConfirmDialog';
 import Modal from './Modal';
 
@@ -37,7 +36,6 @@ const DiagnosticLogDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const [busy, setBusy] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
-  const overlayReady = usePluginViewOverlay();
 
   const refresh = useCallback(async () => {
     try {
@@ -119,7 +117,6 @@ const DiagnosticLogDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
     .split('\n')
     .map(parseDiagLogLine)
     .filter((l) => levelFilter === 'all' || l.level === levelFilter);
-  if (!overlayReady) return null;
 
   return (
     <>

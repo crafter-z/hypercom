@@ -14,7 +14,7 @@ use webview2_com::{
     StateChangedEventHandler,
 };
 use tauri_plugin_shell::ShellExt;
-use windows::{core::{w, Error, HSTRING, Interface, PCWSTR, PWSTR}, Win32::{Foundation::HWND, Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, RGN_ERROR, SetWindowRgn}, System::Com::CoTaskMemFree, UI::{Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS}}}};
+use windows::{core::{w, Error, HSTRING, Interface, PCWSTR, PWSTR}, Win32::{Foundation::HWND, Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, RGN_ERROR, SetWindowRgn}, System::Com::CoTaskMemFree, UI::{Input::KeyboardAndMouse::{EnableWindow, GetKeyState, IsWindowEnabled}, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS}}}};
 use wry::{raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle}, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use super::{resources::{Resource, ResourceContents}, OcclusionRect, Rect, Session};
 #[path = "resource_response.rs"]
@@ -61,6 +61,19 @@ impl ViewParent {
         let insert_after = bring_to_top.then_some(HWND_TOP);
         unsafe { SetWindowPos(self.0, insert_after, x, y, width, height, flags) }
             .map_err(|e| e.to_string())
+    }
+    // A DOM backdrop cannot intercept input in a sibling HWND. Disable the
+    // private parent (not the whole Tauri window) without hiding its WebView.
+    fn set_input_blocked(&self, blocked: bool) -> Result<(), String> {
+        unsafe {
+            if IsWindowEnabled(self.0).as_bool() == blocked {
+                let _ = EnableWindow(self.0, !blocked);
+                if IsWindowEnabled(self.0).as_bool() == blocked {
+                    return Err("无法更新插件视图输入状态".into());
+                }
+            }
+        }
+        Ok(())
     }
     fn set_visible(&self, visible: bool) {
         let _ = unsafe { ShowWindow(self.0, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
@@ -733,6 +746,7 @@ fn apply_saved_layout(window: &tauri::Window, control: &Control, layout: &SavedL
     let origin_x = left.round() as i32;
     let origin_y = top.round() as i32;
     let host_visible = layout.visible && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+    control.parent.set_input_blocked(layout.rect.input_blocked)?;
     apply_control_layout(
         &control.parent,
         &control.webview,
@@ -832,6 +846,37 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("hypercom-missing-profile-{}", uuid::Uuid::new_v4()));
         super::clear_web_data(&directory).unwrap();
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn modal_clips_only_the_dialog_and_disables_input_without_hiding_child() {
+        use windows::Win32::{Graphics::Gdi::{GetWindowRgn, PtInRegion}, UI::{
+            Input::KeyboardAndMouse::IsWindowEnabled,
+            WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_VISIBLE},
+        }};
+        // Invisible test host; exercise real child HWND styles and region without
+        // showing a desktop window or starting WebView2.
+        let host = ViewParent(unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 1440, 900, None, None, None, None).unwrap()
+        });
+        let parent = ViewParent::new(host.0).unwrap();
+        parent.set_bounds(260, 100, 1180, 480, false).unwrap();
+        parent.set_visible(true);
+        let dialog = OcclusionRect { x: 320.0, y: 150.0, width: 800.0, height: 600.0 };
+        parent.set_input_blocked(true).unwrap();
+        super::apply_occlusions(parent.0, Some(&[dialog]), 1.0, 260, 100, 1180, 480).unwrap();
+        let region = super::OwnedRegion::rect(0, 0, 0, 0).unwrap();
+        unsafe {
+            assert!(!IsWindowEnabled(parent.0).as_bool());
+            assert_ne!(GetWindowLongW(parent.0, GWL_STYLE) & WS_VISIBLE.0 as i32, 0);
+            assert_ne!(GetWindowRgn(parent.0, region.raw()), super::RGN_ERROR);
+            assert!(PtInRegion(region.raw(), 1000, 150).as_bool());
+            assert!(!PtInRegion(region.raw(), 100, 150).as_bool());
+        }
+        super::clear_window_region(parent.0).unwrap();
+        parent.set_input_blocked(false).unwrap();
+        assert!(unsafe { IsWindowEnabled(parent.0) }.as_bool());
     }
 
     #[test]

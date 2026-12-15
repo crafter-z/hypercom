@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExtern
 import { useTranslation } from 'react-i18next';
 import { Search, X, ChevronLeft, ChevronRight, AlertCircle, ChevronDown, ChevronUp } from 'lucide-react';
 import Modal from '../shared/Modal';
-import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
 import SearchAdvancedOptions from './SearchAdvancedOptions';
 import { createGlobalSearchSources, getGlobalTerminalSearchSources, subscribeGlobalTerminalSearch, type TerminalSearchRegistration } from './globalTerminalSearch';
 import { DEFAULT_SEARCH_SPEC, type SearchHit, type SearchSpec, type SearchSnapshot } from '../../utils/terminal/search/searchTypes';
@@ -56,7 +55,6 @@ function renderHighlightedPreview(preview: string, hit: SearchHit): React.ReactN
 /** Results are bounded metadata only; previews are read lazily for one page. */
 export default function GlobalTerminalSearchPanel({ open, onClose, initialQuery }: Props) {
   const { t } = useTranslation();
-  const overlayReady = usePluginViewOverlay(open);
   const registrations = useSyncExternalStore(subscribeGlobalTerminalSearch, getGlobalTerminalSearchSources, getGlobalTerminalSearchSources);
   const tabs = useAppStore(state => state.tabs);
   const ports = useAppStore(state => state.ports);
@@ -104,7 +102,7 @@ export default function GlobalTerminalSearchPanel({ open, onClose, initialQuery 
 
   useEffect(() => {
     dispose();
-    if (!open || !overlayReady) { setSnapshot(EMPTY_SNAPSHOT); if (!open) setCancelled(false); return; }
+    if (!open) { setSnapshot(EMPTY_SNAPSHOT); setCancelled(false); return; }
     if (cancelled) return;
     setNavigationError('');
     const spec = { ...options, query };
@@ -124,7 +122,7 @@ export default function GlobalTerminalSearchPanel({ open, onClose, initialQuery 
       session.start();
     }, 200);
     return () => { window.clearTimeout(timer); dispose(); };
-  }, [open, overlayReady, options, query, chosen, cancelled, dispose]);
+  }, [open, options, query, chosen, cancelled, dispose]);
 
   const change = (patch: Partial<SearchSpec>) => {
     setCancelled(false);
@@ -192,7 +190,6 @@ export default function GlobalTerminalSearchPanel({ open, onClose, initialQuery 
     : ['source', 'time'];
   const isError = snapshot.status === 'error' || !!snapshot.error;
 
-  if (!overlayReady) return null;
   return <Modal open={open} onClose={close} onOverlayClick={close} labelledBy="global-terminal-search-title"
     overlayClassName="global-terminal-search-overlay" dialogClassName="global-terminal-search-dialog" initialFocusRef={queryRef}>
     <header className="global-terminal-search-header">

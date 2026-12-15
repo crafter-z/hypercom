@@ -124,7 +124,6 @@ const TimelinePanel: React.FC<{ slotId: string }> = ({ slotId }) => {
   const [confirmDissolve, setConfirmDissolve] = useState(false);
   const dialogRef = useRef<HTMLElement>(null);
   const initialFocusRef = useRef<HTMLInputElement | HTMLSelectElement | null>(null);
-  const ready = usePluginViewOverlay();
   const sourceIds = group ? [...new Set([...group.mappings.map(mapping => mapping.sourceId),
     ...group.memberSlots.map(slot => timelineCoordinator.participantForSlot(slot)?.sourceId).filter((id): id is string => !!id)])] : [];
   const mappings = sourceIds.map(sourceId => group!.mappings.find(mapping => mapping.sourceId === sourceId)
@@ -145,6 +144,7 @@ const TimelinePanel: React.FC<{ slotId: string }> = ({ slotId }) => {
   const allUnavailable = !!group && group.members.length > 0 && group.members.every(member => member.state === 'unavailable');
   const mappingRequired = (group?.members ?? []).some(member => member.reason === 'mapping-required');
 
+  const ready = usePluginViewOverlay(true, dialogRef, true);
   useDialogLifecycle({ open: ready, dialogRef, onClose: closePanel, initialFocusRef });
   const action = (work: () => void) => { try { work(); setError(''); } catch (cause) { setError(String(cause)); } };
   const alignEvent = () => {
@@ -215,7 +215,7 @@ const TimelinePanel: React.FC<{ slotId: string }> = ({ slotId }) => {
       })?.id ?? tabs[0]?.id)
     : undefined;
 
-  return <div className="modal-overlay timeline-modal-overlay" style={{ visibility: ready ? 'visible' : 'hidden' }} onMouseDown={event => { if (event.target === event.currentTarget) closePanel(); }}>
+  return <div data-plugin-view-cutout className="modal-overlay timeline-modal-overlay" style={{ visibility: ready ? 'visible' : 'hidden' }} onMouseDown={event => { if (event.target === event.currentTarget) closePanel(); }}>
     <section ref={dialogRef} tabIndex={-1} className="timeline-panel" role="dialog" aria-modal="true" aria-labelledby="timeline-panel-title" aria-describedby="timeline-panel-description">
       <header className="timeline-panel-header">
         <div className="timeline-panel-heading">

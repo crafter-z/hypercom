@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import type { ReplayPickedSources } from '../../services/file';
 import type { ReplaySessionDescription, ReplayTrackPlan } from '../../utils/replay/replayRuntime';
 import { notifyError } from '../../stores/useToastStore';
-import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
 import Modal from '../shared/Modal';
 import '../../styles/replay-import.css';
 
@@ -29,7 +28,6 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
   const [offset, setOffset] = useState(localOffset);
   const [confirmed, setConfirmed] = useState(false);
   const [rows, setRows] = useState(() => picked.sources.map((source, i) => ({ sourceId: source.sourceId, track: i, order: i, format: 'text' as 'text' | 'hex' })));
-  const overlayReady = usePluginViewOverlay(true);
   const isSingleFile = picked.sources.length === 1;
   const tzOptions = useMemo(() => {
     if (STANDARD_UTC_OFFSETS.includes(localOffset)) return STANDARD_UTC_OFFSETS;
@@ -49,7 +47,6 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
       await onConfirm(plans);
     } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) notifyError(error); }
   };
-  if (!overlayReady) return null;
   const titleId = 'replay-import-title';
   const canSubmit = !busy && (isSingleFile || confirmed) && Number.isInteger(offset) && Math.abs(offset) <= 840;
   return <Modal

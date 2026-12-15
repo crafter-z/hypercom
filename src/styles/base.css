@@ -615,6 +615,13 @@ input[type="radio"]:focus-visible {
   animation: slideUp 0.2s ease;
 }
 
+/* The native cutout uses the measured box. A translate animation would
+ * move the painted dialog away from that box without a ResizeObserver event. */
+[data-plugin-view-cutout] > .animate-slide-up,
+.notify-panel[data-plugin-view-cutout] {
+  animation-name: fadeIn;
+}
+
 /* ==================== Reduced Motion ====================
  * Global accessibility kill-switch: honour the OS "reduce motion" setting for
  * every animation/transition in the app, including keyframes declared in
