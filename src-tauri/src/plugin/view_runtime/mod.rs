@@ -152,6 +152,7 @@ pub struct Rect {
     pub width: f64,
     pub height: f64,
     pub zoom_percent: f64,
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[serde(default)]
     pub input_blocked: bool,
 }
