@@ -215,8 +215,8 @@ export const PortItemRow: React.FC<PortItemRowProps> = ({
         <span className={`status-dot ${port.status}`} />
         <div className="port-item-info" title={metadataTitle}>
           <div className="port-item-title">
-            <span className="port-item-name">{displayName}</span>
-            {port.alias && <span className="port-item-alias">{port.alias}</span>}
+            <span className="port-item-name" title={displayName}>{displayName}</span>
+            {port.alias && <span className="port-item-alias" title={port.alias}>{port.alias}</span>}
             {productLabel && <span className="port-item-product">{productLabel}</span>}
             {port.type === 'sim' && <span className="port-item-badge sim">{t('sidebar.port.badge.sim')}</span>}
             {port.type === 'virtual' && <span className="port-item-badge">{t('sidebar.port.badge.vcp')}</span>}

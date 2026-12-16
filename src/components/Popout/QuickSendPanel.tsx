@@ -15,7 +15,7 @@ import { usePanelTextConfig } from './usePanelTextConfig';
 import QuickSendList from './QuickSendList';
 import QuickSendText from './QuickSendText';
 import type { LineEnding, RemoteRole, SendCommand, SerialPort } from '../../types';
-import { getPortCapabilities, isRemotePortId, normalizeRemoteRole } from '../../utils/portCapabilities';
+import { formatPortDisplayLabel, getPortCapabilities, isRemotePortId, normalizeRemoteRole } from '../../utils/portCapabilities';
 
 /** 发送成功的行内闪烁时长（与内联条共用"短促闪烁"反馈语言）。 */
 const FLASH_MS = 280;
@@ -387,7 +387,7 @@ const QuickSendPanel: React.FC = () => {
                   )}
                   {ports.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name}
+                      {formatPortDisplayLabel(p, p.id)}
                     </option>
                   ))}
                 </select>

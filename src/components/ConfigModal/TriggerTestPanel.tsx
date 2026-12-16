@@ -5,6 +5,7 @@ import type { SerialPort, TriggerRule } from '../../types';
 import { evaluateTriggers, type TriggerAction } from '../../utils/triggerEngine';
 import { bytesToSpacedHex } from '../../utils/hexFormat';
 import { hexToString, isValidHexInput, parseHexBytes } from '../../utils/hexUtils';
+import { formatPortDisplayLabel } from '../../utils/portCapabilities';
 import { SegmentedControl } from '../shared/SegmentedControl';
 import '../../styles/rule-preview.css';
 
@@ -229,7 +230,7 @@ const TriggerTestPanel: React.FC<TriggerTestPanelProps> = ({
             )}
             {ports.map((port) => (
               <option key={port.id} value={port.id}>
-                {port.alias || port.name} ({port.id})
+                {formatPortDisplayLabel(port, port.id)}
               </option>
             ))}
           </select>

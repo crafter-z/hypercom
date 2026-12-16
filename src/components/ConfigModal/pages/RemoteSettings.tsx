@@ -5,6 +5,7 @@ import {
   RefreshCw, ShieldAlert, Square, Trash2, Unplug,
 } from 'lucide-react';
 import { useAppStore } from '../../../stores/useAppStore';
+import { formatPortDisplayLabel } from '../../../utils/portCapabilities';
 import {
   controlService,
   eventService,
@@ -648,7 +649,7 @@ const RemoteSettings: React.FC = () => {
                         checked={invitePorts.includes(port.id)}
                         onChange={() => toggleInvitePort(port.id)}
                       />
-                      <span>{port.alias ? `${port.id} (${port.alias})` : port.id}</span>
+                      <span>{formatPortDisplayLabel(port, port.id)}</span>
                     </label>
                   ))}
                 </div>

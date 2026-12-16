@@ -138,6 +138,23 @@
   white-space: nowrap;
 }
 
+/* Serial tab identities are stable and must not be compressed away by a long
+   host/alias annotation. Only the annotation is allowed to ellipsize. */
+.tab-port-id {
+  flex: 0 0 auto;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.tab-port-annotation {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+}
+
 .tab-pin-icon {
   color: var(--text-link);
   flex-shrink: 0;

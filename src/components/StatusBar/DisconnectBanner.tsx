@@ -2,6 +2,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, RotateCw, X } from 'lucide-react';
 import { getTabPortId, useAppStore } from '../../stores/useAppStore';
+import { formatPortDisplayLabel } from '../../utils/portCapabilities';
 import { isPortLost, useSerialConnection } from '../../hooks';
 import { lostPortIds } from '../../hooks/disconnectTracking';
 import { runSequential } from '../../utils/sequential';
@@ -46,7 +47,7 @@ export function formatLostPortsSummary(
     const portId = getTabPortId(tab);
     if (!portId) return tab?.title ?? tabId;
     const port = portById.get(portId);
-    return port?.alias ? `${portId} (${port.alias})` : portId;
+    return formatPortDisplayLabel(port, portId);
   });
   if (labels.length <= 2) return labels.join(', ');
   return `${labels.slice(0, 2).join(', ')} (+${labels.length - 2})`;

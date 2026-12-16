@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   formatSerialTabTitle,
+  formatPortDisplayLabel,
   getPortCapabilities,
   isRemotePort,
   isRemotePortId,
@@ -143,13 +144,13 @@ describe('portCapabilities', () => {
       hostLabel: 'Bench A',
       remotePortId: 'COM7',
     });
-    expect(formatSerialTabTitle(remoteWithHostLabel, 'remote::lab-a::COM7')).toBe('Bench A / COM7');
+    expect(formatSerialTabTitle(remoteWithHostLabel, 'remote::lab-a::COM7')).toBe('COM7 / Bench A');
 
     const remoteWithAlias = makePort({
       ...remoteWithHostLabel,
       alias: 'DUT',
     });
-    expect(formatSerialTabTitle(remoteWithAlias, 'remote::lab-a::COM7')).toBe('Bench A / COM7 DUT');
+    expect(formatSerialTabTitle(remoteWithAlias, 'remote::lab-a::COM7')).toBe('COM7 / Bench A DUT');
 
     const remoteWithoutHostLabel = makePort({
       id: 'remote::lab-a::COM7',
@@ -158,9 +159,17 @@ describe('portCapabilities', () => {
       hostId: 'lab-a',
       remotePortId: 'COM7',
     });
-    expect(formatSerialTabTitle(remoteWithoutHostLabel, 'remote::lab-a::COM7')).toBe('lab-a / COM7');
+    expect(formatSerialTabTitle(remoteWithoutHostLabel, 'remote::lab-a::COM7')).toBe('COM7 / lab-a');
 
-    expect(formatSerialTabTitle(undefined, 'remote::lab-a::COM7')).toBe('lab-a / COM7');
+    expect(formatSerialTabTitle(undefined, 'remote::lab-a::COM7')).toBe('COM7 / lab-a');
     expect(formatSerialTabTitle(undefined, 'COM9')).toBe('COM9');
+  });
+
+  it('keeps the port identity before long aliases and device names', () => {
+    expect(formatPortDisplayLabel(makePort({ alias: 'A very long device remark' }), 'COM3'))
+      .toBe('COM3 (A very long device remark)');
+    expect(formatPortDisplayLabel(makePort({ name: 'USB Serial Device' }), 'COM3'))
+      .toBe('COM3 (USB Serial Device)');
+    expect(formatPortDisplayLabel(undefined, 'remote::lab-a::COM7')).toBe('COM7');
   });
 });

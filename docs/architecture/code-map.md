@@ -7,7 +7,7 @@
 | 能力 | 文件与符号 | 约束 |
 |---|---|---|
 | 端口/标签解析 | `src/stores/useAppStore.ts`：`getTabPortId`、`getActivePortId`、`findSerialTabByPortId` | `TabItem.id` 是工作区 UUID；serial 用 `portId`，plugin 用 `boundPortId`，replay 无端口；不回退 last-port |
-| 远端端口与能力 | `src/utils/portCapabilities.ts`：`getPortCapabilities`、`isRemotePort`、`isRemotePortId`、`parseRemotePortId`、`formatSerialTabTitle` | 统一解析 `remote::<profileId>::<portId>`、角色权限（`observe`/`write`/`control`）与借用状态；组件不自写前缀判断 |
+| 远端端口与能力 | `src/utils/portCapabilities.ts`：`getPortCapabilities`、`isRemotePort`、`isRemotePortId`、`parseRemotePortId`、`formatSerialTabTitle`、`formatPortDisplayLabel` | 统一解析 `remote::<profileId>::<portId>`、角色权限（`observe`/`write`/`control`）与借用状态；组件不自写前缀判断 |
 | 协作控制服务 | `src/services/control.ts`：`controlService` | 封装本地 IPC 状态、租约回收与 TLS 1.3 远端宿主/客户端配对命令 |
 | pane tree | `src/utils/paneTree.ts`：`newPaneId`、`findLeafById`、`findLeafByTabId`、`findParentBranch`、`findBranchById`、`collectLeaves`、`countLeaves`、`pruneTree` | 纯函数；store、拖拽和恢复共用 |
 | 配置写入 | `src/utils/configWriteQueue.ts`：`enqueueConfigWrite`；`src/hooks/useConfigPersistence.ts`：`saveConfig` | 串行写入、revision CAS；成功后才推进基线 |

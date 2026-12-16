@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { open } from '@tauri-apps/plugin-dialog';
 import { FolderOpen, Wrench } from 'lucide-react';
 import { useAppStore } from '../../../stores/useAppStore';
+import { formatPortDisplayLabel } from '../../../utils/portCapabilities';
 import type { PortToolConfig } from '../../../types';
 import { previewPortToolCommand } from '../../../services/tool';
 import RuleSetAccordion from '../RuleSetAccordion';
@@ -25,7 +26,7 @@ const ToolSettings: React.FC = () => {
   const portSuggestions = useMemo(() => {
     const map = new Map<string, string>();
     for (const port of ports) {
-      map.set(port.id, port.alias ? `${port.id} (${port.alias})` : port.name);
+      map.set(port.id, formatPortDisplayLabel(port, port.id));
     }
     for (const meta of portMeta) {
       if (!map.has(meta.portId)) {

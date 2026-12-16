@@ -476,17 +476,17 @@ describe('Edge cases', () => {
       }],
     });
     useAppStore.getState().openTab('remote::lab-a::COM7');
-    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-a::COM7')?.title).toBe('Bench A / COM7');
+    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-a::COM7')?.title).toBe('COM7 / Bench A');
 
     useAppStore.getState().updatePort('remote::lab-a::COM7', { alias: 'Sensor' });
-    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-a::COM7')?.title).toBe('Bench A / COM7 Sensor');
+    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-a::COM7')?.title).toBe('COM7 / Bench A Sensor');
 
     useAppStore.getState().updatePort('remote::lab-a::COM7', { hostLabel: 'Bench Alpha' });
-    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-a::COM7')?.title).toBe('Bench Alpha / COM7 Sensor');
+    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-a::COM7')?.title).toBe('COM7 / Bench Alpha Sensor');
 
     // Fallback when remote port is not currently in ports list
     useAppStore.getState().openTab('remote::lab-b::COM9');
-    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-b::COM9')?.title).toBe('lab-b / COM9');
+    expect(findSerialTabByPortId(useAppStore.getState(), 'remote::lab-b::COM9')?.title).toBe('COM9 / lab-b');
   });
 
   it('reorderPaneTabIds updates pane tab order', () => {

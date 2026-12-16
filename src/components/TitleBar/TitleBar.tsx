@@ -5,6 +5,7 @@ import { useSystemStore } from '../../stores/useSystemStore';
 import { Settings, Search, Keyboard, BookOpen, Minus, Square, X, Minimize2, Pin, PinOff, Info, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { openHelpCenter } from '../../utils/help/helpNavigation';
+import { formatPortDisplayLabel } from '../../utils/portCapabilities';
 
 const TitleBar: React.FC<{ onGlobalSearch: () => void }> = ({ onGlobalSearch }) => {
   const toggleConfigModal = useSystemStore((state) => state.toggleConfigModal);
@@ -23,9 +24,9 @@ const TitleBar: React.FC<{ onGlobalSearch: () => void }> = ({ onGlobalSearch }) 
   // F.5: derive active tab / port info with primitive selectors (no unnecessary re-renders)
   const activeTabTitle = useAppStore((s) => s.tabs.find((tab) => tab.id === s.activeTabId)?.title ?? null);
   const activePortId = useAppStore((s) => getActivePortId(s));
-  const activePortAlias = useAppStore((s) => {
+  const activePortLabel = useAppStore((s) => {
     const portId = getActivePortId(s);
-    return s.ports.find((p) => p.id === portId)?.alias ?? null;
+    return portId ? formatPortDisplayLabel(s.ports.find((p) => p.id === portId), portId) : null;
   });
   const activePortStatus = useAppStore((s) => {
     const portId = getActivePortId(s);
@@ -38,7 +39,7 @@ const TitleBar: React.FC<{ onGlobalSearch: () => void }> = ({ onGlobalSearch }) 
 
   const titleText = useMemo(() => {
     if (activePortId) {
-      const portLabel = activePortAlias ? `${activePortId} (${activePortAlias})` : activePortId;
+      const portLabel = activePortLabel ?? activePortId;
       if (activePortStatus === 'connected' && activePortBaudRate != null) {
         return `${portLabel} · ${activePortBaudRate} — HyperCom`;
       }
@@ -52,7 +53,7 @@ const TitleBar: React.FC<{ onGlobalSearch: () => void }> = ({ onGlobalSearch }) 
       return `${activeTabTitle} — HyperCom`;
     }
     return 'HyperCom';
-  }, [activePortId, activePortAlias, activePortStatus, activePortBaudRate, activeTabTitle, t]);
+  }, [activePortId, activePortLabel, activePortStatus, activePortBaudRate, activeTabTitle, t]);
 
   // F.5: sync OS-level window title
   useEffect(() => {

@@ -10,6 +10,7 @@ import { SegmentedControl } from '../shared/SegmentedControl';
 import ConfirmDialog from '../shared/ConfirmDialog';
 import { safeCssColor } from '../../utils/cssColor';
 import { formatTimelineTime as clockLabel } from '../../utils/timeFormat';
+import { formatPortDisplayLabel } from '../../utils/portCapabilities';
 import './TimelineControls.css';
 
 let panelSlot: string | null = null;
@@ -275,7 +276,7 @@ const TimelinePanel: React.FC<{ slotId: string }> = ({ slotId }) => {
                 const statusDetail = member?.actualTimeMs != null
                   ? `${clockLabel(member.actualTimeMs)}${member.deltaMs != null ? ` (${member.deltaMs > 0 ? '+' : ''}${member.deltaMs} ms)` : ''}`
                   : undefined;
-                const label = `${port?.alias ? `${port.alias} · ` : ''}${tab.title}`;
+                const label = port ? formatPortDisplayLabel(port, port.id) : tab.title;
                 return <label key={tab.id} className={`timeline-member-row${checked ? ' is-selected' : ''}${unavailable ? ' is-unavailable' : ''}`}>
                   <input
                     ref={group && tab.id === firstFocusableMemberTabId ? (node => { initialFocusRef.current = node; }) : undefined}

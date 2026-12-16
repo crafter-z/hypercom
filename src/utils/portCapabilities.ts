@@ -35,15 +35,38 @@ export function formatSerialTabTitle(
 ): string {
   if (!port) {
     const parsed = parseRemotePortId(fallbackPortId);
-    return parsed ? `${parsed.hostId} / ${parsed.remotePortId}` : fallbackPortId;
+    return parsed ? `${parsed.remotePortId} / ${parsed.hostId}` : fallbackPortId;
   }
-  if (isRemotePort(port)) {
+  if (port.type === 'remote' || isRemotePortId(port.id)) {
     const host = (port.hostLabel || port.hostId || '').trim();
     const target = (port.remotePortId || port.name || port.id).trim();
-    const base = host ? `${host} / ${target}` : target;
+    // Keep the actual port identity at the start. A host label is user
+    // supplied metadata and must not push COMxx out of a compact tab.
+    const base = host ? `${target} / ${host}` : target;
     return port.alias ? `${base} ${port.alias}`.trim() : base;
   }
   return `${port.id} ${port.alias || ''}`.trim();
+}
+
+/**
+ * Formats a port label for width-constrained controls. Keep the stable port
+ * identity first so a long user/device name can never hide COMxx.
+ */
+export function formatPortDisplayLabel(
+  port: Pick<SerialPort, 'id' | 'name' | 'alias' | 'hostId' | 'hostLabel' | 'remotePortId'> & { type?: SerialPort['type'] } | undefined,
+  fallbackPortId: string,
+): string {
+  const isRemote = !!port && (port.type === 'remote' || isRemotePortId(port.id));
+  const portId = port
+    ? isRemote
+      ? (port.remotePortId || port.name || port.id).trim()
+      : port.id
+    : (parseRemotePortId(fallbackPortId)?.remotePortId ?? fallbackPortId);
+  const metadata = isRemote
+    ? [port?.hostLabel?.trim() || port?.hostId?.trim(), port?.alias?.trim()]
+    : [port?.alias?.trim() || port?.name?.trim()];
+  const suffix = metadata.filter((value): value is string => !!value && value !== portId).join(' · ');
+  return suffix ? `${portId} (${suffix})` : portId;
 }
 
 export function normalizeRemoteRole(role: string | undefined): RemoteRole | undefined {

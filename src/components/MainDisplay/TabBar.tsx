@@ -54,6 +54,8 @@ interface TabItemProps {
   portWarningTitle?: string;
   isRemote?: boolean;
   titleTooltip?: string;
+  portIdentity?: string;
+  portAnnotation?: string;
   loanTitle?: string;
   closeLabel: string;
   onTabClick: (tabId: string) => void;
@@ -72,6 +74,8 @@ const TabItemContent: React.FC<TabItemProps> = ({
   portWarningTitle,
   isRemote,
   titleTooltip,
+  portIdentity,
+  portAnnotation,
   loanTitle,
   closeLabel,
   onTabClose,
@@ -84,7 +88,14 @@ const TabItemContent: React.FC<TabItemProps> = ({
       </span>
     )}
     {isRemote && <Globe size={11} className="tab-remote-icon" aria-hidden="true" />}
-    <span className="tab-title" title={titleTooltip ?? tab.title}>{tab.title}</span>
+    {portIdentity ? (
+      <>
+        <span className="tab-port-id" title={titleTooltip ?? tab.title}>{portIdentity}</span>
+        {portAnnotation && <span className="tab-port-annotation" title={titleTooltip ?? tab.title}>{portAnnotation}</span>}
+      </>
+    ) : (
+      <span className="tab-title" title={titleTooltip ?? tab.title}>{tab.title}</span>
+    )}
     {loanTitle && (
       <span className="tab-loan-icon" title={loanTitle}>
         <Lock size={11} aria-hidden="true" />
@@ -221,6 +232,8 @@ const TabBar: React.FC<TabBarProps> = ({
       warningTitle?: string;
       isRemote?: boolean;
       titleTooltip?: string;
+      portIdentity?: string;
+      portAnnotation?: string;
       loanTitle?: string;
     }>();
     for (const tab of tabs) {
@@ -249,10 +262,20 @@ const TabBar: React.FC<TabBarProps> = ({
           titleTooltip = parts.join(' · ');
         }
       }
+      let portIdentity: string | undefined;
+      let portAnnotation: string | undefined;
+      if (tab.kind === 'serial') {
+        const parsed = parseRemotePortId(tab.portId);
+        portIdentity = isRemoteSerial
+          ? (port?.remotePortId || parsed?.remotePortId || port?.name || tab.portId).trim()
+          : tab.portId;
+        const suffix = tab.title.slice(portIdentity.length).trim();
+        portAnnotation = suffix || undefined;
+      }
       const loanTitle = tab.kind === 'serial' && port?.loan
         ? (port.loan.reason ? `${port.loan.holder} · ${port.loan.reason}` : port.loan.holder)
         : undefined;
-      map.set(tab.id, { status, warningTitle, isRemote: isRemoteSerial, titleTooltip, loanTitle });
+      map.set(tab.id, { status, warningTitle, isRemote: isRemoteSerial, titleTooltip, portIdentity, portAnnotation, loanTitle });
     }
     return map;
   }, [ports, tabs, t]);
@@ -518,6 +541,8 @@ const TabBar: React.FC<TabBarProps> = ({
       portWarningTitle: meta?.warningTitle,
       isRemote: meta?.isRemote,
       titleTooltip: meta?.titleTooltip,
+      portIdentity: meta?.portIdentity,
+      portAnnotation: meta?.portAnnotation,
       loanTitle: meta?.loanTitle,
       closeLabel,
       onTabClick,

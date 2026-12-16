@@ -8,6 +8,7 @@ import { DEFAULT_SEARCH_SPEC, type SearchHit, type SearchSpec, type SearchSnapsh
 import { validateSearchSpec } from '../../utils/terminal/search/searchMatcher';
 import { TerminalSearchSession } from '../../utils/terminal/search/searchSession';
 import { useAppStore } from '../../stores/useAppStore';
+import { formatPortDisplayLabel } from '../../utils/portCapabilities';
 import '../../styles/terminal-global-search.css';
 
 const PAGE_SIZE = 50;
@@ -77,7 +78,7 @@ export default function GlobalTerminalSearchPanel({ open, onClose, initialQuery 
   const byId = useMemo(() => new Map(registrations.map(entry => [entry.id, entry])), [registrations]);
   const sourceLabel = (entry: TerminalSearchRegistration) => {
     const port = ports.find(item => item.id === entry.portId);
-    return port ? `${port.alias || port.name} (${port.id})` : tabs.find(tab => tab.id === entry.tabId)?.title ?? entry.portId ?? entry.id;
+    return port ? formatPortDisplayLabel(port, port.id) : tabs.find(tab => tab.id === entry.tabId)?.title ?? entry.portId ?? entry.id;
   };
   const dispose = useCallback(() => {
     epoch.current++;

@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDownToLine, ArrowUpToLine, Bell, Check, Copy, Plus, Search, Send, Trash2, Undo2, X } from 'lucide-react';
 import { useAppStore } from '../../../stores/useAppStore';
+import { formatPortDisplayLabel } from '../../../utils/portCapabilities';
 import type { TriggerMatchType, TriggerActionType, TriggerRule } from '../../../types';
 import SortableEditorList from '../../shared/SortableEditorList';
 import { SegmentedControl } from '../../shared/SegmentedControl';
@@ -31,7 +32,7 @@ const TriggerSettings: React.FC = () => {
   const portName = (portId: TriggerRule['portId']) => {
     if (!portId) return t('trigger.portId.all');
     const port = ports.find(item => item.id === portId);
-    return port?.alias || port?.name || portId;
+    return formatPortDisplayLabel(port, portId);
   };
   const visibleRules = page.items.filter(rule => {
     if (statusFilter !== 'all' && rule.isEnabled !== (statusFilter === 'enabled')) return false;
@@ -256,7 +257,7 @@ const TriggerSettings: React.FC = () => {
                       onChange={event => page.update(selectedRule.id, { portId: event.target.value || undefined })}>
                       <option value="">{t('trigger.portId.all')}</option>
                       {missingPort && <option value={selectedRule.portId ?? ''}>{t('trigger.missingPort', { port: selectedRule.portId })}</option>}
-                      {ports.map(port => <option key={port.id} value={port.id}>{port.alias || port.name}</option>)}
+                      {ports.map(port => <option key={port.id} value={port.id}>{formatPortDisplayLabel(port, port.id)}</option>)}
                     </select>
                   </div>
                   <div className="trigger-detail-field">
