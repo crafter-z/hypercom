@@ -24,7 +24,13 @@ export default function ReplayView({ tab, hidden }: ReplayViewProps) {
   const session = getReplaySession(tab.sessionId), track = session?.tracks.get(tab.trackId);
   const replayImport = useLogReplay(session?.description);
   const segmentIndex = track?.description.selectedSegment ?? -1;
-  const [config, setConfig] = useState<TerminalState>({ scrollLocked: false, showTimestamp: true, displayFormat: 'string', encoding: 'UTF-8', connectedAt: null });
+  const [config, setConfig] = useState<TerminalState>(() => ({
+    scrollLocked: false,
+    showTimestamp: true,
+    displayFormat: track?.description.options.format === 'hex' ? 'hex' : 'string',
+    encoding: track?.description.options.encoding ?? 'UTF-8',
+    connectedAt: null,
+  }));
   const source = useMemo<TerminalSource | undefined>(() => {
     if (!track) return undefined;
     const document = track.document;
@@ -37,13 +43,19 @@ export default function ReplayView({ tab, hidden }: ReplayViewProps) {
       getTimeMs: seq => document.getTimeMs(seq) };
   }, [track, segmentIndex]);
   const sourceId = replaySourceId(tab.sessionId, tab.trackId) + (segmentIndex >= 0 ? `:segment-${segmentIndex}` : '');
-  const manager = useMemo(() => source ? new TerminalViewportManager(sourceId, { maxLines: 1 }, { source, display: { encoding: 'UTF-8', displayFormat: track?.description.options.format === 'hex' ? 'hex' : 'string' } }) : undefined, [source, sourceId, track]);
+  const manager = useMemo(() => source ? new TerminalViewportManager(sourceId, { maxLines: 1 }, { source, display: { encoding: track?.description.options.encoding ?? 'UTF-8', displayFormat: track?.description.options.format === 'hex' ? 'hex' : 'string' } }) : undefined, [source, sourceId, track]);
   useEffect(() => {
     if (!manager) return;
     clearTimeout(pendingDisposals.get(manager)); pendingDisposals.delete(manager);
     return () => { pendingDisposals.set(manager, setTimeout(() => { pendingDisposals.delete(manager); manager.dispose(); }, 0)); };
   }, [manager]);
-  useEffect(() => { setConfig(previous => ({ ...previous, displayFormat: track?.description.options.format === 'hex' ? 'hex' : 'string' })); }, [track]);
+  useEffect(() => {
+    setConfig(previous => ({
+      ...previous,
+      encoding: track?.description.options.encoding ?? 'UTF-8',
+      displayFormat: track?.description.options.format === 'hex' ? 'hex' : 'string',
+    }));
+  }, [track]);
   const clock = getReplayTransport(tab.id), snapshot = clock?.getSnapshot();
   // Union range is computed from documents and explicit mappings, independent
   // of a currently mounted participant or viewport geometry.

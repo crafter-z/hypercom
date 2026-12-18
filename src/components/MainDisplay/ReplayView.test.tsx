@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReplayTabItem } from '../../types';
 import { useAppStore } from '../../stores/useAppStore';
 import { resetStoresForTests } from '../../stores/resetStores';
-import { restoreReplayDescriptions, closeReplayTab } from '../../utils/replay/replayRuntime';
+import { restoreReplayDescriptions, closeReplayTab, importReplaySources, openReplaySession } from '../../utils/replay/replayRuntime';
+import { fileService } from '../../services/file';
 
 const startImport = vi.fn(async () => {});
 vi.mock('./hooks/useLogReplay', () => ({
@@ -92,5 +93,42 @@ describe('ReplayView missing/restore recovery card', () => {
     expect(closeBtn).toBeTruthy();
     await act(async () => closeBtn.click());
     expect(useAppStore.getState().tabs.find(t => t.id === tabId)).toBeUndefined();
+  });
+
+  it('renders CSV NOTE/TOOL records and syncs non-UTF-8 encoding in active ReplayView', async () => {
+    const csv = 'timestamp,direction,content\n"+0ms","NOTE","marker"\n"+100ms","TOOL","flashed"';
+    const bytes = new TextEncoder().encode(csv);
+    const readSpy = vi.spyOn(fileService, 'readReplaySourceChunk').mockResolvedValueOnce({
+      base64: btoa(String.fromCharCode(...bytes)),
+      nextOffset: bytes.length,
+      done: true,
+    });
+    const releaseSpy = vi.spyOn(fileService, 'releaseReplaySources').mockResolvedValueOnce(undefined);
+
+    try {
+      const session = await importReplaySources(
+        {
+          grantId: 'g-csv',
+          sources: [{ sourceId: 's1', name: 'notes.csv', path: 'C:/notes.csv', size: bytes.length, fingerprint: 'c'.repeat(64) }],
+        },
+        [{ title: 'notes.csv', sourceIds: ['s1'], options: { encoding: 'GBK', format: 'csv', timezoneOffsetMinutes: 0 } }],
+        new AbortController().signal,
+      );
+      const [tabId] = openReplaySession(session);
+      const tab = useAppStore.getState().tabs.find(t => t.id === tabId) as ReplayTabItem;
+
+      await act(async () => root.render(<ReplayView tab={tab} />));
+      const encodingSelect = host.querySelector<HTMLSelectElement>('select[id^="terminal-encoding-"]');
+      expect(encodingSelect?.value).toBe('GBK');
+      expect(host.querySelector('.replay-stat-chip')?.textContent).toBe('replay.stat.records');
+
+      await act(async () => {
+        closeReplayTab(tab.id);
+        useAppStore.getState().closeTab(tab.id);
+      });
+    } finally {
+      readSpy.mockRestore();
+      releaseSpy.mockRestore();
+    }
   });
 });

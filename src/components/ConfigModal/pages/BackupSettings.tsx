@@ -2,9 +2,10 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { RotateCcw } from 'lucide-react';
 import { useAppStore } from '../../../stores/useAppStore';
-import { confirm } from '@tauri-apps/plugin-dialog';
+import { useRuleStore } from '../../../stores/useRuleStore';
 import { configService, fileService, pluginService } from '../../../services/tauri';
-import type { AppConfig } from '../../../types';
+import type { AppConfig, PortMetaEntry } from '../../../types';
+import i18n from '../../../i18n';
 import { notifyError, notifySuccess } from '../../../stores/useToastStore';
 import { syncPluginListSnapshot } from '../../../utils/pluginConfigSnapshot';
 import { requestEditorLeave } from '../../../utils/editorLeave';
@@ -12,6 +13,17 @@ import { adoptEntityEditorBaselineFromConfig } from '../../../utils/entityEditor
 import { getOrdinaryConfigDefaults, markOrdinaryConfigSaved, useConfigPersistence } from '../../../hooks/useConfigPersistence';
 import { enqueueConfigWrite } from '../../../utils/configWriteQueue';
 import { applyUiScale } from '../../../utils/uiScale';
+import {
+  BACKUP_IMPORT_CATEGORIES,
+  buildMergedImportConfig,
+  createDefaultImportSelection,
+  summarizeConfigBundle,
+  type BackupImportCategory,
+  type BackupImportSelection,
+  type ConfigBundleSummary,
+  type EntityImportStrategy,
+} from '../../../utils/configBackup';
+import { SegmentedControl } from '../../shared/SegmentedControl';
 import ConfirmDialog from '../../shared/ConfirmDialog';
 
 /** 配置 bundle 标记，导入时校验文件来源 */
@@ -27,35 +39,149 @@ interface ConfigBundle {
   app?: string;
   version?: number;
   exportedAt?: string;
-  config?: AppConfig;
+  config?: Partial<AppConfig>;
 }
+
+interface PendingImportBundle {
+  exportedAt?: string;
+  imported: Partial<AppConfig>;
+  summary: ConfigBundleSummary;
+}
+
+const ARRAY_FIELDS = [
+  'highlightRuleSets',
+  'sendCommandSets',
+  'protocolTemplates',
+  'triggerRules',
+  'portPresets',
+  'portToolConfigs',
+  'portGroups',
+  'portMeta',
+  'pluginConfigs',
+] as const;
+
+const CATEGORY_FALLBACK_LABELS: Record<BackupImportCategory, string> = {
+  generalDisplay: 'General & Display Settings',
+  logging: 'Logging Settings',
+  highlightRuleSets: 'Highlight Rule Sets',
+  sendCommandSets: 'Send Command Sets',
+  protocolTemplates: 'Protocol Templates',
+  triggerRules: 'Trigger Rules',
+  portPresets: 'Port Presets',
+  portToolConfigs: 'External Tool Configs',
+  portGroupsAndMeta: 'Port Groups & Metadata',
+  pluginConfigs: 'Plugin Configs',
+};
 
 /** Validate an imported config bundle's config section. Returns localized error message or null if valid. */
 function validateConfigBundle(
   bundle: ConfigBundle,
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string | null {
-  if (!bundle || typeof bundle !== 'object') return t('backupSettings.validation.invalidBundle');
-  if (bundle.config) {
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
+    return t('backupSettings.validation.invalidBundle');
+  }
+  if (bundle.config !== undefined) {
     const c = bundle.config;
-    if (typeof c.maxDisplayLines !== 'number') return t('backupSettings.validation.invalidField', { field: 'maxDisplayLines', type: 'number' });
-    if (typeof c.theme !== 'string') return t('backupSettings.validation.invalidField', { field: 'theme', type: 'string' });
-    if (typeof c.language !== 'string') return t('backupSettings.validation.invalidField', { field: 'language', type: 'string' });
-    if (c.terminalFontSize !== undefined && typeof c.terminalFontSize !== 'number') return t('backupSettings.validation.invalidField', { field: 'terminalFontSize', type: 'number' });
-    if (c.uiScalePercent !== undefined && typeof c.uiScalePercent !== 'number') return t('backupSettings.validation.invalidField', { field: 'uiScalePercent', type: 'number' });
-    if (c.autoSaveLog !== undefined && typeof c.autoSaveLog !== 'boolean') return t('backupSettings.validation.invalidField', { field: 'autoSaveLog', type: 'boolean' });
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
+      return t('backupSettings.validation.invalidBundle');
+    }
+    if (c.maxDisplayLines !== undefined && typeof c.maxDisplayLines !== 'number') {
+      return t('backupSettings.validation.invalidField', { field: 'maxDisplayLines', type: 'number' });
+    }
+    if (c.theme !== undefined && typeof c.theme !== 'string') {
+      return t('backupSettings.validation.invalidField', { field: 'theme', type: 'string' });
+    }
+    if (c.language !== undefined && typeof c.language !== 'string') {
+      return t('backupSettings.validation.invalidField', { field: 'language', type: 'string' });
+    }
+    if (c.terminalFontSize !== undefined && typeof c.terminalFontSize !== 'number') {
+      return t('backupSettings.validation.invalidField', { field: 'terminalFontSize', type: 'number' });
+    }
+    if (c.uiScalePercent !== undefined && typeof c.uiScalePercent !== 'number') {
+      return t('backupSettings.validation.invalidField', { field: 'uiScalePercent', type: 'number' });
+    }
+    if (c.autoSaveLog !== undefined && typeof c.autoSaveLog !== 'boolean') {
+      return t('backupSettings.validation.invalidField', { field: 'autoSaveLog', type: 'boolean' });
+    }
+    for (const field of ARRAY_FIELDS) {
+      if (c[field] !== undefined && !Array.isArray(c[field])) {
+        return t('backupSettings.validation.invalidField', { field, type: 'array' });
+      }
+    }
   }
   return null;
+}
+
+function applyHotImportedConfig(fresh: AppConfig): void {
+  const appState = useAppStore.getState();
+  appState.setConfig(fresh);
+
+  const groups = fresh.portGroups ?? [];
+  appState.setGroups(groups);
+
+  const groupByPort = new Map<string, string>();
+  for (const group of groups) {
+    for (const portId of group.portIds) {
+      groupByPort.set(portId, group.id);
+    }
+  }
+  const metaByPort = new Map<string, PortMetaEntry>();
+  for (const meta of fresh.portMeta ?? []) {
+    metaByPort.set(meta.portId, meta);
+  }
+  const currentPorts = appState.ports;
+  if (currentPorts.length > 0) {
+    appState.setPorts(
+      currentPorts.map((port) => {
+        const meta = metaByPort.get(port.id);
+        return {
+          ...port,
+          groupId: groupByPort.get(port.id),
+          alias: meta?.alias,
+          isHidden: meta?.isHidden ?? false,
+          mode: meta?.mode ?? 'trx',
+          displayView: meta?.displayView,
+        };
+      }),
+    );
+  }
+
+  const ruleState = useRuleStore.getState();
+  ruleState.setHighlightRuleSets(fresh.highlightRuleSets ?? []);
+  ruleState.setSendCommandSets(fresh.sendCommandSets ?? []);
+  ruleState.setProtocolTemplates(fresh.protocolTemplates ?? []);
+  ruleState.setTriggerRules(fresh.triggerRules ?? []);
+  ruleState.setPortToolConfigs(fresh.portToolConfigs ?? []);
+
+  adoptEntityEditorBaselineFromConfig(fresh);
+  markOrdinaryConfigSaved(fresh);
+
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement;
+    if (fresh.terminalFont) root.style.setProperty('--font-terminal', fresh.terminalFont);
+    if (typeof fresh.terminalFontSize === 'number') {
+      root.style.setProperty('--font-size-terminal', `${fresh.terminalFontSize}px`);
+    }
+    if (fresh.uiFont) root.style.setProperty('--font-ui', fresh.uiFont);
+    if (typeof fresh.uiFontSize === 'number') {
+      root.style.setProperty('--font-size-ui', `${fresh.uiFontSize}px`);
+    }
+  }
 }
 
 const BackupSettings: React.FC = () => {
   const { t } = useTranslation();
   const { saveConfig } = useConfigPersistence();
   const importInFlight = React.useRef(false);
+  const [picking, setPicking] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
+  const [pendingImport, setPendingImport] = React.useState<PendingImportBundle | null>(null);
+  const [selection, setSelection] = React.useState<BackupImportSelection | null>(null);
+  const [strategy, setStrategy] = React.useState<EntityImportStrategy>('merge');
   const [confirmReset, setConfirmReset] = React.useState(false);
   const [resetting, setResetting] = React.useState(false);
-  const busy = importing || resetting;
+  const busy = picking || importing || resetting;
 
   const handleExport = async () => {
     try {
@@ -78,17 +204,17 @@ const BackupSettings: React.FC = () => {
     }
   };
 
-  const handleImport = async () => {
+  const handlePickImportFile = async () => {
     if (importInFlight.current) return;
     importInFlight.current = true;
-    setImporting(true);
+    setPicking(true);
     try {
       const content = await fileService.pickTextFileAndRead({
         filters: [{ name: 'HyperCom Config', extensions: ['json'] }],
       });
       if (content === null) return;
       const bundle = JSON.parse(content) as ConfigBundle;
-      if (bundle.app !== BUNDLE_APP) {
+      if (!bundle || bundle.app !== BUNDLE_APP) {
         notifyError(new Error(t('backupSettings.importInvalid')));
         return;
       }
@@ -97,34 +223,75 @@ const BackupSettings: React.FC = () => {
         notifyError(new Error(validationError));
         return;
       }
-      if (!bundle.config) {
+      if (!bundle.config || typeof bundle.config !== 'object' || Array.isArray(bundle.config)) {
         notifyError(new Error(t('backupSettings.importInvalid')));
         return;
       }
-      if (!(await confirm(t('backupSettings.importConfirm'), { title: t('backupSettings.importButton'), kind: 'warning' }))) return;
-      if (!(await requestEditorLeave())) return;
-      const imported = bundle.config;
-      // Import is a destructive write, but it still owns the same serialized
-      // lane as ordinary/entity/metadata saves. Never publish before its ACK.
-      await enqueueConfigWrite(async () => {
-        // Only the backend can decide whether grants still name installed code.
-        if (!await configService.setConfig(imported, true)) throw new Error(t('editor.saveFailed'));
-        const restored = await configService.getConfig();
-        const current = useAppStore.getState().config;
-        useAppStore.getState().setConfig({ ...restored, revision: Math.max(restored.revision ?? 0, current.revision ?? 0), pluginConfigs: current.pluginConfigs });
-        adoptEntityEditorBaselineFromConfig(restored);
-        markOrdinaryConfigSaved(useAppStore.getState().config);
-        syncPluginListSnapshot(await pluginService.listPlugins());
-        notifySuccess('backupSettings.importSuccess');
-        // Reload immediately: a delayed reload would leave a window for new edits.
-        window.location.reload();
+      const summary = summarizeConfigBundle(bundle.config);
+      setPendingImport({
+        exportedAt: typeof bundle.exportedAt === 'string' ? bundle.exportedAt : undefined,
+        imported: bundle.config,
+        summary,
       });
+      setSelection(createDefaultImportSelection(summary));
+      setStrategy('merge');
+    } catch (e) {
+      notifyError(e);
+    } finally {
+      importInFlight.current = false;
+      setPicking(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!pendingImport || !selection || importInFlight.current) return;
+    importInFlight.current = true;
+    setImporting(true);
+    try {
+      if (!(await requestEditorLeave())) return;
+      const { imported } = pendingImport;
+      const selectedCategories = { ...selection };
+      const chosenStrategy = strategy;
+      let fresh!: AppConfig;
+
+      await enqueueConfigWrite(async () => {
+        let committed = false;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const persisted = await configService.getConfig();
+          const merged = buildMergedImportConfig(persisted, imported, selectedCategories, chosenStrategy);
+          // Only the backend can decide whether grants still name installed code.
+          if (await configService.setConfig(merged, selectedCategories.pluginConfigs, persisted.revision)) {
+            committed = true;
+            break;
+          }
+        }
+        if (!committed) throw new Error(t('editor.saveFailed'));
+        fresh = await configService.getConfig();
+        applyHotImportedConfig(fresh);
+      });
+
+      await applyUiScale(fresh.uiScalePercent);
+      if (fresh.language && i18n.language !== fresh.language && typeof i18n.changeLanguage === 'function') {
+        await i18n.changeLanguage(fresh.language);
+      }
+      if (selectedCategories.pluginConfigs) {
+        syncPluginListSnapshot(await pluginService.listPlugins());
+      }
+      setPendingImport(null);
+      setSelection(null);
+      notifySuccess('backupSettings.importAppliedSuccess');
     } catch (e) {
       notifyError(e);
     } finally {
       importInFlight.current = false;
       setImporting(false);
     }
+  };
+
+  const handleCancelImport = () => {
+    if (busy) return;
+    setPendingImport(null);
+    setSelection(null);
   };
 
   const handleResetAll = async () => {
@@ -145,6 +312,8 @@ const BackupSettings: React.FC = () => {
     }
   };
 
+  const hasSelectedCategory = selection !== null && Object.values(selection).some(Boolean);
+
   return (
     <div className="config-page">
       <p className="config-page-summary">{t('backupSettings.exportImportHint')}</p>
@@ -158,9 +327,80 @@ const BackupSettings: React.FC = () => {
           <h3 id="backup-import-title" className="config-section-title">{t('backupSettings.importTitle')}</h3>
           <p className="config-field-hint">{t('backupSettings.importHint')}</p>
           <p className="config-field-warning">{t('backupSettings.importRisk')}</p>
-          <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={handleImport}>{t('backupSettings.importButton')}</button>
+          <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={handlePickImportFile}>{t('backupSettings.importButton')}</button>
         </section>
       </div>
+      {pendingImport && selection && (
+        <section className="backup-preview-panel" aria-labelledby="backup-preview-title">
+          <div className="backup-preview-header">
+            <div>
+              <h3 id="backup-preview-title" className="config-section-title">
+                {t('backupSettings.preview.title', 'Import Preview')}
+              </h3>
+              <p className="config-field-hint backup-preview-meta">
+                {t('backupSettings.preview.exportedAt', 'Exported at: {{time}}', {
+                  time: pendingImport.exportedAt ?? t('backupSettings.preview.unknownTime', 'Unknown'),
+                })}
+              </p>
+            </div>
+            <div className="backup-preview-strategy">
+              <span className="backup-preview-strategy-label">
+                {t('backupSettings.preview.strategyLabel', 'Rule & entity import mode')}
+              </span>
+              <SegmentedControl<EntityImportStrategy>
+                value={strategy}
+                disabled={busy}
+                aria-label={t('backupSettings.preview.strategyLabel', 'Rule & entity import mode')}
+                onChange={setStrategy}
+                options={[
+                  { value: 'merge', label: t('backupSettings.preview.strategyMerge', 'Merge') },
+                  { value: 'replace', label: t('backupSettings.preview.strategyReplace', 'Replace') },
+                ]}
+              />
+            </div>
+          </div>
+          <div className="backup-preview-categories" role="group" aria-label={t('backupSettings.preview.categoriesLabel', 'Categories to import')}>
+            {BACKUP_IMPORT_CATEGORIES.map((category) => {
+              const info = pendingImport.summary[category];
+              return (
+                <label
+                  key={category}
+                  className={`checkbox-wrapper backup-preview-category${info.present ? '' : ' is-absent'}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={selection[category]}
+                    disabled={busy || !info.present}
+                    onChange={(event) => {
+                      const checked = event.target.checked;
+                      setSelection((prev) => (prev ? { ...prev, [category]: checked } : prev));
+                    }}
+                  />
+                  <span className="backup-preview-category-name">
+                    {t(`backupSettings.category.${category}`, CATEGORY_FALLBACK_LABELS[category])}
+                  </span>
+                  <span className="backup-preview-category-count">
+                    {t('backupSettings.preview.itemCount', '{{count}} items', { count: info.count })}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+          <div className="backup-preview-actions">
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={handleCancelImport}>
+              {t('backupSettings.preview.cancelButton', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy || !hasSelectedCategory}
+              onClick={() => { void handleConfirmImport(); }}
+            >
+              {t('backupSettings.preview.confirmButton', 'Confirm Import')}
+            </button>
+          </div>
+        </section>
+      )}
       <section className="backup-action-card backup-action-card-danger" aria-labelledby="backup-reset-title">
         <h3 id="backup-reset-title" className="config-section-title">{t('backupSettings.resetTitle')}</h3>
         <p className="config-field-hint">{t('backupSettings.resetHint')}</p>

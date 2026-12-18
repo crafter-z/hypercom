@@ -1,16 +1,21 @@
 import { fileService, type ReplayPickedSources, type ReplaySourceDescriptor } from '../../services/file';
 import { useAppStore } from '../../stores/useAppStore';
+import type { Encoding } from '../../types';
 import { createDecoder } from '../lineText';
 import { ReplayClock } from '../timeline/ReplayClock';
 import { timelineCoordinator } from '../timeline/coordinator';
 import { toGroupTime, type TimelineGroupSnapshot } from '../timeline/types';
-import { ReplayDocument, REPLAY_LIMITS, type ReplayImportOptions, type ReplayBudget } from './ReplayDocument';
+import { ReplayDocument, REPLAY_LIMITS, type ReplayImportOptions, type ReplayBudget, type ReplaySourceFormat } from './ReplayDocument';
 
 export interface ReplayFileDescription { name: string; path: string; size: number; fingerprint: string }
 export interface ReplayTrackDescription { id: string; title: string; files: ReplayFileDescription[]; options: ReplayImportOptions; selectedSegment?: number }
 export interface ReplaySessionDescription { id: string; name: string; tracks: ReplayTrackDescription[] }
 export interface ReplayTrack { description: ReplayTrackDescription; document: ReplayDocument }
 export interface ReplaySession { description: ReplaySessionDescription; tracks: Map<string, ReplayTrack>; clock: ReplayClock; groupId?: string; missing?: boolean }
+
+const SUPPORTED_FORMATS: readonly ReplaySourceFormat[] = ['text', 'hex', 'binary', 'csv'];
+const SUPPORTED_ENCODINGS: readonly Encoding[] = ['UTF-8', 'GBK', 'ASCII', 'ISO-8859-1'];
+
 const sessions = new Map<string, ReplaySession>();
 const listeners = new Set<() => void>();
 let revision = 0;
@@ -21,21 +26,31 @@ export const getReplaySession = (id: string): ReplaySession | undefined => sessi
 export const replaySourceId = (sessionId: string, trackId: string, segment?: number): string => `replay:${sessionId}:${trackId}${segment === undefined ? '' : `:segment-${segment}`}`;
 export function exportReplayDescriptions(): ReplaySessionDescription[] { return [...sessions.values()].map(s => s.description); }
 
-async function* readChunks(picked: ReplayPickedSources, source: ReplaySourceDescriptor, signal: AbortSignal): AsyncGenerator<string> {
-  const decoder = createDecoder('UTF-8');
+async function* readByteChunks(picked: ReplayPickedSources, source: ReplaySourceDescriptor, signal: AbortSignal): AsyncGenerator<{ bytes: Uint8Array; done: boolean }> {
   let offset = 0;
   while (true) {
     if (signal.aborted) throw new DOMException('Import cancelled', 'AbortError');
     const chunk = await fileService.readReplaySourceChunk(picked.grantId, source.sourceId, offset);
     if (signal.aborted) throw new DOMException('Import cancelled', 'AbortError');
     if (chunk.nextOffset < offset || chunk.nextOffset > source.size || (!chunk.done && chunk.nextOffset === offset)) throw new Error('Invalid replay transport offset');
-    const bytes = Uint8Array.from(atob(chunk.base64), char => char.charCodeAt(0));
+    const raw = atob(chunk.base64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
     if (chunk.nextOffset - offset !== bytes.length) throw new Error('Invalid replay transport length');
-    yield decoder.decode(bytes, { stream: !chunk.done });
+    yield { bytes, done: chunk.done };
     offset = chunk.nextOffset;
     if (chunk.done) { if (offset !== source.size) throw new Error('Replay source was truncated'); break; }
   }
 }
+
+async function* readChunks(picked: ReplayPickedSources, source: ReplaySourceDescriptor, encoding: Encoding, signal: AbortSignal): AsyncGenerator<string> {
+  const decoder = createDecoder(encoding);
+  for await (const part of readByteChunks(picked, source, signal)) {
+    const text = decoder.decode(part.bytes, { stream: !part.done });
+    if (text) yield text;
+  }
+}
+
 /** Explicit ordered shards, never filename-based automatic merging. */
 export interface ReplayTrackPlan { title: string; sourceIds: string[]; options: ReplayImportOptions }
 export async function importReplaySources(picked: ReplayPickedSources, plans: ReplayTrackPlan[], signal: AbortSignal, replacing?: ReplaySessionDescription): Promise<ReplaySession> {
@@ -48,20 +63,35 @@ export async function importReplaySources(picked: ReplayPickedSources, plans: Re
     const id = replacing?.id ?? crypto.randomUUID(), tracks = new Map<string, ReplayTrack>();
     for (let i = 0; i < plans.length; i++) {
       const plan = plans[i];
-      if (plan.options.encoding !== 'UTF-8' || !['text', 'hex'].includes(plan.options.format)) throw new Error('Only UTF-8 text and HEX text are supported');
+      if (!SUPPORTED_FORMATS.includes(plan.options.format)) throw new Error('Unsupported replay format');
+      if (plan.options.format !== 'binary' && !SUPPORTED_ENCODINGS.includes(plan.options.encoding)) {
+        throw new Error('Unsupported replay encoding');
+      }
       const sources = plan.sourceIds.map(sourceId => { const source = picked.sources.find(s => s.sourceId === sourceId); if (!source) throw new Error('Missing replay source'); return source; });
       if (!sources.length) throw new Error('Replay track cannot be empty');
       const previous = replacing?.tracks[i];
       const description: ReplayTrackDescription = { id: previous?.id ?? crypto.randomUUID(), title: plan.title, files: sources.map(({ name, path, size, fingerprint }) => ({ name, path, size, fingerprint })), options: { ...plan.options }, ...(previous?.selectedSegment === undefined ? {} : { selectedSegment: previous.selectedSegment }) };
-      async function* shards() {
-        for (const source of sources) {
-          let final = '', nonempty = false;
-          for await (const chunk of readChunks(picked, source, signal)) { if (chunk) { final = chunk.slice(-1); nonempty = true; } yield chunk; }
-          // A shard boundary ends a record, but must not fabricate a blank row.
-          if (nonempty && final !== '\n' && final !== '\r') yield '\n';
+      let document: ReplayDocument;
+      if (plan.options.format === 'binary') {
+        async function* byteShards() {
+          for (const source of sources) {
+            for await (const part of readByteChunks(picked, source, signal)) {
+              if (part.bytes.length > 0) yield part.bytes;
+            }
+          }
         }
+        document = await ReplayDocument.fromByteChunks(byteShards(), signal, budget);
+      } else {
+        async function* shards() {
+          for (const source of sources) {
+            let final = '', nonempty = false;
+            for await (const chunk of readChunks(picked, source, plan.options.encoding, signal)) { if (chunk) { final = chunk.slice(-1); nonempty = true; } yield chunk; }
+            // A shard boundary ends a record, but must not fabricate a blank row.
+            if (nonempty && final !== '\n' && final !== '\r') yield '\n';
+          }
+        }
+        document = await ReplayDocument.fromChunks(shards(), plan.options, signal, budget);
       }
-      const document = await ReplayDocument.fromChunks(shards(), plan.options, signal, budget);
       if (description.selectedSegment !== undefined && !document.segments[description.selectedSegment]) delete description.selectedSegment;
       tracks.set(description.id, { description, document });
     }

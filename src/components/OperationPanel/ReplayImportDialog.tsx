@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { ReplayPickedSources } from '../../services/file';
+import type { Encoding } from '../../types';
+import type { ReplayPickedSources, ReplaySourceDescriptor } from '../../services/file';
+import type { ReplaySourceFormat } from '../../utils/replay/ReplayDocument';
 import type { ReplaySessionDescription, ReplayTrackPlan } from '../../utils/replay/replayRuntime';
 import { notifyError } from '../../stores/useToastStore';
 import Modal from '../shared/Modal';
@@ -11,6 +13,24 @@ const STANDARD_UTC_OFFSETS = [
   0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 525, 540, 570,
   600, 630, 660, 720, 765, 780, 840,
 ];
+
+const REPLAY_ENCODINGS: readonly Encoding[] = ['UTF-8', 'GBK', 'ASCII', 'ISO-8859-1'];
+
+export function detectReplayFileDefaults(
+  source: Pick<ReplaySourceDescriptor, 'name' | 'hasNullBytes' | 'validUtf8'>,
+): { format: ReplaySourceFormat; encoding: Encoding } {
+  const lowerName = source.name.toLowerCase();
+  if (lowerName.endsWith('.csv')) {
+    return { format: 'csv', encoding: source.validUtf8 === false ? 'GBK' : 'UTF-8' };
+  }
+  if (lowerName.endsWith('.bin') || source.hasNullBytes === true) {
+    return { format: 'binary', encoding: 'UTF-8' };
+  }
+  if (source.validUtf8 === false) {
+    return { format: 'text', encoding: 'GBK' };
+  }
+  return { format: 'text', encoding: 'UTF-8' };
+}
 
 export function formatUtcOffset(minutes: number): string {
   const sign = minutes >= 0 ? '+' : '-';
@@ -27,7 +47,10 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
   const localOffset = useMemo(() => -new Date().getTimezoneOffset(), []);
   const [offset, setOffset] = useState(localOffset);
   const [confirmed, setConfirmed] = useState(false);
-  const [rows, setRows] = useState(() => picked.sources.map((source, i) => ({ sourceId: source.sourceId, track: i, order: i, format: 'text' as 'text' | 'hex' })));
+  const [rows, setRows] = useState(() => picked.sources.map((source, i) => {
+    const defaults = detectReplayFileDefaults(source);
+    return { sourceId: source.sourceId, track: i, order: i, format: defaults.format, encoding: defaults.encoding };
+  }));
   const isSingleFile = picked.sources.length === 1;
   const tzOptions = useMemo(() => {
     if (STANDARD_UTC_OFFSETS.includes(localOffset)) return STANDARD_UTC_OFFSETS;
@@ -42,7 +65,19 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
       } else for (const track of [...new Set(rows.map(row => row.track))]) {
         const members = rows.filter(row => row.track === track).sort((a, b) => a.order - b.order);
         if (members.some(member => member.format !== members[0].format)) { notifyError(t('replay.formatMismatch')); return; }
-        plans.push({ title: picked.sources[track].name, options: { encoding: 'UTF-8', format: members[0].format, timezoneOffsetMinutes: offset }, sourceIds: members.map(row => row.sourceId) });
+        if (members[0].format !== 'binary' && members.some(member => member.encoding !== members[0].encoding)) {
+          notifyError(t('replay.encodingMismatch', 'Shards on a track must use the same encoding'));
+          return;
+        }
+        plans.push({
+          title: picked.sources[track].name,
+          options: {
+            encoding: members[0].format === 'binary' ? 'UTF-8' : members[0].encoding,
+            format: members[0].format,
+            timezoneOffsetMinutes: offset,
+          },
+          sourceIds: members.map(row => row.sourceId),
+        });
       }
       await onConfirm(plans);
     } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) notifyError(error); }
@@ -69,6 +104,7 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
             {!isSingleFile && <col className="replay-import-col-track" />}
             {!isSingleFile && <col className="replay-import-col-order" />}
             <col className="replay-import-col-format" />
+            <col className="replay-import-col-encoding" />
           </colgroup>
           <thead>
             <tr>
@@ -76,6 +112,7 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
               {!isSingleFile && <th scope="col">{t('replay.track')}</th>}
               {!isSingleFile && <th scope="col">{t('replay.order')}</th>}
               <th scope="col">{t('replay.format')}</th>
+              <th scope="col">{t('replay.encoding', 'Encoding')}</th>
             </tr>
           </thead>
           <tbody>
@@ -92,7 +129,31 @@ export default function ReplayImportDialog({ picked, busy, onConfirm, onCancel, 
               {!isSingleFile && (
                 <td><input className="input replay-import-order" type="number" aria-label={t('replay.order')} min={0} max={15} disabled={busy || !!restoring} value={rows[i].order} onChange={event => setRows(previous => previous.map((row, index) => index === i ? { ...row, order: Number(event.target.value) } : row))} /></td>
               )}
-              <td><select className="select" aria-label={t('replay.format')} disabled={busy || !!restoring} value={rows[i].format} onChange={event => setRows(previous => previous.map((row, index) => index === i ? { ...row, format: event.target.value as 'text' | 'hex' } : row))}><option value="text">UTF-8</option><option value="hex">HEX / UTF-8</option></select></td>
+              <td>
+                <select
+                  className="select replay-import-format-select"
+                  aria-label={t('replay.format')}
+                  disabled={busy || !!restoring}
+                  value={rows[i].format}
+                  onChange={event => setRows(previous => previous.map((row, index) => index === i ? { ...row, format: event.target.value as ReplaySourceFormat } : row))}
+                >
+                  <option value="text">{t('replay.formatText', 'Text')}</option>
+                  <option value="hex">{t('replay.formatHex', 'HEX')}</option>
+                  <option value="csv">{t('replay.formatCsv', 'CSV')}</option>
+                  <option value="binary">{t('replay.formatBinary', 'Binary')}</option>
+                </select>
+              </td>
+              <td>
+                <select
+                  className="select replay-import-encoding-select"
+                  aria-label={t('replay.encoding', 'Encoding')}
+                  disabled={busy || !!restoring || rows[i].format === 'binary'}
+                  value={rows[i].encoding}
+                  onChange={event => setRows(previous => previous.map((row, index) => index === i ? { ...row, encoding: event.target.value as Encoding } : row))}
+                >
+                  {REPLAY_ENCODINGS.map(enc => <option key={enc} value={enc}>{enc}</option>)}
+                </select>
+              </td>
             </tr>)}
           </tbody>
         </table>

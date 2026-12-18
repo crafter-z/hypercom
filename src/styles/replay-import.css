@@ -23,8 +23,8 @@
 }
 
 .modal-dialog.replay-import-dialog.replay-import-single {
-  width: min(520px, 95vw);
-  max-width: min(520px, 95vw);
+  width: min(580px, 95vw);
+  max-width: min(580px, 95vw);
 }
 
 .replay-import-header {
@@ -94,9 +94,10 @@
   padding-right: 0;
 }
 
-.replay-import-col-track { width: 27%; }
-.replay-import-col-order { width: 78px; }
-.replay-import-col-format { width: 126px; }
+.replay-import-col-track { width: 24%; }
+.replay-import-col-order { width: 72px; }
+.replay-import-col-format { width: 96px; }
+.replay-import-col-encoding { width: 108px; }
 
 .replay-import-file {
   min-width: 0;

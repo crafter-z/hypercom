@@ -5,9 +5,30 @@ import { resetStoresForTests } from '../../stores/resetStores';
 import { timelineCoordinator } from '../timeline/coordinator';
 import { importReplaySources, openReplaySession, closeReplayTab, getReplayTransport, getReplayTimeRange, getReplayDisplayTime, pauseReplayAtGroup, toggleReplayTransport, seekReplayTransport, exportReplayDescriptions, restoreReplayDescriptions, getReplaySession, selectReplaySegment, replaySourceId, type ReplaySession } from './replayRuntime';
 vi.mock('../../services/file', () => ({ fileService: { readReplaySourceChunk: vi.fn(), releaseReplaySources: vi.fn(async () => {}) } }));
-const text = new Map<string, string>();
+const rawBytes = new Map<string, Uint8Array>();
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return btoa(out);
+}
 function picked(...files: Array<[string, string]>): ReplayPickedSources {
-  return { grantId: crypto.randomUUID(), sources: files.map(([sourceId, content]) => { text.set(sourceId, content); return { sourceId, name: `${sourceId}.log`, path: `C:/${sourceId}.log`, size: new TextEncoder().encode(content).length, fingerprint: 'a'.repeat(64) }; }) };
+  return {
+    grantId: crypto.randomUUID(),
+    sources: files.map(([sourceId, content]) => {
+      const encoded = new TextEncoder().encode(content);
+      rawBytes.set(sourceId, encoded);
+      return { sourceId, name: `${sourceId}.log`, path: `C:/${sourceId}.log`, size: encoded.length, fingerprint: 'a'.repeat(64) };
+    }),
+  };
+}
+function pickedBytes(...files: Array<[string, Uint8Array, string?]>): ReplayPickedSources {
+  return {
+    grantId: crypto.randomUUID(),
+    sources: files.map(([sourceId, content, name]) => {
+      rawBytes.set(sourceId, content);
+      return { sourceId, name: name ?? `${sourceId}.bin`, path: `C:/${name ?? `${sourceId}.bin`}`, size: content.length, fingerprint: 'b'.repeat(64) };
+    }),
+  };
 }
 async function importFiles(selection: ReplayPickedSources): Promise<ReplaySession> {
   return importReplaySources(selection, selection.sources.map(source => ({ title: source.name, sourceIds: [source.sourceId], options: { encoding: 'UTF-8', format: 'text', timezoneOffsetMinutes: 0 } })), new AbortController().signal);
@@ -18,11 +39,11 @@ function register(tabId: string, session: ReplaySession) {
   return timelineCoordinator.registerParticipant({ participantId: `p:${tabId}`, slotId: tabId, sourceId: replaySourceId(tab.sessionId, tab.trackId), generation: 1, sourceGeneration: 1, sourceKind: 'replay', clockId: `replay:${tab.sessionId}`, capabilities: { preview: 'bounded', canDrive: true }, readAnchor: () => ({ timeMs: session.clock.getSnapshot().timeMs }), seek: request => ({ status: 'nearest', actualTimeMs: request.timeMs }), onUserNavigation: () => pauseReplayAtGroup(session, tabId) });
 }
 beforeEach(() => {
-  resetStoresForTests(); vi.clearAllMocks(); text.clear();
+  resetStoresForTests(); vi.clearAllMocks(); rawBytes.clear();
   vi.mocked(fileService.readReplaySourceChunk).mockImplementation(async (_grant, id, offset) => {
-    const bytes = new TextEncoder().encode(text.get(id) ?? '');
-    const part = bytes.slice(offset, offset + 7); // deliberately split timestamps and UTF-8 codepoints
-    return { base64: btoa(String.fromCharCode(...part)), nextOffset: offset + part.length, done: offset + part.length === bytes.length };
+    const bytes = rawBytes.get(id) ?? new Uint8Array(0);
+    const part = bytes.slice(offset, offset + 7); // deliberately split timestamps and multi-byte codepoints
+    return { base64: bytesToBase64(part), nextOffset: offset + part.length, done: offset + part.length === bytes.length };
   });
 });
 afterEach(() => {
@@ -39,6 +60,66 @@ describe('independent replay runtime', () => {
     expect(ids).toHaveLength(2); expect(useAppStore.getState().ports).toEqual([]);
     expect(getTabPortId(useAppStore.getState().tabs[0])).toBeNull(); expect(getActivePortId(useAppStore.getState())).toBeNull();
     expect(fileService.releaseReplaySources).toHaveBeenCalledWith(selection.grantId);
+  });
+  it('streams GBK multi-byte characters cleanly across 7-byte chunk boundaries', async () => {
+    // "RX " + "你好世界"(GBK: C4 E3 BA C3 CA C0 BD E7) + "\nTX 测试"(GBK: B2 E2 CA D4)
+    const gbkBytes = new Uint8Array([
+      0x52, 0x58, 0x20,
+      0xc4, 0xe3, 0xba, 0xc3, 0xca, 0xc0, 0xbd, 0xe7,
+      0x0a,
+      0x54, 0x58, 0x20,
+      0xb2, 0xe2, 0xca, 0xd4,
+    ]);
+    const selection = pickedBytes(['gbk', gbkBytes, 'gbk.log']);
+    const session = await importReplaySources(
+      selection,
+      [{ title: 'gbk.log', sourceIds: ['gbk'], options: { encoding: 'GBK', format: 'text' } }],
+      new AbortController().signal,
+    );
+    const doc = [...session.tracks.values()][0].document;
+    expect(doc.snapshot().map(l => ({ direction: l.direction, content: l.content }))).toEqual([
+      { direction: 'RX', content: '你好世界' },
+      { direction: 'TX', content: '测试' },
+    ]);
+  });
+  it('imports raw binary files and shards into 16-byte rows without inserting newlines', async () => {
+    const part1 = new Uint8Array(10).fill(0x41);
+    const part2 = new Uint8Array(10).fill(0x42);
+    const selection = pickedBytes(['p1', part1, 'p1.bin'], ['p2', part2, 'p2.bin']);
+    const session = await importReplaySources(
+      selection,
+      [{ title: 'merged.bin', sourceIds: ['p1', 'p2'], options: { encoding: 'UTF-8', format: 'binary' } }],
+      new AbortController().signal,
+    );
+    const doc = [...session.tracks.values()][0].document;
+    expect(doc.length).toBe(2);
+    expect(doc.getBySeq(0)?.rawData).toEqual(new Uint8Array([...part1, ...part2.slice(0, 6)]));
+    expect(doc.getBySeq(1)?.rawData).toEqual(part2.slice(6));
+    expect(doc.getBySeq(0)?.content).toBe('00000000: 41 41 41 41 41 41 41 41 41 41 42 42 42 42 42 42  |AAAAAAAAAABBBBBB|');
+    expect(doc.getBySeq(1)?.content).toBe('00000010: 42 42 42 42                                      |BBBB|');
+  });
+  it('imports GBK-encoded HyperCom CSV exports with quoted newlines and NOTE/TOOL rows', async () => {
+    // header + "+0ms","NOTE","中文\n换行" + "+100ms","TOOL","ok"
+    const prefix = new TextEncoder().encode('timestamp,direction,content\r\n"+0ms","NOTE","');
+    const gbkBody = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0x0a, 0xbb, 0xbb, 0xd0, 0xd0]); // 中文\n换行
+    const suffix = new TextEncoder().encode('"\r\n"+100ms","TOOL","ok"\r\n');
+    const combined = new Uint8Array(prefix.length + gbkBody.length + suffix.length);
+    combined.set(prefix, 0);
+    combined.set(gbkBody, prefix.length);
+    combined.set(suffix, prefix.length + gbkBody.length);
+
+    const selection = pickedBytes(['csv', combined, 'export.csv']);
+    const session = await importReplaySources(
+      selection,
+      [{ title: 'export.csv', sourceIds: ['csv'], options: { encoding: 'GBK', format: 'csv', timezoneOffsetMinutes: 0 } }],
+      new AbortController().signal,
+    );
+    const doc = [...session.tracks.values()][0].document;
+    expect(doc.length).toBe(2);
+    expect(doc.getBySeq(0)).toMatchObject({ direction: 'NOTE', content: '中文\n换行' });
+    expect(doc.getTimeMs(0)).toBe(0);
+    expect(doc.getBySeq(1)).toMatchObject({ direction: 'TOOL', content: 'ok' });
+    expect(doc.getTimeMs(1)).toBe(100);
   });
   it('shares exactly one group clock across tracks and across imported sessions', async () => {
     const a = await importFiles(picked(['a', '[2026-01-01 00:00:00Z] RX a\n[2026-01-01 00:00:20Z] RX end']));
