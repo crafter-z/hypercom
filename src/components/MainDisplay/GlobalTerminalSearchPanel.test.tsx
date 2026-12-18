@@ -3,8 +3,14 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import GlobalTerminalSearchPanel from './GlobalTerminalSearchPanel';
+import SerialContentHost from './SerialContentHost';
 import { isGlobalTerminalSearchShortcut } from './MainDisplay';
 import { clearGlobalTerminalSearchRegistryForTests, getGlobalTerminalSearchSources, registerGlobalTerminalSearch } from './globalTerminalSearch';
+import { useAppStore } from '../../stores/useAppStore';
+import { resetStoresForTests } from '../../stores/resetStores';
+import { popoutEventService, popoutService } from '../../services/tauri';
+import { hasPortLineConsumers } from '../../utils/pluginViewInput';
+import { releaseViewportManager } from '../../utils/terminal/viewportManager';
 
 vi.mock('react-i18next', async importOriginal => ({ ...await importOriginal<typeof import('react-i18next')>(),
   useTranslation: () => ({ t: (key: string, options?: Record<string, unknown>) =>
@@ -144,5 +150,48 @@ describe('global terminal search registry and panel', () => {
     await act(async () => { activeInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
     expect(onReveal).toHaveBeenCalledTimes(1);
     expect(onReveal.mock.calls[0][0].startSeq).toBe(51);
+  });
+
+  it('registers popped-out serial tabs in global search and focuses/reveals the popout window on hit click', async () => {
+    resetStoresForTests();
+    useAppStore.setState({
+      ports: [{ id: 'COM7', name: 'COM7', status: 'connected', type: 'real', isHidden: false, mode: 'trx' }],
+    });
+    const tabId = useAppStore.getState().openTab('COM7');
+    useAppStore.getState().setTabPoppedOut(tabId, true);
+    expect(hasPortLineConsumers('COM7')).toBe(true);
+
+    const hostDiv = document.createElement('div');
+    document.body.append(hostDiv);
+    const hostRoot = createRoot(hostDiv);
+    await act(async () => {
+      hostRoot.render(<SerialContentHost />);
+    });
+
+    const registered = getGlobalTerminalSearchSources();
+    expect(registered.some(entry => entry.portId === 'COM7' && entry.tabId === tabId)).toBe(true);
+    await act(async () => hostRoot.unmount());
+    hostDiv.remove();
+    releaseViewportManager('COM7');
+
+    clearGlobalTerminalSearchRegistryForTests();
+    const openSpy = vi.spyOn(popoutService, 'openPopout').mockResolvedValue(undefined);
+    const revealSpy = vi.spyOn(popoutEventService, 'emitTerminalReveal').mockResolvedValue(undefined);
+    const onReveal = vi.fn();
+    registerGlobalTerminalSearch({ id: 'serial:a', tabId, portId: 'COM7', manager: manager('serial:a'), onReveal });
+
+    await mount();
+    await typeQuery();
+    await act(async () => (container.querySelector('.global-terminal-search-result') as HTMLButtonElement).click());
+
+    expect(onReveal).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith('terminal', 'COM7');
+    expect(revealSpy).toHaveBeenCalledWith(expect.objectContaining({
+      portId: 'COM7',
+      timestamp: 0,
+      lineIndex: 0,
+    }));
+    await act(async () => root.unmount());
+    resetStoresForTests();
   });
 });

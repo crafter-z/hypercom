@@ -13,10 +13,11 @@ import { useToastStore } from '../stores/useToastStore';
 import { getRxPipeline } from '../utils/rxPipeline';
 import { snapshotTerminalLines } from '../utils/terminal/viewportManager';
 import { discardEntityDraft, getEntityEditorSnapshot, replaceEntityDraft, saveEntityDraft, subscribeEntityEditor } from '../utils/entityEditor';
-import type { SendCommandSet } from '../types';
-import type { CommandEditorClientIdentity, CommandEditorSnapshot, QuickSendProviderOption } from '../services/tauri';
+import type { SendCommandSet, SerialTabItem } from '../types';
+import type { CommandEditorClientIdentity, CommandEditorSnapshot, PopoutTerminalPortMetaPayload, QuickSendProviderOption } from '../services/tauri';
 import { registerEditorParticipant } from '../utils/editorLeave';
 import { subscribePluginViews } from '../utils/pluginConfigSnapshot';
+import { createMainTimelineBridge } from '../utils/timeline';
 import {
   getAvailablePluginViews,
   getPluginViewState,
@@ -446,6 +447,88 @@ export function usePopoutBridge() {
     // 终端弹窗请求历史快照：终端行是主窗内存态（不在 SQLite），故由主窗一次性
     // 回推当前缓冲 + 显示态。request→reply 保证快照晚于弹窗监听器注册到达。
     // 快照仅含纯可序列化数据（lines + 显示态）；超长按 R3 截最近 N 行。
+    const projectPortMeta = (portId: string): PopoutTerminalPortMetaPayload => {
+      const state = useAppStore.getState();
+      const port = state.ports.find((p) => p.id === portId);
+      const tab = findSerialTabByPortId(state, portId);
+      return {
+        portId,
+        portStatus: port?.status,
+        protocolTemplateId: port?.protocolTemplateId,
+        portName: port?.name,
+        portType: port?.type,
+        hostLabel: port?.hostLabel,
+        remotePortId: port?.remotePortId,
+        remoteRole: port?.remoteRole,
+        remoteAllowLoan: port?.remoteAllowLoan,
+        loan: port?.loan,
+        mode: port?.mode,
+        tabId: tab?.id,
+      };
+    };
+
+    const emitPortMeta = (payload: PopoutTerminalPortMetaPayload) => {
+      if (cancelled || typeof popoutEventService.emitTerminalPortMeta !== 'function') return;
+      void Promise.resolve(popoutEventService.emitTerminalPortMeta(payload))
+        .catch((e) => console.debug('[usePopoutBridge] emitTerminalPortMeta failed:', e));
+    };
+
+    const mainTimelineBridge = createMainTimelineBridge({
+      emitSync: (payload) => {
+        if (cancelled || typeof popoutEventService.emitTimelineSync !== 'function') return;
+        return popoutEventService.emitTimelineSync(payload);
+      },
+      emitTarget: (payload) => {
+        if (cancelled || typeof popoutEventService.emitTimelineTarget !== 'function') return;
+        return popoutEventService.emitTimelineTarget(payload);
+      },
+    });
+
+    if (typeof popoutEventService.onTimelineFromPopout === 'function') {
+      Promise.resolve(
+        popoutEventService.onTimelineFromPopout((payload) => {
+          if (cancelled) return;
+          mainTimelineBridge.applyFromPopout(payload);
+        }),
+      )
+        .then((u) => {
+          if (typeof u === 'function') {
+            if (cancelled) u();
+            else unlisteners.push(u);
+          }
+        })
+        .catch((e) => console.debug('[usePopoutBridge] onTimelineFromPopout failed:', e));
+    }
+
+    const previousPoppedMetas = new Map<string, PopoutTerminalPortMetaPayload>();
+    for (const tab of useAppStore.getState().tabs) {
+      if (tab.kind === 'serial' && tab.poppedOut) {
+        previousPoppedMetas.set(tab.portId, projectPortMeta(tab.portId));
+      }
+    }
+
+    if (typeof popoutEventService.onTerminalPortMeta === 'function') {
+      Promise.resolve(
+        popoutEventService.onTerminalPortMeta((payload) => {
+          if (cancelled || !payload.fromPopout) return;
+          if ('protocolTemplateId' in payload) {
+            const existing = useAppStore.getState().ports.find((p) => p.id === payload.portId);
+            if (existing && existing.protocolTemplateId !== payload.protocolTemplateId) {
+              useAppStore.getState().updatePort(payload.portId, { protocolTemplateId: payload.protocolTemplateId });
+              previousPoppedMetas.set(payload.portId, projectPortMeta(payload.portId));
+            }
+          }
+        }),
+      )
+        .then((u) => {
+          if (typeof u === 'function') {
+            if (cancelled) u();
+            else unlisteners.push(u);
+          }
+        })
+        .catch((e) => console.debug('[usePopoutBridge] onTerminalPortMeta failed:', e));
+    }
+
     popoutEventService
       .onTerminalRequestSnapshot((payload) => {
         if (cancelled) return;
@@ -462,9 +545,22 @@ export function usePopoutBridge() {
         getRxPipeline().flushTail(payload.portId);
         getRxPipeline().flushBeforeSend(payload.portId);
         const lines = snapshotTerminalLines(payload.portId, SNAPSHOT_LINE_CAP);
+        const rules = useRuleStore.getState();
+        const portMeta: PopoutTerminalPortMetaPayload = {
+          ...projectPortMeta(payload.portId),
+          protocolTemplates: rules.protocolTemplates,
+          highlightRuleSets: rules.highlightRuleSets,
+        };
+        const tabId = portMeta.tabId;
         void popoutEventService
-          .emitTerminalSnapshot({ portId: payload.portId, terminal: { ...terminal, lines } })
+          .emitTerminalSnapshot({
+            portId: payload.portId,
+            terminal: { ...terminal, lines },
+            ...(tabId ? { tabId } : {}),
+            portMeta,
+          })
           .catch((e) => console.debug('[usePopoutBridge] emitTerminalSnapshot failed:', e));
+        mainTimelineBridge.pushSync();
       })
       .then((u) => {
         if (cancelled) u();
@@ -488,10 +584,26 @@ export function usePopoutBridge() {
 
     // Runtime consumers still receive committed sets, never unsaved drafts.
     const unsubscribeRules = useRuleStore.subscribe((state, prevState) => {
-      if (cancelled || state.sendCommandSets === prevState.sendCommandSets) return;
-      popoutEventService
-        .emitCommandSetsChanged(state.sendCommandSets)
-        .catch((e) => console.debug('[usePopoutBridge] emitCommandSetsChanged failed:', e));
+      if (cancelled) return;
+      if (state.sendCommandSets !== prevState.sendCommandSets) {
+        popoutEventService
+          .emitCommandSetsChanged(state.sendCommandSets)
+          .catch((e) => console.debug('[usePopoutBridge] emitCommandSetsChanged failed:', e));
+      }
+      if (
+        state.protocolTemplates !== prevState.protocolTemplates ||
+        state.highlightRuleSets !== prevState.highlightRuleSets
+      ) {
+        for (const tab of useAppStore.getState().tabs) {
+          if (tab.kind === 'serial' && tab.poppedOut) {
+            emitPortMeta({
+              ...projectPortMeta(tab.portId),
+              protocolTemplates: state.protocolTemplates,
+              highlightRuleSets: state.highlightRuleSets,
+            });
+          }
+        }
+      }
     });
 
     let previousEditorSnapshot = getEntityEditorSnapshot<SendCommandSet>('sendCommandSets');
@@ -540,6 +652,24 @@ export function usePopoutBridge() {
             .catch((e) => console.debug('[usePopoutBridge] emitPortStatusesSync failed:', e));
         }
       }
+      if (state.ports !== prevState.ports || state.tabs !== prevState.tabs) {
+        const poppedPorts = new Set(
+          state.tabs
+            .filter((tab): tab is SerialTabItem => tab.kind === 'serial' && Boolean(tab.poppedOut))
+            .map((tab) => tab.portId),
+        );
+        for (const portId of previousPoppedMetas.keys()) {
+          if (!poppedPorts.has(portId)) previousPoppedMetas.delete(portId);
+        }
+        for (const portId of poppedPorts) {
+          const nextMeta = projectPortMeta(portId);
+          const prevMeta = previousPoppedMetas.get(portId);
+          if (!jsonEqual(nextMeta, prevMeta)) {
+            previousPoppedMetas.set(portId, nextMeta);
+            emitPortMeta(nextMeta);
+          }
+        }
+      }
       if (
         !jsonEqual(state.config.quickSendView ?? null, prevState.config.quickSendView ?? null) ||
         !jsonEqual(state.config.pluginConfigs, prevState.config.pluginConfigs)
@@ -551,6 +681,7 @@ export function usePopoutBridge() {
     return () => {
       cancelled = true;
       unlisteners.forEach((u) => u());
+      mainTimelineBridge.dispose();
       unregisterClient();
       unsubscribeRules();
       unsubscribeEditor();

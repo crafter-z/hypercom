@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { emit } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { Search, X, ChevronLeft, ChevronRight, AlertCircle, ChevronDown, ChevronUp } from 'lucide-react';
 import Modal from '../shared/Modal';
@@ -9,6 +10,7 @@ import { validateSearchSpec } from '../../utils/terminal/search/searchMatcher';
 import { TerminalSearchSession } from '../../utils/terminal/search/searchSession';
 import { useAppStore } from '../../stores/useAppStore';
 import { formatPortDisplayLabel } from '../../utils/portCapabilities';
+import { popoutEventService, popoutService, type PopoutTerminalRevealPayload } from '../../services/tauri';
 import '../../styles/terminal-global-search.css';
 
 const PAGE_SIZE = 50;
@@ -147,6 +149,33 @@ export default function GlobalTerminalSearchPanel({ open, onClose, initialQuery 
     const entry = byId.get(hit.sourceId);
     if (!entry?.manager.isSearchHitValid(hit)) { setNavigationError(t('globalSearch.stale')); return; }
     entry.onReveal(hit, { ...options, query });
+    const tab = tabs.find(item =>
+      (entry.tabId && item.id === entry.tabId) ||
+      (item.kind === 'serial' && entry.portId && item.portId === entry.portId),
+    );
+    if (tab?.kind === 'serial' && tab.poppedOut) {
+      if (typeof popoutService?.openPopout === 'function') {
+        void Promise.resolve(popoutService.openPopout('terminal', tab.portId))
+          .catch((e) => console.debug('[GlobalTerminalSearchPanel] openPopout failed:', e));
+      }
+      const revealPayload: PopoutTerminalRevealPayload = {
+        portId: tab.portId,
+        timestamp: hit.timestamp,
+        lineIndex: hit.startSeq,
+        startSeq: hit.startSeq,
+        endSeq: hit.endSeq,
+        direction: hit.direction,
+        spans: hit.spans,
+        displayFormat: options.mode === 'hex' ? 'hex' : undefined,
+      };
+      if (typeof popoutEventService?.emitTerminalReveal === 'function') {
+        void Promise.resolve(popoutEventService.emitTerminalReveal(revealPayload))
+          .catch((e) => console.debug('[GlobalTerminalSearchPanel] emitTerminalReveal failed:', e));
+      } else {
+        void emit('popout:terminal:reveal', revealPayload)
+          .catch((e) => console.debug('[GlobalTerminalSearchPanel] emit popout:terminal:reveal failed:', e));
+      }
+    }
     close();
   };
   const effectiveSort = options.mode !== 'fuzzy' && sort === 'score' ? 'source' : sort;

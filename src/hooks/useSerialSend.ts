@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { emit } from '@tauri-apps/api/event';
 import { getActivePortId, useAppStore } from '../stores/useAppStore';
 import { useOperationStore } from '../stores/useOperationStore';
 import { appendTerminalLine } from '../utils/terminal/viewportManager';
@@ -210,13 +211,23 @@ export async function sendToPort(
     // emits the loopback RX during the await below; appending TX only after the
     // await resolved let RX win the race and render ABOVE the sent line.
     // Writing TX first guarantees the sent line always precedes its response.
+    const timestamp = Date.now();
     appendTerminalLine(portId, {
-      timestamp: Date.now(),
+      timestamp,
       direction: 'TX',
       content: displayText,
       rawData: txRawData,
       isHex: isHex,
     });
+    if (useAppStore.getState().tabs.some((t) => t.kind === 'serial' && t.portId === portId && t.poppedOut)) {
+      void emit('popout:terminal:tx', {
+        portId,
+        timestamp,
+        content: displayText,
+        isHex,
+        rawData: Array.from(txRawData),
+      }).catch((e) => console.debug('[sendToPort] emit popout:terminal:tx failed:', e));
+    }
   }
 
   try {

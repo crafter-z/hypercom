@@ -12,9 +12,10 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import type { PortLoanInfo, SendCommand, SendCommandSet, TerminalLine, TerminalState } from '../types';
+import type { DisplayFormat, HighlightRuleSet, PortLoanInfo, PortStatus, ProtocolTemplate, SendCommand, SendCommandSet, SerialPort, TabItem, TerminalLine, TerminalState } from '../types';
 import type { PluginViewPreference, PluginViewRect, PluginViewportRect, PluginViewState } from '../types/pluginViews';
 import type { EntityEditorSnapshot } from '../utils/entityEditor';
+import type { DragSyncPolicy, TimelineAnchor, TimelineMapping, TimelineMode, TimelinePhase } from '../utils/timeline/types';
 
 
 interface PopoutLane {
@@ -257,7 +258,152 @@ export interface PopoutTerminalSnapshotPayload {
   portId: string;
   /** 显示态（TerminalState 纯显示字段）+ 历史行（方案B：行来自环形缓冲区快照）。 */
   terminal: TerminalState & { lines: TerminalLine[] };
+  tabId?: string;
+  portMeta?: PopoutTerminalPortMetaPayload;
 }
+
+/** 主窗 → 终端弹窗：实时 TX 回显同步。 */
+export interface PopoutTerminalTxPayload {
+  portId: string;
+  timestamp: number;
+  content: string;
+  isHex: boolean;
+  rawData?: number[];
+}
+
+/** 主窗 ↔ 终端弹窗：端口状态、协议模板与显示元数据同步。 */
+export interface PopoutTerminalPortMetaPayload {
+  portId: string;
+  portStatus?: PortStatus;
+  protocolTemplateId?: string;
+  protocolTemplates?: ProtocolTemplate[];
+  highlightRuleSets?: HighlightRuleSet[];
+  portName?: string;
+  portType?: SerialPort['type'];
+  hostLabel?: string;
+  remotePortId?: string;
+  remoteRole?: SerialPort['remoteRole'];
+  remoteAllowLoan?: boolean;
+  loan?: PortLoanInfo;
+  mode?: SerialPort['mode'];
+  tabId?: string;
+  fromPopout?: boolean;
+}
+
+/** 主窗（全局搜索）→ 终端弹窗：聚焦并定位高亮记录。 */
+export interface PopoutTerminalRevealPayload {
+  portId: string;
+  timestamp: number;
+  lineIndex?: number;
+  startSeq?: number;
+  endSeq?: number;
+  direction?: string;
+  spans?: Array<{ seq: number; start: number; end: number }>;
+  displayFormat?: DisplayFormat;
+}
+
+export interface PopoutTimelineGroupPayload {
+  id: string;
+  name: string;
+  color: string;
+  memberSlots: string[];
+  mappings: TimelineMapping[];
+  dragSyncPolicy: DragSyncPolicy;
+  referenceSourceId?: string;
+  mode: TimelineMode;
+  committedAnchor: TimelineAnchor | null;
+  previewAnchor: TimelineAnchor | null;
+}
+
+export interface PopoutTimelineTabPayload {
+  id: string;
+  title: string;
+  kind: TabItem['kind'];
+  portId?: string;
+  sourceKind?: 'live' | 'replay';
+  clockId?: string;
+}
+
+export interface PopoutTimelineSyncPayload {
+  groups: PopoutTimelineGroupPayload[];
+  tabs?: PopoutTimelineTabPayload[];
+  fromCrossWindow?: boolean;
+}
+
+export interface PopoutTimelineTargetPayload {
+  groupId: string;
+  timestamp: number;
+  phase: TimelinePhase;
+  mode?: TimelineMode;
+  originSlotId?: string;
+  fromCrossWindow?: boolean;
+}
+
+export type PopoutTimelineFromPopoutPayload =
+  | {
+      kind: 'target';
+      groupId: string;
+      portId: string;
+      slotId: string;
+      timestamp: number;
+      phase: TimelinePhase;
+      fromCrossWindow: true;
+    }
+  | {
+      kind: 'create';
+      portId: string;
+      slotId: string;
+      group: {
+        id: string;
+        name: string;
+        color: string;
+        memberSlots: string[];
+        dragSyncPolicy: DragSyncPolicy;
+        referenceSourceId?: string;
+        anchor?: TimelineAnchor;
+        mode?: TimelineMode;
+      };
+      fromCrossWindow: true;
+    }
+  | {
+      kind: 'members';
+      groupId: string;
+      portId: string;
+      slotId: string;
+      memberSlots: string[];
+      fromCrossWindow: true;
+    }
+  | {
+      kind: 'delete';
+      groupId: string;
+      portId: string;
+      slotId: string;
+      fromCrossWindow: true;
+    }
+  | {
+      kind: 'mode';
+      groupId: string;
+      portId: string;
+      slotId: string;
+      mode: TimelineMode;
+      fromCrossWindow: true;
+    }
+  | {
+      kind: 'dragSyncPolicy';
+      groupId: string;
+      portId: string;
+      slotId: string;
+      policy: DragSyncPolicy;
+      fromCrossWindow: true;
+    }
+  | {
+      kind: 'mapping';
+      groupId: string;
+      portId: string;
+      slotId: string;
+      mapping: TimelineMapping;
+      fromCrossWindow: true;
+    };
 
 /** 主窗(Rust) → 主窗(前端)：某终端弹出窗已关闭 → 回贴标签。 */
 export interface PopoutTerminalClosedPayload {
@@ -394,6 +540,48 @@ export const popoutEventService = {
     });
   },
 
+  /** 主窗 → 终端弹窗：实时 TX 回显。 */
+  onTerminalTx: (callback: (payload: PopoutTerminalTxPayload) => void) => {
+    return listen<PopoutTerminalTxPayload>('popout:terminal:tx', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** 主窗 ↔ 终端弹窗：端口状态与协议元数据。 */
+  onTerminalPortMeta: (callback: (payload: PopoutTerminalPortMetaPayload) => void) => {
+    return listen<PopoutTerminalPortMetaPayload>('popout:terminal:port-meta', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** 主窗 → 终端弹窗：全局搜索跳转并高亮记录。 */
+  onTerminalReveal: (callback: (payload: PopoutTerminalRevealPayload) => void) => {
+    return listen<PopoutTerminalRevealPayload>('popout:terminal:reveal', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** 主窗 → 终端弹窗：时间线组拓扑与模式同步。 */
+  onTimelineSync: (callback: (payload: PopoutTimelineSyncPayload) => void) => {
+    return listen<PopoutTimelineSyncPayload>('popout:timeline:sync', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** 主窗 → 终端弹窗：时间线目标时间戳同步。 */
+  onTimelineTarget: (callback: (payload: PopoutTimelineTargetPayload) => void) => {
+    return listen<PopoutTimelineTargetPayload>('popout:timeline:target', (event) => {
+      callback(event.payload);
+    });
+  },
+
+  /** 终端弹窗 → 主窗：时间线操作与导航回传。 */
+  onTimelineFromPopout: (callback: (payload: PopoutTimelineFromPopoutPayload) => void) => {
+    return listen<PopoutTimelineFromPopoutPayload>('popout:timeline:from-popout', (event) => {
+      callback(event.payload);
+    });
+  },
+
   /** 主窗 → 弹窗：全部串口连接状态快照（request-sync 时回放，issue #7-5）。 */
   onPortStatusesSync: (callback: (payload: PortStatusSyncItem[]) => void) => {
     return listen<PortStatusSyncItem[]>('port-statuses:sync', (event) => {
@@ -467,6 +655,36 @@ export const popoutEventService = {
   /** 主窗 → 终端弹窗：回推历史快照。 */
   emitTerminalSnapshot: (payload: PopoutTerminalSnapshotPayload): Promise<void> => {
     return emit('popout:terminal:snapshot', payload);
+  },
+
+  /** 主窗 → 终端弹窗：广播实时 TX 回显。 */
+  emitTerminalTx: (payload: PopoutTerminalTxPayload): Promise<void> => {
+    return emit('popout:terminal:tx', payload);
+  },
+
+  /** 主窗 ↔ 终端弹窗：同步端口状态与协议元数据。 */
+  emitTerminalPortMeta: (payload: PopoutTerminalPortMetaPayload): Promise<void> => {
+    return emit('popout:terminal:port-meta', payload);
+  },
+
+  /** 主窗 → 终端弹窗：请求定位到匹配记录。 */
+  emitTerminalReveal: (payload: PopoutTerminalRevealPayload): Promise<void> => {
+    return emit('popout:terminal:reveal', payload);
+  },
+
+  /** 主窗 → 终端弹窗：同步时间线组。 */
+  emitTimelineSync: (payload: PopoutTimelineSyncPayload): Promise<void> => {
+    return emit('popout:timeline:sync', payload);
+  },
+
+  /** 主窗 → 终端弹窗：同步时间线目标位置。 */
+  emitTimelineTarget: (payload: PopoutTimelineTargetPayload): Promise<void> => {
+    return emit('popout:timeline:target', payload);
+  },
+
+  /** 终端弹窗 → 主窗：发送时间线操作或位置更新。 */
+  emitTimelineFromPopout: (payload: PopoutTimelineFromPopoutPayload): Promise<void> => {
+    return emit('popout:timeline:from-popout', payload);
   },
 
   /** 主窗 → 弹窗：回放全部串口连接状态（issue #7-5）。 */
