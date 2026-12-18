@@ -11,12 +11,247 @@
  * 映射——两侧各写一份必然漂移，而漂移的症状是置顶/关闭命令找不到窗口（静默
  * 失效，没有报错）。src 侧只传 kind 与 targetId。
  */
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use super::CommandError;
 use crate::AppState;
 
 const HELP_MAX_COMPONENT_BYTES: usize = 512;
+const POPOUT_MIN_WIDTH: f64 = 320.0;
+const POPOUT_MIN_HEIGHT: f64 = 240.0;
+const POPOUT_MAX_WIDTH: f64 = 4096.0;
+const POPOUT_MAX_HEIGHT: f64 = 2560.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PopoutBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LogicalRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl PopoutBounds {
+    pub(crate) fn has_valid_size(&self) -> bool {
+        is_valid_popout_size(self.width, self.height)
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.has_valid_size()
+    }
+}
+
+pub(crate) fn is_valid_popout_size(width: f64, height: f64) -> bool {
+    width.is_finite()
+        && height.is_finite()
+        && (POPOUT_MIN_WIDTH..=POPOUT_MAX_WIDTH).contains(&width)
+        && (POPOUT_MIN_HEIGHT..=POPOUT_MAX_HEIGHT).contains(&height)
+}
+
+pub(crate) fn is_popout_label(label: &str) -> bool {
+    matches!(label, "quick-send" | "help") || label.starts_with("terminal-")
+}
+
+fn effective_scale_factor(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn bounds_intersect_rect(bounds: &PopoutBounds, rect: &LogicalRect) -> bool {
+    bounds.is_valid()
+        && rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+        && bounds.x < rect.x + rect.width
+        && bounds.x + bounds.width > rect.x
+        && bounds.y < rect.y + rect.height
+        && bounds.y + bounds.height > rect.y
+}
+
+fn bounds_intersect_any_monitor(bounds: &PopoutBounds, monitors: &[tauri::Monitor]) -> bool {
+    monitors.iter().any(|monitor| {
+        let scale = effective_scale_factor(monitor.scale_factor());
+        let pos = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        bounds_intersect_rect(
+            bounds,
+            &LogicalRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            },
+        )
+    })
+}
+
+pub(crate) fn load_popout_bounds(path: &Path) -> HashMap<String, PopoutBounds> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(err) => {
+            log::warn!("Failed to read popout bounds from {}: {err}", path.display());
+            return HashMap::new();
+        }
+    };
+    let parsed: HashMap<String, PopoutBounds> = match serde_json::from_str(&content) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            log::warn!("Ignoring corrupt popout bounds {}: {err}", path.display());
+            return HashMap::new();
+        }
+    };
+    parsed
+        .into_iter()
+        .filter(|(label, bounds)| is_popout_label(label) && bounds.is_valid())
+        .collect()
+}
+
+pub(crate) fn save_popout_bounds(path: &Path, bounds: &HashMap<String, PopoutBounds>) {
+    let valid: HashMap<&String, &PopoutBounds> = bounds
+        .iter()
+        .filter(|(label, entry)| is_popout_label(label) && entry.is_valid())
+        .collect();
+    let content = match serde_json::to_string_pretty(&valid) {
+        Ok(content) => content,
+        Err(err) => {
+            log::warn!("Failed to serialize popout bounds: {err}");
+            return;
+        }
+    };
+    if let Some(parent) = path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            log::warn!(
+                "Failed to create popout bounds directory {}: {err}",
+                parent.display()
+            );
+            return;
+        }
+    }
+    let tmp_path = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        crate::plugin::transaction::replace_file(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        log::warn!("Failed to save popout bounds to {}: {err}", path.display());
+    }
+}
+
+pub(crate) fn flush_popout_bounds(state: &AppState) {
+    let snapshot = match state.popout_bounds.lock() {
+        Ok(guard) => guard.clone(),
+        Err(err) => {
+            log::warn!("Popout bounds mutex poisoned during flush: {err}");
+            return;
+        }
+    };
+    save_popout_bounds(&state.popout_bounds_path, &snapshot);
+}
+
+pub(crate) fn record_popout_moved(window: &tauri::Window, pos: &tauri::PhysicalPosition<i32>) {
+    let label = window.label();
+    if !is_popout_label(label) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if pos.x <= -32000 && pos.y <= -32000 {
+        return;
+    }
+    let scale = effective_scale_factor(window.scale_factor().unwrap_or(1.0));
+    let logical_pos = pos.to_logical::<f64>(scale);
+    if !logical_pos.x.is_finite() || !logical_pos.y.is_finite() {
+        return;
+    }
+    let fallback_size = window
+        .inner_size()
+        .ok()
+        .map(|s| s.to_logical::<f64>(scale))
+        .filter(|s| is_valid_popout_size(s.width, s.height));
+    let state = window.state::<AppState>();
+    if let Ok(mut bounds) = state.popout_bounds.lock() {
+        match bounds.get_mut(label) {
+            Some(entry) => {
+                entry.x = logical_pos.x;
+                entry.y = logical_pos.y;
+            }
+            None => {
+                if let Some(size) = fallback_size {
+                    bounds.insert(
+                        label.to_string(),
+                        PopoutBounds {
+                            x: logical_pos.x,
+                            y: logical_pos.y,
+                            width: size.width,
+                            height: size.height,
+                        },
+                    );
+                }
+            }
+        }
+    };
+}
+
+pub(crate) fn record_popout_resized(window: &tauri::Window, size: &tauri::PhysicalSize<u32>) {
+    let label = window.label();
+    if !is_popout_label(label) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let scale = effective_scale_factor(window.scale_factor().unwrap_or(1.0));
+    let logical_size = size.to_logical::<f64>(scale);
+    if !is_valid_popout_size(logical_size.width, logical_size.height) {
+        return;
+    }
+    let fallback_pos = window
+        .outer_position()
+        .ok()
+        .filter(|p| !(p.x <= -32000 && p.y <= -32000))
+        .map(|p| p.to_logical::<f64>(scale))
+        .filter(|p| p.x.is_finite() && p.y.is_finite());
+    let state = window.state::<AppState>();
+    if let Ok(mut bounds) = state.popout_bounds.lock() {
+        match bounds.get_mut(label) {
+            Some(entry) => {
+                entry.width = logical_size.width;
+                entry.height = logical_size.height;
+            }
+            None => {
+                if let Some(pos) = fallback_pos {
+                    bounds.insert(
+                        label.to_string(),
+                        PopoutBounds {
+                            x: pos.x,
+                            y: pos.y,
+                            width: logical_size.width,
+                            height: logical_size.height,
+                        },
+                    );
+                }
+            }
+        }
+    };
+}
 
 /// 弹出窗元数据：记录窗口 label 对应的业务语义。
 #[derive(Debug, Clone)]
@@ -197,13 +432,24 @@ pub async fn open_popout(
     let url = popout_url(&kind, target_id.as_deref())?;
 
     // 按 kind 取默认标题与尺寸。
-    let (title, width, height) = match kind.as_str() {
+    let (title, default_width, default_height) = match kind.as_str() {
         "quick-send" => ("HyperCom — Quick Send", 420.0, 660.0),
         "terminal" => ("HyperCom — Terminal", 720.0, 480.0),
         "help" => ("HyperCom — Help", 1080.0, 760.0),
         // compute_label 已拦截未知 kind，此处不可达。
         _ => unreachable!("compute_label already rejected unknown kind"),
     };
+
+    let saved_bounds = state
+        .popout_bounds
+        .lock()
+        .ok()
+        .and_then(|bounds| bounds.get(&label).copied());
+
+    let (width, height) = saved_bounds
+        .filter(PopoutBounds::has_valid_size)
+        .map(|b| (b.width, b.height))
+        .unwrap_or((default_width, default_height));
 
     let mut builder =
         tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
@@ -213,6 +459,14 @@ pub async fn open_popout(
             .skip_taskbar(true)
             .inner_size(width, height)
             .resizable(true);
+
+    if let Some(bounds) = saved_bounds.filter(PopoutBounds::is_valid) {
+        if let Ok(monitors) = app.available_monitors() {
+            if bounds_intersect_any_monitor(&bounds, &monitors) {
+                builder = builder.position(bounds.x, bounds.y);
+            }
+        }
+    }
 
     // owner 语义：恒在主窗之上、随主窗最小化/销毁。主窗缺失时跳过 parent 仍建窗。
     if let Some(main_window) = app.get_webview_window("main") {
@@ -268,6 +522,7 @@ pub fn close_popout(
         .map_err(|e| CommandError::Lock(e.to_string()))?
         .remove(&label);
     let destroy_result = if let Some(window) = app.get_webview_window(&label) {
+        flush_popout_bounds(&state);
         window
             .destroy()
             .map_err(|e| CommandError::System(e.to_string()))
@@ -606,5 +861,132 @@ mod tests {
                 "generated permissions drifted for {name}"
             );
         }
+    }
+
+    #[test]
+    fn popout_bounds_validation_enforces_finite_dimensions() {
+        assert!(is_valid_popout_size(320.0, 240.0));
+        assert!(is_valid_popout_size(4096.0, 2560.0));
+        assert!(!is_valid_popout_size(319.9, 240.0));
+        assert!(!is_valid_popout_size(320.0, 239.9));
+        assert!(!is_valid_popout_size(4096.1, 240.0));
+        assert!(!is_valid_popout_size(320.0, 2560.1));
+        assert!(!is_valid_popout_size(f64::NAN, 480.0));
+        assert!(!is_valid_popout_size(720.0, f64::INFINITY));
+
+        let valid = PopoutBounds {
+            x: 100.0,
+            y: 200.0,
+            width: 720.0,
+            height: 480.0,
+        };
+        assert!(valid.is_valid());
+        let non_finite_pos = PopoutBounds {
+            x: f64::NEG_INFINITY,
+            ..valid
+        };
+        assert!(!non_finite_pos.is_valid());
+    }
+
+    #[test]
+    fn popout_bounds_monitor_intersection_accepts_visible_and_rejects_offscreen() {
+        let monitor = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        assert!(bounds_intersect_rect(
+            &PopoutBounds {
+                x: 100.0,
+                y: 100.0,
+                width: 720.0,
+                height: 480.0,
+            },
+            &monitor
+        ));
+        // Windows DWM invisible left border at x = -7 still intersects primary monitor.
+        assert!(bounds_intersect_rect(
+            &PopoutBounds {
+                x: -7.0,
+                y: 0.0,
+                width: 720.0,
+                height: 480.0,
+            },
+            &monitor
+        ));
+        // Off-screen monitor (e.g. disconnected secondary display).
+        assert!(!bounds_intersect_rect(
+            &PopoutBounds {
+                x: 2000.0,
+                y: 100.0,
+                width: 720.0,
+                height: 480.0,
+            },
+            &monitor
+        ));
+    }
+
+    #[test]
+    fn popout_bounds_atomic_persistence_roundtrips_and_tolerates_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("hypercom_popout_bounds_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("popout-bounds.json");
+
+        // Missing file loads empty without error.
+        assert!(load_popout_bounds(&path).is_empty());
+
+        // Corrupt JSON loads empty without error.
+        std::fs::write(&path, "{not valid json").unwrap();
+        assert!(load_popout_bounds(&path).is_empty());
+
+        // Valid + invalid entries: save & load filter to valid popout labels/bounds only.
+        let mut map = HashMap::new();
+        map.insert(
+            "quick-send".to_string(),
+            PopoutBounds {
+                x: 120.0,
+                y: 80.0,
+                width: 440.0,
+                height: 700.0,
+            },
+        );
+        map.insert(
+            "terminal-COM3".to_string(),
+            PopoutBounds {
+                x: 300.0,
+                y: 200.0,
+                width: 800.0,
+                height: 520.0,
+            },
+        );
+        map.insert(
+            "main".to_string(),
+            PopoutBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+        );
+        map.insert(
+            "help".to_string(),
+            PopoutBounds {
+                x: 50.0,
+                y: 50.0,
+                width: 100.0,
+                height: 100.0,
+            },
+        );
+
+        save_popout_bounds(&path, &map);
+        let loaded = load_popout_bounds(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get("quick-send"), map.get("quick-send"));
+        assert_eq!(loaded.get("terminal-COM3"), map.get("terminal-COM3"));
+        assert!(!loaded.contains_key("main"));
+        assert!(!loaded.contains_key("help"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

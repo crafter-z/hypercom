@@ -63,6 +63,10 @@ impl WriterSpec {
             ..self.clone()
         }
     }
+
+    pub(super) fn is_raw_binary(&self) -> bool {
+        self.format == "binary" && !self.include_timestamp && !self.include_direction
+    }
 }
 
 pub(super) struct PortLogWriter {
@@ -238,6 +242,16 @@ impl PortLogWriter {
         };
         // 累加实际写入字节数（含时间戳/方向前缀/换行），使分片阈值反映文件真实大小
         self.current_size += written as u64;
+        Ok(())
+    }
+
+    /// 无损直写原始字节（不经行聚合、不剥离 `\r`/`\n`、不追加换行）。
+    pub(super) fn write_raw(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.writer.write_all(data)?;
+        self.current_size += data.len() as u64;
         Ok(())
     }
 

@@ -172,6 +172,30 @@ export const serialService = {
     return invoke<void>('set_flow_control', { portId, dtr, rts, expectedGeneration });
   },
 
+  /** 脉冲触发 DTR 或 RTS 线并在 durationMs 后恢复基态。 */
+  pulseFlowControl: (
+    portId: string,
+    line: 'dtr' | 'rts',
+    baseDtr: boolean,
+    baseRts: boolean,
+    durationMs: number,
+    expectedGeneration?: number,
+  ): Promise<void> => {
+    return invoke<void>('pulse_flow_control', {
+      portId,
+      line,
+      baseDtr,
+      baseRts,
+      durationMs,
+      expectedGeneration,
+    });
+  },
+
+  /** 向串口时间线插入旁注。 */
+  insertSerialNote: (portId: string, text: string, source?: string): Promise<void> => {
+    return invoke<void>('insert_serial_note', { portId, text, source });
+  },
+
   attemptReconnect: (portId: string): Promise<void> => {
     return invoke<void>('attempt_reconnect', { portId });
   },

@@ -42,6 +42,10 @@ pub const CONFIG_BOUNDS: &[(&str, i64, i64)] = &[
     ("quickSendInlineCount", 0, 20),
     ("backgroundImageOpacity", 0, 100),
     ("backgroundImageBlur", 0, 64),
+    ("fileSendChunkSize", 64, 1048576),
+    ("fileSendDelayMs", 0, 5000),
+    ("flowPulseMs", 10, 10000),
+    ("ttyScrollback", 500, 100000),
 ];
 
 /// 按名字查 `CONFIG_BOUNDS` 收敛数值。
@@ -337,6 +341,11 @@ pub struct AppConfig {
     /// 点击发送后是否清空发送输入框（issue #13，默认保留）。
     pub clear_send_input_after_send: bool,
     pub quick_send_inline_count: u32,
+    pub ignore_empty_chars: bool,
+    pub file_send_chunk_size: u32,
+    pub file_send_delay_ms: u32,
+    pub flow_pulse_ms: u32,
+    pub tty_scrollback: u32,
     pub timestamp_format: String,
 
     // --- 时间戳设置 ---
@@ -440,6 +449,11 @@ impl Default for AppConfig {
             // issue #13：默认发送后保留输入框内容。
             clear_send_input_after_send: false,
             quick_send_inline_count: 6,
+            ignore_empty_chars: false,
+            file_send_chunk_size: 1024,
+            file_send_delay_ms: 10,
+            flow_pulse_ms: 100,
+            tty_scrollback: 5000,
             timestamp_format: "absolute".to_string(),
             timestamp_mode: "perLine".to_string(),
             auto_save_log: true,
@@ -997,6 +1011,12 @@ impl ConfigManager {
             clamp_bound("backgroundImageOpacity", config.background_image_opacity as i64) as u32;
         config.background_image_blur =
             clamp_bound("backgroundImageBlur", config.background_image_blur as i64) as u32;
+        config.file_send_chunk_size =
+            clamp_bound("fileSendChunkSize", config.file_send_chunk_size as i64) as u32;
+        config.file_send_delay_ms =
+            clamp_bound("fileSendDelayMs", config.file_send_delay_ms as i64) as u32;
+        config.flow_pulse_ms = clamp_bound("flowPulseMs", config.flow_pulse_ms as i64) as u32;
+        config.tty_scrollback = clamp_bound("ttyScrollback", config.tty_scrollback as i64) as u32;
 
         // Trigger entities use free-string wire fields for forward compatibility,
         // but persisted values must remain executable by the current engine.
@@ -1477,6 +1497,11 @@ mod tests {
         assert_eq!(cfg.plugin_theme_id, None);
         assert_eq!(cfg.right_dock_view, None);
         assert_eq!(cfg.quick_send_view, None);
+        assert!(!cfg.ignore_empty_chars);
+        assert_eq!(cfg.file_send_chunk_size, 1024);
+        assert_eq!(cfg.file_send_delay_ms, 10);
+        assert_eq!(cfg.flow_pulse_ms, 100);
+        assert_eq!(cfg.tty_scrollback, 5000);
     }
 
     #[test]
@@ -1525,6 +1550,11 @@ mod tests {
             "logIncludeTimestamp",
             "logIncludeDirection",
             "logSubdirMode",
+            "ignoreEmptyChars",
+            "fileSendChunkSize",
+            "fileSendDelayMs",
+            "flowPulseMs",
+            "ttyScrollback",
         ] {
             assert!(json.contains(key), "missing {} in JSON", key);
         }
@@ -2061,6 +2091,10 @@ mod tests {
             quick_send_inline_count: u32::MAX,
             background_image_opacity: u32::MAX,
             background_image_blur: u32::MAX,
+            file_send_chunk_size: 0,
+            file_send_delay_ms: u32::MAX,
+            flow_pulse_ms: 0,
+            tty_scrollback: u32::MAX,
             ..AppConfig::default()
         };
         ConfigManager::validate_and_clamp(&mut cfg);
@@ -2073,11 +2107,15 @@ mod tests {
         assert_eq!(cfg.quick_send_inline_count as i64, bound("quickSendInlineCount").1);
         assert_eq!(cfg.background_image_opacity as i64, bound("backgroundImageOpacity").1);
         assert_eq!(cfg.background_image_blur as i64, bound("backgroundImageBlur").1);
+        assert_eq!(cfg.file_send_chunk_size as i64, bound("fileSendChunkSize").0);
+        assert_eq!(cfg.file_send_delay_ms as i64, bound("fileSendDelayMs").1);
+        assert_eq!(cfg.flow_pulse_ms as i64, bound("flowPulseMs").0);
+        assert_eq!(cfg.tty_scrollback as i64, bound("ttyScrollback").1);
     }
 
     #[test]
     fn test_config_bounds_shape() {
-        // 表形状：10 项、名字唯一、min <= max。前端 bounds.test.ts 按同一顺序逐项断言数值。
+        // 表形状：13 项、名字唯一、min <= max。前端 bounds.test.ts 按同一顺序逐项断言数值。
         let names: Vec<&str> = CONFIG_BOUNDS.iter().map(|(n, _, _)| *n).collect();
         assert_eq!(
             names,
@@ -2091,6 +2129,10 @@ mod tests {
                 "quickSendInlineCount",
                 "backgroundImageOpacity",
                 "backgroundImageBlur",
+                "fileSendChunkSize",
+                "fileSendDelayMs",
+                "flowPulseMs",
+                "ttyScrollback",
             ]
         );
         let unique: BTreeSet<&str> = names.iter().copied().collect();

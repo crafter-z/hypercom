@@ -949,16 +949,49 @@ pub async fn attempt_reconnect(
     }
 }
 
-/// 设置流控（DTR/RTS/握手协议）
-#[tauri::command]
-pub async fn set_flow_control(
-    port_id: String,
+const MAX_NOTE_BYTES: usize = 4096;
+
+fn compute_pulse_lines(line: &str, base_dtr: bool, base_rts: bool) -> Result<(bool, bool), CommandError> {
+    match line {
+        "dtr" => Ok((!base_dtr, base_rts)),
+        "rts" => Ok((base_dtr, !base_rts)),
+        _ => Err(CommandError::Serial(format!(
+            "Invalid flow control line '{line}'; expected 'dtr' or 'rts'"
+        ))),
+    }
+}
+
+fn validate_pulse_duration(duration_ms: u64) -> Result<(), CommandError> {
+    if !(1..=10_000).contains(&duration_ms) {
+        return Err(CommandError::Serial(format!(
+            "Pulse duration must be 1–10000 ms, got {duration_ms}"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_note_args(text: &str, source: Option<String>) -> Result<(String, String), CommandError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NOTE_BYTES {
+        return Err(CommandError::Serial(format!(
+            "Note text must be 1–{MAX_NOTE_BYTES} bytes"
+        )));
+    }
+    let effective_source = source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "USER".to_string());
+    Ok((trimmed.to_string(), effective_source))
+}
+
+async fn apply_flow_control(
+    state: &AppState,
+    port_id: &str,
     dtr: bool,
     rts: bool,
     expected_generation: Option<u64>,
-    state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
-    match hypercom_protocol::PortRef::parse(&port_id)
+    match hypercom_protocol::PortRef::parse(port_id)
         .map_err(|err| CommandError::Serial(err.to_string()))?
     {
         hypercom_protocol::PortRef::Remote {
@@ -972,6 +1005,7 @@ pub async fn set_flow_control(
         }
         hypercom_protocol::PortRef::Local(_) => {
             let serial_manager = state.serial_manager.clone();
+            let port_id = port_id.to_string();
             let tx_reservation = state.serial_work.tx.legacy(&port_id)?;
             tokio::task::spawn_blocking(move || {
                 let _tx_reservation = tx_reservation;
@@ -987,6 +1021,88 @@ pub async fn set_flow_control(
             })
             .await
             .map_err(|e| CommandError::Other(format!("Set flow control task panicked: {e}")))?
+        }
+    }
+}
+
+/// 设置流控（DTR/RTS/握手协议）
+#[tauri::command]
+pub async fn set_flow_control(
+    port_id: String,
+    dtr: bool,
+    rts: bool,
+    expected_generation: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    apply_flow_control(&state, &port_id, dtr, rts, expected_generation).await
+}
+
+/// 脉冲触发 DTR 或 RTS 信号线并恢复基态。
+#[tauri::command]
+pub async fn pulse_flow_control(
+    port_id: String,
+    line: String,
+    base_dtr: bool,
+    base_rts: bool,
+    duration_ms: u64,
+    expected_generation: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let (pulse_dtr, pulse_rts) = compute_pulse_lines(&line, base_dtr, base_rts)?;
+    validate_pulse_duration(duration_ms)?;
+    let _work = state
+        .serial_work
+        .admit()
+        .ok_or_else(|| CommandError::Serial("Serial work is shutting down".into()))?;
+    apply_flow_control(&state, &port_id, pulse_dtr, pulse_rts, expected_generation).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
+    apply_flow_control(&state, &port_id, base_dtr, base_rts, expected_generation).await
+}
+
+/// 向指定串口时间线插入旁注事件。
+#[tauri::command]
+pub async fn insert_serial_note(
+    port_id: String,
+    text: String,
+    source: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let (trimmed, effective_source) = normalize_note_args(&text, source)?;
+    match hypercom_protocol::PortRef::parse(&port_id)
+        .map_err(|err| CommandError::Serial(err.to_string()))?
+    {
+        hypercom_protocol::PortRef::Remote {
+            profile_id,
+            port_id,
+        } => {
+            state
+                .remote_clients
+                .add_note(profile_id, port_id, trimmed, Some(effective_source))
+                .await
+        }
+        hypercom_protocol::PortRef::Local(local_id) => {
+            let generation = state
+                .serial_manager
+                .lock()
+                .map_err(|e| CommandError::Lock(e.to_string()))?
+                .status_generation(local_id)
+                .unwrap_or(0);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let _ = state.event_hub.publish_note(
+                local_id,
+                generation,
+                now_ms,
+                trimmed.clone(),
+                Some(effective_source.clone()),
+            );
+            state.control_hub.emit_note(
+                local_id,
+                &trimmed,
+                Some(&effective_source),
+                now_ms,
+                generation,
+            );
+            Ok(())
         }
     }
 }
@@ -1616,5 +1732,39 @@ mod tests {
         );
         assert!(PortRef::parse("remote::bad").is_err());
         assert!(PortRef::parse("").is_err());
+    }
+
+    #[test]
+    fn pulse_flow_control_validates_line_and_duration() {
+        assert_eq!(super::compute_pulse_lines("dtr", false, true).unwrap(), (true, true));
+        assert_eq!(super::compute_pulse_lines("dtr", true, false).unwrap(), (false, false));
+        assert_eq!(super::compute_pulse_lines("rts", true, false).unwrap(), (true, true));
+        assert_eq!(super::compute_pulse_lines("rts", false, true).unwrap(), (false, false));
+        assert!(super::compute_pulse_lines("DTR", false, false).is_err());
+        assert!(super::compute_pulse_lines("cts", false, false).is_err());
+
+        assert!(super::validate_pulse_duration(1).is_ok());
+        assert!(super::validate_pulse_duration(10_000).is_ok());
+        assert!(super::validate_pulse_duration(0).is_err());
+        assert!(super::validate_pulse_duration(10_001).is_err());
+    }
+
+    #[test]
+    fn insert_serial_note_validates_text_and_defaults_source() {
+        assert_eq!(
+            super::normalize_note_args("  reset done  ", None).unwrap(),
+            ("reset done".to_string(), "USER".to_string())
+        );
+        assert_eq!(
+            super::normalize_note_args("mark", Some("   ".into())).unwrap(),
+            ("mark".to_string(), "USER".to_string())
+        );
+        assert_eq!(
+            super::normalize_note_args("mark", Some("  AGENT  ".into())).unwrap(),
+            ("mark".to_string(), "AGENT".to_string())
+        );
+        assert!(super::normalize_note_args("   \t\n ", None).is_err());
+        assert!(super::normalize_note_args(&"a".repeat(super::MAX_NOTE_BYTES + 1), None).is_err());
+        assert!(super::normalize_note_args(&"a".repeat(super::MAX_NOTE_BYTES), None).is_ok());
     }
 }

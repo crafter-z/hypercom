@@ -18,6 +18,10 @@ export const CONFIG_BOUNDS = {
   quickSendInlineCount: [0, 20],
   backgroundImageOpacity: [0, 100],
   backgroundImageBlur: [0, 64],
+  fileSendChunkSize: [64, 1_048_576],
+  fileSendDelayMs: [0, 5000],
+  flowPulseMs: [10, 10_000],
+  ttyScrollback: [500, 100_000],
 } as const satisfies Record<string, readonly [number, number]>;
 
 export type BoundedNumericSetting = keyof typeof CONFIG_BOUNDS;

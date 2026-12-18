@@ -447,14 +447,18 @@ impl LogManager {
         }
         if let Some(handle) = self.writer_handle(port_id) {
             let mut writer = lock_mutex(&handle);
-            // 1. 机会性静默冲刷：尾部滞留 ≥250ms → 先成行落盘
-            writer.flush_stale_rx_tail(timestamp)?;
-            // 2. 聚合新字节：完整行逐行落盘（方向固定 RX）
-            for line in writer.feed_rx(data) {
-                writer.write_line(timestamp, "RX", &line)?;
+            if writer.spec().is_raw_binary() {
+                writer.write_raw(data)?;
+            } else {
+                // 1. 机会性静默冲刷：尾部滞留 ≥250ms → 先成行落盘
+                writer.flush_stale_rx_tail(timestamp)?;
+                // 2. 聚合新字节：完整行逐行落盘（方向固定 RX）
+                for line in writer.feed_rx(data) {
+                    writer.write_line(timestamp, "RX", &line)?;
+                }
+                // 3. 维护尾部驻留计时（pending 空→非空置位；清空复位）
+                writer.update_rx_pending_since();
             }
-            // 3. 维护尾部驻留计时（pending 空→非空置位；清空复位）
-            writer.update_rx_pending_since();
             self.maybe_split(&mut writer, port_id)?;
         }
         self.periodic_flush();
@@ -2076,6 +2080,50 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["COM1.log", "COM1-1.log", "COM1-2.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_rx_raw_binary_mode_preserves_cr_and_ansi_verbatim() {
+        let dir = test_dir("raw_binary_rx");
+        let mgr = LogManager::for_test(&dir);
+        mgr.test_settings(|s| {
+            s.include_timestamp = false;
+            s.include_direction = false;
+        });
+        open_writer(&mgr, "COM1", "binary");
+        let chunk1 = b"\x1b[32mprogress 50%\r";
+        let chunk2 = b"\x1b[Kdone\r\n\0\xff";
+        mgr.write_rx("COM1", "10:00:00.000", chunk1).unwrap();
+        mgr.write_rx("COM1", "10:00:00.010", chunk2).unwrap();
+        mgr.close_writer("COM1").unwrap();
+
+        let files = mgr.list_files().unwrap();
+        assert_eq!(files.len(), 1);
+        let written = fs::read(&files[0].path).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(chunk1);
+        expected.extend_from_slice(chunk2);
+        assert_eq!(written, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_rx_binary_with_prefix_keeps_framed_behavior() {
+        let dir = test_dir("framed_binary_rx");
+        let mgr = LogManager::for_test(&dir);
+        mgr.test_settings(|s| {
+            s.include_timestamp = true;
+            s.include_direction = false;
+        });
+        open_writer(&mgr, "COM1", "binary");
+        mgr.write_rx("COM1", "10:00:00.000", b"hello\r\n").unwrap();
+        mgr.close_writer("COM1").unwrap();
+
+        let files = mgr.list_files().unwrap();
+        assert_eq!(files.len(), 1);
+        let written = fs::read(&files[0].path).unwrap();
+        assert_eq!(written, b"[10:00:00.000] hello\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

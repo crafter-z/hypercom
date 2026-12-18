@@ -184,6 +184,10 @@ pub struct AppState {
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, commands::FileSendRegistration>>>,
     /// 弹出窗注册表：key 为窗口 label，value 记录 {kind, target_id}（Phase 1 柔性工作区）
     pub popouts: std::sync::Mutex<std::collections::HashMap<String, commands::PopoutMeta>>,
+    /// 弹出窗逻辑位置/尺寸持久化缓存（<config_dir>/popout-bounds.json）
+    pub popout_bounds:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, commands::PopoutBounds>>>,
+    pub popout_bounds_path: std::path::PathBuf,
     /// 关闭审批的待决请求：主窗确认保存/放弃前，原生关闭、托盘退出与 ExitRequested
     /// 共用同一个 token；只有带回匹配 requestId 的 complete/cancel 才能推进或清除它。
     pub pending_close: std::sync::Mutex<Option<PendingClose>>,
@@ -332,6 +336,11 @@ impl AppState {
             std::sync::Arc::clone(&file_send_cancel),
         );
 
+        let popout_bounds_path = config_dir.join("popout-bounds.json");
+        let popout_bounds = std::sync::Arc::new(std::sync::Mutex::new(
+            commands::load_popout_bounds(&popout_bounds_path),
+        ));
+
         let state = Self {
             _instance_lock: instance_lock,
             serial_manager,
@@ -349,6 +358,8 @@ impl AppState {
             shutdown_started: std::sync::atomic::AtomicBool::new(false),
             shutdown_complete: std::sync::atomic::AtomicBool::new(false),
             popouts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            popout_bounds,
+            popout_bounds_path,
             pending_close: std::sync::Mutex::new(None),
             event_hub,
             lease_registry,
@@ -668,6 +679,8 @@ pub fn run() {
             commands::send_file,
             commands::set_serial_params,
             commands::set_flow_control,
+            commands::pulse_flow_control,
+            commands::insert_serial_note,
             commands::attempt_reconnect,
             commands::run_port_tool,
             commands::kill_port_tool,
@@ -1000,6 +1013,20 @@ pub fn run() {
                 )
             {
                 plugin::view_runtime::sync_host_window(window.app_handle(), label);
+            }
+
+            if commands::is_popout_label(label) {
+                match event {
+                    tauri::WindowEvent::Moved(pos) => commands::record_popout_moved(window, pos),
+                    tauri::WindowEvent::Resized(size) => {
+                        commands::record_popout_resized(window, size)
+                    }
+                    tauri::WindowEvent::CloseRequested { .. }
+                    | tauri::WindowEvent::Destroyed => {
+                        commands::flush_popout_bounds(&window.state::<AppState>());
+                    }
+                    _ => {}
+                }
             }
 
             // The frontend must approve save/discard before hiding or exiting.

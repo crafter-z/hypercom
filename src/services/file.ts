@@ -13,7 +13,15 @@ export interface TextFileDialogOptions {
   filters?: Array<{ name: string; extensions: string[] }>;
 }
 
-export interface ReplaySourceDescriptor { sourceId: string; name: string; path: string; size: number; fingerprint: string }
+export interface ReplaySourceDescriptor {
+  sourceId: string;
+  name: string;
+  path: string;
+  size: number;
+  fingerprint: string;
+  hasNullBytes?: boolean;
+  validUtf8?: boolean;
+}
 export interface ReplayPickedSources { grantId: string; sources: ReplaySourceDescriptor[] }
 export interface ReplaySourceChunk { base64: string; nextOffset: number; done: boolean }
 

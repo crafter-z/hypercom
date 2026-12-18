@@ -1468,15 +1468,22 @@ struct ReplayFile {
     path: PathBuf,
     metadata: std::fs::Metadata,
     fingerprint: String,
+    has_null_bytes: bool,
+    valid_utf8: bool,
     stream_hash: sha2::Sha256,
     next_offset: u64,
+}
+struct ReplayInspection {
+    fingerprint: String,
+    has_null_bytes: bool,
+    valid_utf8: bool,
 }
 struct ReplayGrant { files: HashMap<String, Arc<Mutex<ReplayFile>>>, created: std::time::Instant }
 static REPLAY_GRANTS: LazyLock<Mutex<HashMap<String, ReplayGrant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static REPLAY_PICKER: Semaphore = Semaphore::const_new(1);
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ReplaySourceDescriptor { source_id: String, name: String, path: String, size: u64, fingerprint: String }
+pub struct ReplaySourceDescriptor { source_id: String, name: String, path: String, size: u64, fingerprint: String, has_null_bytes: bool, valid_utf8: bool }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayPickedSources { grant_id: String, sources: Vec<ReplaySourceDescriptor> }
@@ -1487,7 +1494,7 @@ fn replay_main(window: &tauri::WebviewWindow) -> Result<(), CommandError> {
     if window.label() != "main" { return Err(CommandError::Other("Replay import requires the main window".into())); }
     Ok(())
 }
-fn replay_fingerprint(file: &mut std::fs::File) -> Result<String, CommandError> {
+fn inspect_replay_file(file: &mut std::fs::File) -> Result<ReplayInspection, CommandError> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(0)).map_err(|e| CommandError::Io(e.to_string()))?;
@@ -1495,22 +1502,44 @@ fn replay_fingerprint(file: &mut std::fs::File) -> Result<String, CommandError> 
     let mut bytes = [0u8; REPLAY_CHUNK_BYTES];
     let mut total = 0u64;
     let mut utf8_tail = Vec::new();
+    let mut has_null_bytes = false;
+    let mut valid_utf8 = true;
     loop {
         let count = file.read(&mut bytes).map_err(|e| CommandError::Io(e.to_string()))?;
         if count == 0 { break; }
         total += count as u64;
         if total > REPLAY_FILE_BYTES { return Err(CommandError::Other("Replay file exceeds 32 MiB".into())); }
-        if bytes[..count].contains(&0) { return Err(CommandError::Other("Raw binary replay is unsupported; select UTF-8 text or HEX text".into())); }
-        utf8_tail.extend_from_slice(&bytes[..count]);
-        match std::str::from_utf8(&utf8_tail) {
-            Ok(_) => utf8_tail.clear(),
-            Err(error) if error.error_len().is_none() => { let tail = utf8_tail.split_off(error.valid_up_to()); utf8_tail = tail; }
-            Err(_) => return Err(CommandError::Other("Replay source is not valid UTF-8".into())),
+        let chunk = &bytes[..count];
+        if !has_null_bytes && chunk.contains(&0) {
+            has_null_bytes = true;
         }
-        hash.update(&bytes[..count]);
+        if valid_utf8 {
+            utf8_tail.extend_from_slice(chunk);
+            match std::str::from_utf8(&utf8_tail) {
+                Ok(_) => utf8_tail.clear(),
+                Err(error) if error.error_len().is_none() => {
+                    let tail = utf8_tail.split_off(error.valid_up_to());
+                    utf8_tail = tail;
+                }
+                Err(_) => {
+                    valid_utf8 = false;
+                    utf8_tail.clear();
+                }
+            }
+        }
+        hash.update(chunk);
     }
-    if !utf8_tail.is_empty() { return Err(CommandError::Other("Replay source ends in incomplete UTF-8".into())); }
-    Ok(format!("{:x}", hash.finalize()))
+    if !utf8_tail.is_empty() {
+        valid_utf8 = false;
+    }
+    Ok(ReplayInspection {
+        fingerprint: format!("{:x}", hash.finalize()),
+        has_null_bytes,
+        valid_utf8,
+    })
+}
+fn replay_fingerprint(file: &mut std::fs::File) -> Result<String, CommandError> {
+    Ok(inspect_replay_file(file)?.fingerprint)
 }
 fn open_replay_file(path: PathBuf) -> Result<ReplayFile, CommandError> {
     let metadata = std::fs::symlink_metadata(&path).map_err(|e| CommandError::Io(e.to_string()))?;
@@ -1525,9 +1554,18 @@ fn open_replay_file(path: PathBuf) -> Result<ReplayFile, CommandError> {
     if !opened.is_file() || crate::plugin::is_link_or_reparse(&opened) || opened.len() != metadata.len() || opened.modified().ok() != metadata.modified().ok() {
         return Err(CommandError::Other("Replay source changed during selection".into()));
     }
-    let fingerprint = replay_fingerprint(&mut file)?;
+    let inspection = inspect_replay_file(&mut file)?;
     use sha2::Digest;
-    Ok(ReplayFile { file, path, metadata: opened, fingerprint, stream_hash: sha2::Sha256::new(), next_offset: 0 })
+    Ok(ReplayFile {
+        file,
+        path,
+        metadata: opened,
+        fingerprint: inspection.fingerprint,
+        has_null_bytes: inspection.has_null_bytes,
+        valid_utf8: inspection.valid_utf8,
+        stream_hash: sha2::Sha256::new(),
+        next_offset: 0,
+    })
 }
 fn read_replay_chunk(source: &mut ReplayFile, offset: u64) -> Result<ReplaySourceChunk, CommandError> {
     use sha2::Digest;
@@ -1556,7 +1594,12 @@ pub async fn pick_replay_sources(window: tauri::WebviewWindow) -> Result<Option<
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         use tauri_plugin_dialog::DialogExt;
-        let paths = window.dialog().file().add_filter("UTF-8 text logs", &["log", "txt"]).blocking_pick_files();
+        let paths = window
+            .dialog()
+            .file()
+            .add_filter("Serial logs & captures", &["log", "txt", "csv", "bin"])
+            .add_filter("All files", &["*"])
+            .blocking_pick_files();
         let Some(paths) = paths else { return Ok(None) };
         if paths.is_empty() { return Ok(None); }
         if paths.len() > REPLAY_MAX_FILES { return Err(CommandError::Other("Replay supports at most 16 files per import".into())); }
@@ -1566,7 +1609,15 @@ pub async fn pick_replay_sources(window: tauri::WebviewWindow) -> Result<Option<
             total += file.metadata.len();
             if total > REPLAY_SESSION_BYTES { return Err(CommandError::Other("Replay import exceeds 64 MiB total".into())); }
             let source_id = uuid::Uuid::new_v4().to_string();
-            sources.push(ReplaySourceDescriptor { source_id: source_id.clone(), name: file.path.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: file.path.to_string_lossy().into_owned(), size: file.metadata.len(), fingerprint: file.fingerprint.clone() });
+            sources.push(ReplaySourceDescriptor {
+                source_id: source_id.clone(),
+                name: file.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                path: file.path.to_string_lossy().into_owned(),
+                size: file.metadata.len(),
+                fingerprint: file.fingerprint.clone(),
+                has_null_bytes: file.has_null_bytes,
+                valid_utf8: file.valid_utf8,
+            });
             files.insert(source_id, Arc::new(Mutex::new(file)));
         }
         let grant_id = uuid::Uuid::new_v4().to_string();
@@ -1832,12 +1883,20 @@ mod tests {
     }
 
     #[test]
-    fn replay_rejects_binary_invalid_utf8_and_oversize_without_truncation() {
+    fn replay_detects_binary_and_utf8_validity_and_rejects_oversize_without_truncation() {
         let dir = ReplayTempDir::new();
-        let path = dir.path().join("bad.log");
-        for bytes in [b"binary\0data".as_slice(), b"invalid\xff".as_slice(), b"partial\xe4\xb8".as_slice()] {
+        let path = dir.path().join("sample.bin");
+        for (bytes, expected_null, expected_utf8) in [
+            (b"binary\0data".as_slice(), true, true),
+            (b"invalid\xff".as_slice(), false, false),
+            (b"partial\xe4\xb8".as_slice(), false, false),
+            (b"binary\0\xff".as_slice(), true, false),
+            ("valid utf8 中文".as_bytes(), false, true),
+        ] {
             std::fs::write(&path, bytes).unwrap();
-            assert!(super::open_replay_file(path.clone()).is_err());
+            let opened = super::open_replay_file(path.clone()).unwrap();
+            assert_eq!(opened.has_null_bytes, expected_null);
+            assert_eq!(opened.valid_utf8, expected_utf8);
         }
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(super::REPLAY_FILE_BYTES + 1).unwrap(); drop(file);
@@ -1852,6 +1911,8 @@ mod tests {
         let text = format!("{}中", "a".repeat(super::REPLAY_CHUNK_BYTES - 1));
         std::fs::write(&path, text.as_bytes()).unwrap();
         let mut source = super::open_replay_file(path.clone()).unwrap();
+        assert!(source.valid_utf8);
+        assert!(!source.has_null_bytes);
         let original = source.fingerprint.clone();
         std::fs::write(&path, text.replace('a', "b").as_bytes()).unwrap();
         assert_ne!(super::replay_fingerprint(&mut source.file).unwrap(), original);

@@ -366,6 +366,11 @@ export interface AppConfig {
   sendOnEnter: boolean;     // 聚焦发送框时 Enter 是否直接发送
   clearSendInputAfterSend: boolean; // 点击发送后是否清空输入框（issue #13，默认保留）
   quickSendInlineCount: number; // 快捷发送内联条显示条数（0 = 隐藏内联条，纯弹出窗模式）
+  ignoreEmptyChars: boolean; // 是否忽略仅空白的接收字符
+  fileSendChunkSize: number; // 文件分块发送字节大小
+  fileSendDelayMs: number;   // 文件分块发送间隔 (ms)
+  flowPulseMs: number;       // DTR/RTS 脉冲持续时间 (ms)
+  ttyScrollback: number;     // TTY 终端回滚缓冲行数
 
   // 时间戳设置
   timestampMode: 'perLine' | 'perRound';

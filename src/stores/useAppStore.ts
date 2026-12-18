@@ -73,6 +73,11 @@ const defaultConfig: AppConfig = {
   // issue #13：默认发送后保留输入框内容（用户决策）。
   clearSendInputAfterSend: false,
   quickSendInlineCount: 6,
+  ignoreEmptyChars: false,
+  fileSendChunkSize: 1024,
+  fileSendDelayMs: 10,
+  flowPulseMs: 100,
+  ttyScrollback: 5000,
   timestampMode: 'perLine',
   timestampFormat: 'absolute',
   autoSaveLog: true,
