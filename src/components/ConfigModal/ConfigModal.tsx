@@ -96,6 +96,8 @@ const ORDINARY_KEY_TO_TAB: Partial<Record<keyof AppConfig, string>> = {
   showPortType: 'display',
   defaultLineEnding: 'display',
   sendPrefix: 'display',
+  quickSendInlineCount: 'display',
+  ttyScrollback: 'display',
   timestampMode: 'display',
   timestampFormat: 'display',
   backgroundImage: 'display',

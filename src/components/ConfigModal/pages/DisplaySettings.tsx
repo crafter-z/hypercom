@@ -6,6 +6,7 @@ import { useAppStore } from '../../../stores/useAppStore';
 import type { AppConfig } from '../../../types';
 import { CONFIG_BOUNDS } from '../../../utils/bounds';
 import { LINE_ENDING_VALUES, lineEndingLabelKey } from '../../../utils/sendUtils';
+import { NumericInput } from '../../shared/NumericInput';
 
 const DisplaySettings: React.FC = () => {
   const { t } = useTranslation();
@@ -15,12 +16,16 @@ const DisplaySettings: React.FC = () => {
   const bgPathId = useId();
   const bgOpacityId = useId();
   const bgBlurId = useId();
+  const quickSendInlineCountId = useId();
+  const ttyScrollbackId = useId();
   const timestampModeId = useId();
   const timestampFormatId = useId();
   const defaultBaudRates = useAppStore(s => s.config.defaultBaudRates);
   const showPortType = useAppStore(s => s.config.showPortType);
   const defaultLineEnding = useAppStore(s => s.config.defaultLineEnding);
   const sendPrefix = useAppStore(s => s.config.sendPrefix);
+  const quickSendInlineCount = useAppStore(s => s.config.quickSendInlineCount);
+  const ttyScrollback = useAppStore(s => s.config.ttyScrollback);
   const timestampMode = useAppStore(s => s.config.timestampMode);
   const timestampFormat = useAppStore(s => s.config.timestampFormat);
   const backgroundImage = useAppStore(s => s.config.backgroundImage);
@@ -73,6 +78,8 @@ const DisplaySettings: React.FC = () => {
       showPortType: defaults.showPortType,
       defaultLineEnding: defaults.defaultLineEnding,
       sendPrefix: defaults.sendPrefix,
+      quickSendInlineCount: defaults.quickSendInlineCount,
+      ttyScrollback: defaults.ttyScrollback,
       timestampMode: defaults.timestampMode,
       timestampFormat: defaults.timestampFormat,
       backgroundImage: defaults.backgroundImage,
@@ -124,6 +131,38 @@ const DisplaySettings: React.FC = () => {
       <div className="config-row">
         <label htmlFor={sendPrefixId}>{t('displaySettings.sendPrefixLabel')}</label>
         <input id={sendPrefixId} className="input" value={sendPrefix} onChange={(e) => setConfig({ sendPrefix: e.target.value })} />
+      </div>
+
+      <div className="config-row">
+        <label htmlFor={quickSendInlineCountId}>{t('displaySettings.quickSendInlineCountLabel', 'Quick-send inline count:')}</label>
+        <NumericInput
+          id={quickSendInlineCountId}
+          className="input config-number-input"
+          value={quickSendInlineCount}
+          onCommit={(value) => setConfig({ quickSendInlineCount: value })}
+          min={CONFIG_BOUNDS.quickSendInlineCount[0]}
+          max={CONFIG_BOUNDS.quickSendInlineCount[1]}
+          step={1}
+        />
+        <span className="config-field-hint">
+          {t('displaySettings.quickSendInlineCountHint', 'Set to 0 to hide the inline quick-send strip')}
+        </span>
+      </div>
+
+      <div className="config-row">
+        <label htmlFor={ttyScrollbackId}>{t('displaySettings.ttyScrollbackLabel', 'TTY scrollback lines:')}</label>
+        <NumericInput
+          id={ttyScrollbackId}
+          className="input config-number-input"
+          value={ttyScrollback}
+          onCommit={(value) => setConfig({ ttyScrollback: value })}
+          min={CONFIG_BOUNDS.ttyScrollback[0]}
+          max={CONFIG_BOUNDS.ttyScrollback[1]}
+          step={500}
+        />
+        <span className="config-field-hint">
+          {t('displaySettings.ttyScrollbackHint', 'Maximum scrollback lines retained in TTY mode (500–100,000)')}
+        </span>
       </div>
 
       <div className="divider-h" />

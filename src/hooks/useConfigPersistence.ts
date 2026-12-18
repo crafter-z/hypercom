@@ -111,6 +111,91 @@ export function savePluginSlotPreference(
   });
 }
 
+export type QuickPreferencePatch = Partial<
+  Pick<
+    AppConfig,
+    | 'terminalFontSize'
+    | 'clearSendInputAfterSend'
+    | 'ignoreEmptyChars'
+    | 'fileSendChunkSize'
+    | 'fileSendDelayMs'
+    | 'flowPulseMs'
+  >
+>;
+
+let quickPreferenceTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingQuickPreferencePatch: QuickPreferencePatch = {};
+
+function sanitizeQuickPreferencePatch(patch: QuickPreferencePatch): QuickPreferencePatch {
+  const clean: QuickPreferencePatch = {};
+  for (const [key, value] of Object.entries(patch) as Array<[keyof QuickPreferencePatch, QuickPreferencePatch[keyof QuickPreferencePatch]]>) {
+    if (value !== undefined) {
+      (clean as Record<string, unknown>)[key] = value;
+    }
+  }
+  return clean;
+}
+
+function applyQuickPreferenceToState(patch: QuickPreferencePatch): void {
+  if (ordinaryBaseline) {
+    ordinaryBaseline = { ...ordinaryBaseline, ...patch };
+  }
+  for (const key of Object.keys(patch) as Array<keyof AppConfig>) {
+    ordinaryConflicts.delete(key);
+  }
+  useAppStore.getState().setConfig(patch);
+}
+
+function persistQuickPreferencePatch(patch: QuickPreferencePatch): Promise<void> {
+  return enqueueConfigWrite(async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const persisted = await configService.getConfig();
+      if (persisted.revision === undefined) throw new Error('Backend config revision is missing');
+      if (await configService.setConfig({ ...persisted, ...patch }, false, persisted.revision)) {
+        const currentRevision = useAppStore.getState().config.revision ?? 0;
+        useAppStore.getState().setConfig({ revision: Math.max(currentRevision, persisted.revision + 1) });
+        return;
+      }
+    }
+    throw new Error('Config changed during quick preference save; please try again');
+  });
+}
+
+/**
+ * Auto-save quick-toolbar preferences without marking Settings dirty or
+ * overwriting unrelated Settings drafts on disk.
+ */
+export function saveQuickPreferences(patch: QuickPreferencePatch): Promise<void> {
+  const cleanPatch = sanitizeQuickPreferencePatch(patch);
+  if (Object.keys(cleanPatch).length === 0) return Promise.resolve();
+  applyQuickPreferenceToState(cleanPatch);
+  return persistQuickPreferencePatch(cleanPatch);
+}
+
+/**
+ * Debounced quick-preference save for high-frequency controls (e.g. font slider
+ * or Ctrl+wheel zoom). Updates live store & baseline immediately so Settings
+ * stays clean, while batching the disk write.
+ */
+export function scheduleQuickPreferenceSave(patch: QuickPreferencePatch, delayMs = 250): void {
+  const cleanPatch = sanitizeQuickPreferencePatch(patch);
+  if (Object.keys(cleanPatch).length === 0) return;
+  applyQuickPreferenceToState(cleanPatch);
+  pendingQuickPreferencePatch = { ...pendingQuickPreferencePatch, ...cleanPatch };
+  if (quickPreferenceTimer !== null) {
+    clearTimeout(quickPreferenceTimer);
+  }
+  quickPreferenceTimer = setTimeout(() => {
+    quickPreferenceTimer = null;
+    const flushed = pendingQuickPreferencePatch;
+    pendingQuickPreferencePatch = {};
+    if (Object.keys(flushed).length === 0) return;
+    void persistQuickPreferencePatch(flushed).catch((err) => {
+      console.warn('[useConfigPersistence] Failed to auto-save quick preferences:', err);
+    });
+  }, delayMs);
+}
+
 const ENTITY_KEYS: readonly EntityKey[] = [
   'sendCommandSets', 'highlightRuleSets', 'protocolTemplates', 'triggerRules', 'portToolConfigs',
 ];
@@ -219,6 +304,11 @@ export function resetOrdinaryConfigBaselineForTests(preserveRecovery = false): v
   ordinaryBaseline = null;
   ordinaryConflicts.clear();
   publishingRecovery = false;
+  if (quickPreferenceTimer !== null) {
+    clearTimeout(quickPreferenceTimer);
+    quickPreferenceTimer = null;
+  }
+  pendingQuickPreferencePatch = {};
   if (!preserveRecovery) writeEditorRecovery('config', null);
 }
 

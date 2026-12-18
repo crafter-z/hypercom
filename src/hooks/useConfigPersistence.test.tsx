@@ -7,7 +7,7 @@ import type { AppConfig, PortMetaEntry, SendCommandSet, SerialPort } from '../ty
 import { useAppStore } from '../stores/useAppStore';
 import { useRuleStore } from '../stores/useRuleStore';
 import { configService, storageService } from '../services/tauri';
-import { useConfigPersistence, saveCurrentPortMeta, saveCurrentPortGroups, resetOrdinaryConfigBaselineForTests, isOrdinaryConfigDirty, discardOrdinaryConfigDraft } from './useConfigPersistence';
+import { useConfigPersistence, saveCurrentPortMeta, saveCurrentPortGroups, saveQuickPreferences, scheduleQuickPreferenceSave, resetOrdinaryConfigBaselineForTests, isOrdinaryConfigDirty, discardOrdinaryConfigDraft } from './useConfigPersistence';
 import { getEntityEditorSnapshot, replaceEntityDraft, resetEntityEditorForTests } from '../utils/entityEditor';
 import { commitUpdateMode, getCommittedUpdateMode, updateTiming } from '../utils/updateService';
 import {
@@ -638,5 +638,76 @@ describe('metadata persistence with absent ports', () => {
     expect(backend.portMeta).toEqual([online]);
     await clear;
     expect(backend.portMeta).toEqual([]);
+  });
+});
+
+describe('quick preference auto-save', () => {
+  it('persists patched fields without dirtying ordinary config or flushing unrelated Settings drafts', async () => {
+    await act(async () => { await load(); });
+    expect(isOrdinaryConfigDirty()).toBe(false);
+
+    // Simulate an unrelated unsaved Settings draft in the store.
+    useAppStore.getState().setConfig({ theme: 'light' });
+    expect(isOrdinaryConfigDirty()).toBe(true);
+
+    await saveQuickPreferences({ clearSendInputAfterSend: true, ignoreEmptyChars: true });
+
+    expect(useAppStore.getState().config.clearSendInputAfterSend).toBe(true);
+    expect(useAppStore.getState().config.ignoreEmptyChars).toBe(true);
+    expect(backend.clearSendInputAfterSend).toBe(true);
+    expect(backend.ignoreEmptyChars).toBe(true);
+    // Unrelated draft stays unsaved on disk and remains the only dirty key.
+    expect(backend.theme).toBe('dark');
+    expect(useAppStore.getState().config.theme).toBe('light');
+    expect(isOrdinaryConfigDirty()).toBe(true);
+
+    // When no Settings draft exists, quick-preference save keeps ordinary config clean.
+    discardOrdinaryConfigDraft();
+    expect(isOrdinaryConfigDirty()).toBe(false);
+    await saveQuickPreferences({ terminalFontSize: 18 });
+    expect(isOrdinaryConfigDirty()).toBe(false);
+    expect(backend.terminalFontSize).toBe(18);
+    expect(useAppStore.getState().config.revision).toBe(revision);
+  });
+
+  it('retries on revision CAS conflict and advances store revision', async () => {
+    await act(async () => { await load(); });
+    const firstInvoke = deferred<boolean>();
+    vi.mocked(configService.setConfig).mockImplementationOnce(async () => firstInvoke.promise);
+
+    const saving = saveQuickPreferences({ flowPulseMs: 250 });
+    await vi.waitFor(() => expect(configService.setConfig).toHaveBeenCalledTimes(1));
+
+    // Concurrent backend write bumps revision before the first CAS resolves.
+    backend = { ...backend, theme: 'light' };
+    revision++;
+    firstInvoke.resolve(false);
+    await saving;
+
+    expect(writes).toEqual([1]);
+    expect(backend.flowPulseMs).toBe(250);
+    expect(backend.theme).toBe('light');
+    expect(useAppStore.getState().config.revision).toBe(2);
+    expect(isOrdinaryConfigDirty()).toBe(false);
+  });
+
+  it('debounces and coalesces high-frequency quick preference updates while keeping Settings clean immediately', async () => {
+    await act(async () => { await load(); });
+    vi.useFakeTimers();
+    try {
+      scheduleQuickPreferenceSave({ terminalFontSize: 16 }, 250);
+      scheduleQuickPreferenceSave({ terminalFontSize: 20 }, 250);
+
+      expect(useAppStore.getState().config.terminalFontSize).toBe(20);
+      expect(isOrdinaryConfigDirty()).toBe(false);
+      expect(configService.setConfig).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(configService.setConfig).toHaveBeenCalledTimes(1);
+      expect(backend.terminalFontSize).toBe(20);
+      expect(isOrdinaryConfigDirty()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

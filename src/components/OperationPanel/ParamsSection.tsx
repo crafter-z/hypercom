@@ -1,17 +1,21 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getActivePortId, useAppStore } from '../../stores/useAppStore';
 import { useOperationStore } from '../../stores/useOperationStore';
 import { clearTerminal, getViewportManager, hasViewportManager, releaseViewportManager } from '../../utils/terminal/viewportManager';
 import { useTranslation } from 'react-i18next';
 import type { DataBits, Parity, StopBits, Handshake, PortPreset, PortMode } from '../../types';
-import { storageService } from '../../services/tauri';
-import { notifySuccess, notifyError, notifyInfo } from '../../stores/useToastStore';
+import { serialService, storageService } from '../../services/tauri';
+import { notifySuccess, notifyError } from '../../stores/useToastStore';
 import { getRxPipeline } from '../../utils/rxPipeline';
 import { ttyService } from '../../utils/ttyService';
-import { isRemotePortId } from '../../utils/portCapabilities';
+import { getPortCapabilities, isRemotePortId } from '../../utils/portCapabilities';
+import { saveQuickPreferences, scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
+import { CONFIG_BOUNDS } from '../../utils/bounds';
+import { clampNumber } from '../../utils/clampNumber';
+import { NumericInput } from '../shared/NumericInput';
 import ConfirmDialog from '../shared/ConfirmDialog';
 import { SegmentedControl } from '../shared/SegmentedControl';
-import { Save, Trash2 } from 'lucide-react';
+import { Check, Pencil, Save, Trash2, X, Zap } from 'lucide-react';
 
 export interface ParamsSectionProps {
   /** True when a port tab is selected (params editable pre-connect so the
@@ -29,13 +33,18 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
   const handshake = useOperationStore(s => s.handshake);
   const dtr = useOperationStore(s => s.dtr);
   const rts = useOperationStore(s => s.rts);
-  const ignoreEmptyChars = useOperationStore(s => s.ignoreEmptyChars);
+  const ignoreEmptyChars = useAppStore(s => s.config.ignoreEmptyChars);
+  const flowPulseMs = useAppStore(s => s.config.flowPulseMs);
   // 拆原语选择器：整包 `config` 订阅 + `ports.find(...)?.mode ?? 'trx'` 都返回
   // 新引用，随 3s 端口轮询无条件重渲染参数区。defaultBaudRates 只在挂载时用
   // 一次（getState 现取），常驻订阅只留模式态。
   const defaultBaudRates = useAppStore(s => s.config.defaultBaudRates);
   const setOpState = useOperationStore(s => s.setOpState);
   // issue #11：端口工作模式切换（trx=传统收发 | tty=终端模式）
+  const activePortStatus = useAppStore((s) => {
+    const portId = getActivePortId(s);
+    return s.ports.find((port) => port.id === portId)?.status;
+  });
   const activePortIsReal = useAppStore((s) => {
     const portId = getActivePortId(s);
     return s.ports.find((port) => port.id === portId)?.type === 'real';
@@ -56,9 +65,9 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
   const activePortId = useAppStore((s) => getActivePortId(s));
   const activePortIsRemote = activePortType === 'remote' || isRemotePortId(activePortId);
   const canRemoteControl = !activePortIsRemote || activePortRemoteRole === 'control';
-  // V1 remote sessions support TRX only; keep TTY local-only so keyboard/resize/auto-reply stay gated.
-  const canSwitchMode = isPortActive && !activePortIsLoaned && !activePortIsRemote;
+  const canSwitchMode = isPortActive && !activePortIsLoaned;
   const canConfigureSerial = isPortActive && !activePortIsLoaned && canRemoteControl && (activePortIsReal || activePortIsRemote);
+  const isConnected = activePortStatus === 'connected';
   const setPortMode = useAppStore(s => s.setPortMode);
   const portMode = useAppStore((s) => {
     const portId = getActivePortId(s);
@@ -75,6 +84,9 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
   const [customBaudInput, setCustomBaudInput] = useState(String(baudRate));
   const [presets, setPresets] = useState<PortPreset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [presetEditor, setPresetEditor] = useState<{ mode: 'save' | 'rename'; name: string; targetId?: string } | null>(null);
+  const [pulsingLine, setPulsingLine] = useState<'dtr' | 'rts' | null>(null);
+  const pulsingRef = useRef(false);
   const [pendingMode, setPendingMode] = useState<{ portId: string; mode: PortMode } | null>(null);
 
   // 外部改 store baudRate（选预设/应用预设）时 draft 跟随；键入期间 baudRate 不变，
@@ -146,28 +158,53 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
     return `${op.baudRate}-${op.dataBits}${parityChar}${stopShort}`;
   }, []);
 
-  const handleSavePreset = useCallback(async () => {
+  const openSavePresetEditor = useCallback(() => {
+    setPresetEditor((prev) =>
+      prev?.mode === 'save' ? null : { mode: 'save', name: autoPresetName() },
+    );
+  }, [autoPresetName]);
+
+  const openRenamePresetEditor = useCallback(() => {
+    if (!selectedPresetId) return;
+    const current = presets.find((p) => p.id === selectedPresetId);
+    if (!current) return;
+    setPresetEditor((prev) =>
+      prev?.mode === 'rename' && prev.targetId === current.id
+        ? null
+        : { mode: 'rename', name: current.name, targetId: current.id },
+    );
+  }, [presets, selectedPresetId]);
+
+  const handleConfirmPresetEditor = useCallback(async () => {
+    if (!presetEditor) return;
+    const trimmedName = presetEditor.name.trim();
+    if (!trimmedName) return;
     try {
       const op = useOperationStore.getState();
-      const duplicate = presets.find(
-        (p) =>
-          p.baudRate === op.baudRate &&
-          p.dataBits === op.dataBits &&
-          p.parity === op.parity &&
-          p.stopBits === op.stopBits &&
-          p.handshake === op.handshake &&
-          p.dtr === op.dtr &&
-          p.rts === op.rts
-      );
-      if (duplicate) {
-        setSelectedPresetId(duplicate.id);
-        notifyInfo('paramsSection.preset.alreadyExists');
+      if (presetEditor.mode === 'rename') {
+        const target = presets.find((p) => p.id === presetEditor.targetId);
+        if (!target) {
+          setPresetEditor(null);
+          return;
+        }
+        const conflict = presets.find((p) => p.id !== target.id && p.name.trim() === trimmedName);
+        if (conflict) {
+          notifyError(t('paramsSection.preset.nameExists', 'A preset with this name already exists'));
+          return;
+        }
+        await storageService.savePortPreset({ ...target, name: trimmedName });
+        await loadPresets();
+        setSelectedPresetId(target.id);
+        setPresetEditor(null);
+        notifySuccess('paramsSection.preset.renamed');
         return;
       }
-      const id = `preset-${Date.now()}`;
+
+      const existingByName = presets.find((p) => p.name.trim() === trimmedName);
+      const id = existingByName ? existingByName.id : `preset-${Date.now()}`;
       await storageService.savePortPreset({
         id,
-        name: autoPresetName(),
+        name: trimmedName,
         baudRate: op.baudRate,
         dataBits: op.dataBits,
         parity: op.parity,
@@ -178,23 +215,58 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
       });
       await loadPresets();
       setSelectedPresetId(id);
+      setPresetEditor(null);
       notifySuccess('paramsSection.preset.saved');
     } catch (e) {
       notifyError(e);
     }
-  }, [autoPresetName, loadPresets, presets]);
+  }, [loadPresets, presetEditor, presets, t]);
 
   const handleDeletePreset = useCallback(async () => {
     if (!selectedPresetId) return;
     try {
       await storageService.deletePortPreset(selectedPresetId);
       setSelectedPresetId('');
+      setPresetEditor((prev) => (prev?.targetId === selectedPresetId ? null : prev));
       await loadPresets();
       notifySuccess('paramsSection.preset.deleted');
     } catch (e) {
       notifyError(e);
     }
   }, [selectedPresetId, loadPresets]);
+
+  const handlePulse = useCallback(async (line: 'dtr' | 'rts') => {
+    if (pulsingRef.current) return;
+    const state = useAppStore.getState();
+    const portId = getActivePortId(state);
+    const port = state.ports.find((p) => p.id === portId);
+    if (!portId || !port || port.status !== 'connected') return;
+    const caps = getPortCapabilities(port);
+    if ((port.type !== 'real' && !caps.isRemote) || !caps.canControl || caps.isLoaned) return;
+    const op = useOperationStore.getState();
+    const durationMs = clampNumber(
+      String(state.config.flowPulseMs),
+      CONFIG_BOUNDS.flowPulseMs[0],
+      CONFIG_BOUNDS.flowPulseMs[1],
+    );
+    pulsingRef.current = true;
+    setPulsingLine(line);
+    try {
+      await serialService.pulseFlowControl(
+        portId,
+        line,
+        op.dtr,
+        op.rts,
+        durationMs,
+        port.connectionGeneration,
+      );
+    } catch (e) {
+      notifyError(e);
+    } finally {
+      pulsingRef.current = false;
+      setPulsingLine(null);
+    }
+  }, []);
 
   // issue #11：切换工作模式 → 落 store + 清屏 + 冲刷 RX 管线残留字节，
   // 避免旧模式 buffered 的数据混入新模式首屏。TRX 侧清 viewport buffer + 冲刷
@@ -275,15 +347,78 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
             <option value="">{t('paramsSection.preset.selectPlaceholder')}</option>
             {presets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
-          <button type="button" className="icon-btn" disabled={!canConfigureSerial} title={t('paramsSection.preset.save')} aria-label={t('paramsSection.preset.save')} onClick={handleSavePreset}>
+          <button
+            type="button"
+            className={`icon-btn${presetEditor?.mode === 'save' ? ' active' : ''}`}
+            disabled={!canConfigureSerial}
+            title={t('paramsSection.preset.save')}
+            aria-label={t('paramsSection.preset.save')}
+            aria-expanded={presetEditor?.mode === 'save'}
+            onClick={openSavePresetEditor}
+          >
             <Save size={14} />
           </button>
           {selectedPresetId && (
-            <button type="button" className="icon-btn" disabled={!canConfigureSerial} title={t('paramsSection.preset.delete')} aria-label={t('paramsSection.preset.delete')} onClick={handleDeletePreset}>
-              <Trash2 size={14} />
-            </button>
+            <>
+              <button
+                type="button"
+                className={`icon-btn${presetEditor?.mode === 'rename' ? ' active' : ''}`}
+                disabled={!canConfigureSerial}
+                title={t('paramsSection.preset.rename', 'Rename preset')}
+                aria-label={t('paramsSection.preset.rename', 'Rename preset')}
+                aria-expanded={presetEditor?.mode === 'rename'}
+                onClick={openRenamePresetEditor}
+              >
+                <Pencil size={13} />
+              </button>
+              <button type="button" className="icon-btn" disabled={!canConfigureSerial} title={t('paramsSection.preset.delete')} aria-label={t('paramsSection.preset.delete')} onClick={handleDeletePreset}>
+                <Trash2 size={14} />
+              </button>
+            </>
           )}
         </div>
+        {presetEditor && canConfigureSerial && (
+          <div className="op-param-item op-param-item-wide op-preset-editor">
+            <input
+              type="text"
+              className="input op-preset-name-input"
+              autoFocus
+              value={presetEditor.name}
+              placeholder={t('paramsSection.preset.namePlaceholder', 'Preset name')}
+              aria-label={t('paramsSection.preset.namePlaceholder', 'Preset name')}
+              onChange={(e) => setPresetEditor((prev) => (prev ? { ...prev, name: e.target.value } : null))}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleConfirmPresetEditor();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setPresetEditor(null);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={!presetEditor.name.trim()}
+              title={t('confirmDialog.confirm')}
+              aria-label={t('confirmDialog.confirm')}
+              onClick={() => void handleConfirmPresetEditor()}
+            >
+              <Check size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('confirmDialog.cancel')}
+              aria-label={t('confirmDialog.cancel')}
+              onClick={() => setPresetEditor(null)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
         {isPortActive && (activePortIsLoaned || (activePortIsRemote && !canRemoteControl) || (!activePortIsReal && !activePortIsRemote)) && (
           <div className="op-params-virtual-hint">
             {activePortIsLoaned
@@ -366,9 +501,67 @@ const ParamsSection: React.FC<ParamsSectionProps> = ({ isPortActive }) => {
       </div>
 
       <div className="op-checkbox-row">
-        <label className="checkbox-wrapper"><input type="checkbox" disabled={!canConfigureSerial} checked={dtr} onChange={e => setOpState({ dtr: e.target.checked })} /> {t('paramsSection.dtr')}</label>
-        <label className="checkbox-wrapper"><input type="checkbox" disabled={!canConfigureSerial} checked={rts} onChange={e => setOpState({ rts: e.target.checked })} /> {t('paramsSection.rts')}</label>
-        <label className="checkbox-wrapper op-checkbox-compact"><input type="checkbox" disabled={!isPortActive} checked={ignoreEmptyChars} onChange={e => setOpState({ ignoreEmptyChars: e.target.checked })} /> {t('paramsSection.ignoreEmptyChars')}</label>
+        <span className="op-control-line-group">
+          <label className="checkbox-wrapper">
+            <input type="checkbox" disabled={!canConfigureSerial} checked={dtr} onChange={e => setOpState({ dtr: e.target.checked })} />
+            {t('paramsSection.dtr')}
+          </label>
+          <button
+            type="button"
+            className={`btn btn-sm op-pulse-btn${pulsingLine === 'dtr' ? ' is-pulsing' : ''}`}
+            disabled={!canConfigureSerial || !isConnected || pulsingLine !== null}
+            title={t('paramsSection.pulseDtrTitle', 'Pulse DTR ({{ms}}ms)', { ms: flowPulseMs })}
+            aria-label={t('paramsSection.pulseDtrTitle', 'Pulse DTR ({{ms}}ms)', { ms: flowPulseMs })}
+            onClick={() => void handlePulse('dtr')}
+          >
+            <Zap size={11} aria-hidden="true" />
+            {t('paramsSection.pulse', 'Pulse')}
+          </button>
+        </span>
+        <span className="op-control-line-group">
+          <label className="checkbox-wrapper">
+            <input type="checkbox" disabled={!canConfigureSerial} checked={rts} onChange={e => setOpState({ rts: e.target.checked })} />
+            {t('paramsSection.rts')}
+          </label>
+          <button
+            type="button"
+            className={`btn btn-sm op-pulse-btn${pulsingLine === 'rts' ? ' is-pulsing' : ''}`}
+            disabled={!canConfigureSerial || !isConnected || pulsingLine !== null}
+            title={t('paramsSection.pulseRtsTitle', 'Pulse RTS ({{ms}}ms)', { ms: flowPulseMs })}
+            aria-label={t('paramsSection.pulseRtsTitle', 'Pulse RTS ({{ms}}ms)', { ms: flowPulseMs })}
+            onClick={() => void handlePulse('rts')}
+          >
+            <Zap size={11} aria-hidden="true" />
+            {t('paramsSection.pulse', 'Pulse')}
+          </button>
+        </span>
+        <label className="op-pulse-duration" title={t('paramsSection.pulseDurationTitle', 'Control line pulse duration (ms)')}>
+          <NumericInput
+            className="input op-pulse-ms-input"
+            aria-label={t('paramsSection.pulseDurationTitle', 'Control line pulse duration (ms)')}
+            value={flowPulseMs}
+            min={CONFIG_BOUNDS.flowPulseMs[0]}
+            max={CONFIG_BOUNDS.flowPulseMs[1]}
+            disabled={!canConfigureSerial}
+            onCommit={(value) => scheduleQuickPreferenceSave({ flowPulseMs: value })}
+          />
+          <span className="op-pulse-ms-unit">ms</span>
+        </label>
+        <label
+          className="checkbox-wrapper op-checkbox-compact"
+          title={t('paramsSection.ignoreEmptyCharsHint', 'Drop whitespace-only lines globally across all TRX RX terminals')}
+        >
+          <input
+            type="checkbox"
+            checked={ignoreEmptyChars}
+            onChange={e => {
+              void saveQuickPreferences({ ignoreEmptyChars: e.target.checked }).catch((err) =>
+                console.warn('[ParamsSection] Failed to save ignoreEmptyChars:', err),
+              );
+            }}
+          />
+          {t('paramsSection.ignoreEmptyChars')}
+        </label>
       </div>
       <ConfirmDialog
         open={pendingMode !== null}

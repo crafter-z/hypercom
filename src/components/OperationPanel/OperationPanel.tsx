@@ -19,6 +19,8 @@ import { useCyclicStatus } from './hooks/cyclicRuntime';
 import { getPluginViewState, isRawSerialDisplay, subscribePluginViewState } from '../../utils/pluginViewRuntime';
 import { isFlowRunning, useFlowStatus } from '../../utils/flowRuntime';
 import { getPortCapabilities, isRemotePortId } from '../../utils/portCapabilities';
+import { CONFIG_BOUNDS } from '../../utils/bounds';
+import { scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
 import type { DataBits, Handshake, Parity, StopBits } from '../../types';
 
 interface FrameParams {
@@ -128,7 +130,6 @@ const OperationPanel: React.FC = () => {
   const baudRate = useOperationStore(s => s.baudRate);
   const setUIState = useSystemStore(s => s.setUIState);
   const terminalFontSize = useAppStore(s => s.config.terminalFontSize);
-  const setConfig = useAppStore(s => s.setConfig);
 
   const { sendData, historyUp, historyDown } = useSerialSend();
   const { toggleConnection } = useSerialConnection();
@@ -623,13 +624,20 @@ const OperationPanel: React.FC = () => {
               <input
                 type="range"
                 className="op-strip-slider"
-                min={8}
-                max={48}
+                min={CONFIG_BOUNDS.terminalFontSize[0]}
+                max={CONFIG_BOUNDS.terminalFontSize[1]}
                 step={1}
                 aria-label={t('operationPanel.fontSize')}
                 title={t('operationPanel.fontSize')}
                 value={terminalFontSize}
-                onChange={e => setConfig({ terminalFontSize: Number(e.target.value) })}
+                onChange={e => {
+                  const next = Math.max(
+                    CONFIG_BOUNDS.terminalFontSize[0],
+                    Math.min(CONFIG_BOUNDS.terminalFontSize[1], Number(e.target.value)),
+                  );
+                  document.documentElement.style.setProperty('--font-size-terminal', `${next}px`);
+                  scheduleQuickPreferenceSave({ terminalFontSize: next });
+                }}
               />
               <span className="op-strip-value">{terminalFontSize}px</span>
             </div>

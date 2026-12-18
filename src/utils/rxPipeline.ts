@@ -25,7 +25,6 @@ import type { TerminalLine } from '../types';
 import { RxLineAssembler } from './rxAssembler';
 import { decodeBytes } from './lineText';
 import { useTerminalStore } from '../stores/useTerminalStore';
-import { useOperationStore } from '../stores/useOperationStore';
 import { appendTerminalLines, hasViewportManager } from './terminal/viewportManager';
 import { useAppStore } from '../stores/useAppStore';
 
@@ -505,7 +504,7 @@ export function getRxPipeline(): RxPipeline {
         const encoding = useTerminalStore.getState().terminals[portId]?.encoding || 'UTF-8';
         return encoding.toLowerCase() === 'ascii' ? 'utf-8' : encoding.toLowerCase();
       },
-      getIgnoreEmptyChars: () => useOperationStore.getState().ignoreEmptyChars,
+      getIgnoreEmptyChars: () => useAppStore.getState().config.ignoreEmptyChars,
     });
   }
   return rxPipelineSingleton;

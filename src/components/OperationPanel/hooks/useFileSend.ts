@@ -18,6 +18,8 @@ import { getPortCapabilities } from '../../../utils/portCapabilities';
 import { isFlowRunning, isSerialTaskRunning } from '../../../utils/flowRuntime';
 import { trafficStats } from '../../../utils/trafficStats';
 import type { PortTrafficLease } from '../../../utils/trafficStats';
+import { CONFIG_BOUNDS } from '../../../utils/bounds';
+import { clampNumber } from '../../../utils/clampNumber';
 
 export interface FileSendProgress {
   sent: number;
@@ -222,12 +224,23 @@ export function useFileSend(portId: string | null): FileSendControls {
       transfer.fileName = extractFileName(path);
       transfer.progress = { sent: 0, total: 0, fileName: transfer.fileName, cancelling: false };
       if (currentPortIdRef.current === id) setProgress(transfer.progress);
+      const config = useAppStore.getState().config;
+      const chunkSize = clampNumber(
+        String(config?.fileSendChunkSize ?? 1024),
+        CONFIG_BOUNDS.fileSendChunkSize[0],
+        CONFIG_BOUNDS.fileSendChunkSize[1],
+      );
+      const delayMs = clampNumber(
+        String(config?.fileSendDelayMs ?? 10),
+        CONFIG_BOUNDS.fileSendDelayMs[0],
+        CONFIG_BOUNDS.fileSendDelayMs[1],
+      );
       const sentBytes = await serialService.sendFile({
         portId: id,
         transferId: transfer.transferId,
         path,
-        chunkSize: 1024,
-        delayMs: 10,
+        chunkSize,
+        delayMs,
         expectedGeneration: transfer.connectionGeneration,
       });
       // invoke settlement can overtake delivery of the last progress event.

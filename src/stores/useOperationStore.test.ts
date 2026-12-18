@@ -11,7 +11,6 @@ beforeEach(() => {
     dtr: false,
     rts: false,
     portControlLines: {},
-    ignoreEmptyChars: false,
     sendIsHex: false,
     sendAppendLineEnding: '\\r\\n',
     sendInput: '',
@@ -46,10 +45,6 @@ describe('Operation store defaults', () => {
     const s = useOperationStore.getState();
     expect(s.dtr).toBe(false);
     expect(s.rts).toBe(false);
-  });
-
-  it('has correct ignoreEmptyChars default (false)', () => {
-    expect(useOperationStore.getState().ignoreEmptyChars).toBe(false);
   });
 
   it('has correct sendIsHex default (false)', () => {
@@ -124,14 +119,12 @@ describe('setOpState', () => {
     expect(s.stopBits).toBe('Two');
   });
 
-  it('patches rts and ignoreEmptyChars', () => {
+  it('patches rts', () => {
     useOperationStore.getState().setOpState({
       rts: true,
-      ignoreEmptyChars: true,
     });
     const s = useOperationStore.getState();
     expect(s.rts).toBe(true);
-    expect(s.ignoreEmptyChars).toBe(true);
   });
 
   it('empty patch is a no-op', () => {

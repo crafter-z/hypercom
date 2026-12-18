@@ -7,13 +7,22 @@ import { useAppStore } from '../../stores/useAppStore';
 import { useOperationStore } from '../../stores/useOperationStore';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import type { SendHistoryEntry } from '../../types';
+import { saveQuickPreferences, scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
 import SendSection from './SendSection';
 import { normalizeHexPaste } from './hooks/useHexCompose';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => {} },
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, fallback?: string) => typeof fallback === 'string' ? fallback : key }),
 }));
+vi.mock('../../hooks/useConfigPersistence', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../hooks/useConfigPersistence')>();
+  return {
+    ...actual,
+    saveQuickPreferences: vi.fn(async () => {}),
+    scheduleQuickPreferenceSave: vi.fn(),
+  };
+});
 vi.mock('./components/QuickSendStrip', () => ({
   QuickSendStrip: () => createElement('div', { className: 'op-quick-send-row' }),
 }));
@@ -151,6 +160,37 @@ describe('SendSection HEX layout & compose UX', () => {
     expect(clearBtn).not.toBeNull();
     act(() => { clearBtn.click(); });
     expect(useOperationStore.getState().sendInput).toBe('');
+  });
+
+  it('auto-saves clearSendInputAfterSend and opens file send speed settings popover', async () => {
+    act(() => root.render(createElement(SendSection, {
+      activePortId: 'COM1',
+      isPortActive: true,
+      isConnected: true,
+      sendData: vi.fn(async () => 0),
+      historyUp: history,
+      historyDown: history,
+    })));
+
+    const checkboxes = container.querySelectorAll<HTMLInputElement>('.op-send-options input[type="checkbox"]');
+    const clearAfterSendCheckbox = checkboxes[1];
+    await act(async () => { clearAfterSendCheckbox.click(); });
+    expect(saveQuickPreferences).toHaveBeenCalledWith({ clearSendInputAfterSend: true });
+
+    const settingsBtn = container.querySelector<HTMLButtonElement>('button.op-file-settings-btn')!;
+    expect(settingsBtn).not.toBeNull();
+    await act(async () => { settingsBtn.click(); });
+
+    const popover = document.body.querySelector<HTMLDivElement>('.op-file-settings-popover')!;
+    expect(popover).not.toBeNull();
+
+    const chips = Array.from(popover.querySelectorAll<HTMLButtonElement>('button.op-file-chip'));
+    const chip64k = chips.find((btn) => btn.textContent === '64 KB')!;
+    const chipFull = chips.find((btn) => btn.textContent === '0ms Full')!;
+    act(() => { chip64k.click(); });
+    expect(scheduleQuickPreferenceSave).toHaveBeenCalledWith({ fileSendChunkSize: 65536 });
+    act(() => { chipFull.click(); });
+    expect(scheduleQuickPreferenceSave).toHaveBeenCalledWith({ fileSendDelayMs: 0 });
   });
 });
 

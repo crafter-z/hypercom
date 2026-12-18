@@ -336,4 +336,18 @@ describe('file send ownership and asynchronous boundaries', () => {
     expect(open).not.toHaveBeenCalled();
     expect(serialService.sendFile).not.toHaveBeenCalled();
   });
+
+  it('reads and clamps fileSendChunkSize and fileSendDelayMs from store config', async () => {
+    useAppStore.getState().setConfig({ fileSendChunkSize: 65536, fileSendDelayMs: 0 });
+    await act(async () => { await controls.startFileSend(); });
+    expect(serialService.sendFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ chunkSize: 65536, delayMs: 0 }),
+    );
+
+    useAppStore.getState().setConfig({ fileSendChunkSize: 16, fileSendDelayMs: 99999 });
+    await act(async () => { await controls.startFileSend(); });
+    expect(serialService.sendFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ chunkSize: 64, delayMs: 5000 }),
+    );
+  });
 });

@@ -23,7 +23,6 @@ interface OperationState {
   rts: boolean;
   /** Per-port DTR/RTS state so switching tabs restores each port's control lines without side effects. */
   portControlLines: Record<string, ControlLines>;
-  ignoreEmptyChars: boolean;
   sendIsHex: boolean;
   sendAppendLineEnding: LineEnding;
   sendInput: string;
@@ -56,7 +55,6 @@ export const useOperationStore = create<OperationState>()(
     dtr: false,
     rts: false,
     portControlLines: {},
-    ignoreEmptyChars: false,
     sendIsHex: false,
     sendAppendLineEnding: '\\r\\n',
     sendInput: '',

@@ -1,10 +1,11 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { useOperationStore } from '../../stores/useOperationStore';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import { getActivePortId, useAppStore } from '../../stores/useAppStore';
 import { useSystemStore } from '../../stores/useSystemStore';
 import { useRuleStore } from '../../stores/useRuleStore';
-import { Send, Edit3, Play, Square, X } from 'lucide-react';
+import { Send, Edit3, Play, Square, X, SlidersHorizontal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { SendCommand, SendHistoryEntry } from '../../types';
 import { useHexCompose } from './hooks/useHexCompose';
@@ -19,6 +20,171 @@ import { isExecutableCommand, isSendCommand } from '../../utils/commandSteps';
 import { executeQuickCommand } from '../../utils/commandExecution';
 import { clearFlowStatus, isFlowRunning, useFlowStatus } from '../../utils/flowRuntime';
 import type { FlowPhase } from '../../utils/flowRuntime';
+import { saveQuickPreferences, scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
+import { CONFIG_BOUNDS } from '../../utils/bounds';
+import { NumericInput } from '../shared/NumericInput';
+import { useMenuPlacement } from '../shared/menuPlacement';
+import { useOutsideDismiss } from '../shared/useOutsideDismiss';
+import { usePluginViewOverlay } from '../shared/usePluginViewOverlay';
+import { useDialogLifecycle } from '../shared/useDialogLifecycle';
+
+const CHUNK_SIZE_PRESETS = [
+  { label: '1 KB', value: 1024 },
+  { label: '16 KB', value: 16384 },
+  { label: '64 KB', value: 65536 },
+  { label: '256 KB', value: 262144 },
+] as const;
+
+const DELAY_MS_PRESETS = [
+  { value: 0, labelKey: 'sendSection.file.delayFull', fallback: '0ms Full' },
+  { value: 5, label: '5ms' },
+  { value: 10, label: '10ms' },
+  { value: 50, label: '50ms' },
+] as const;
+
+interface FileSendSettingsPanelProps {
+  id: string;
+  anchor: { x: number; y: number };
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
+}
+
+function FileSendSettingsPanel({ id, anchor, triggerRef, onClose }: FileSendSettingsPanelProps) {
+  const { t } = useTranslation();
+  const chunkInputId = useId();
+  const delayInputId = useId();
+  const fileSendChunkSize = useAppStore((s) => s.config.fileSendChunkSize);
+  const fileSendDelayMs = useAppStore((s) => s.config.fileSendDelayMs);
+  const { ref, pos } = useMenuPlacement(anchor.x, anchor.y);
+  const ready = usePluginViewOverlay(true, ref);
+  useOutsideDismiss(ref, onClose, true, triggerRef);
+  useDialogLifecycle({ open: true, dialogRef: ref, onClose });
+
+  return createPortal(
+    <div
+      ref={ref}
+      id={id}
+      role="dialog"
+      aria-label={t('sendSection.file.settings', 'File send settings')}
+      tabIndex={-1}
+      className="op-file-settings-popover"
+      style={{ left: pos.x, top: pos.y, visibility: ready ? 'visible' : 'hidden' }}
+    >
+      <div className="op-file-settings-header">
+        <strong>
+          <SlidersHorizontal size={13} aria-hidden="true" />
+          {t('sendSection.file.settings', 'File send settings')}
+        </strong>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onClose}
+          title={t('confirmDialog.cancel')}
+          aria-label={t('confirmDialog.cancel')}
+        >
+          <X size={13} />
+        </button>
+      </div>
+      <div className="op-file-settings-field">
+        <div className="op-file-settings-label-row">
+          <label htmlFor={chunkInputId}>{t('sendSection.file.chunkSize', 'Chunk size (bytes)')}</label>
+          <NumericInput
+            id={chunkInputId}
+            className="input op-file-settings-input"
+            value={fileSendChunkSize}
+            min={CONFIG_BOUNDS.fileSendChunkSize[0]}
+            max={CONFIG_BOUNDS.fileSendChunkSize[1]}
+            onCommit={(value) => scheduleQuickPreferenceSave({ fileSendChunkSize: value })}
+          />
+        </div>
+        <div className="op-file-settings-chips">
+          {CHUNK_SIZE_PRESETS.map((preset) => (
+            <button
+              key={preset.value}
+              type="button"
+              className={`btn btn-sm op-file-chip${fileSendChunkSize === preset.value ? ' is-active' : ''}`}
+              aria-pressed={fileSendChunkSize === preset.value}
+              onClick={() => scheduleQuickPreferenceSave({ fileSendChunkSize: preset.value })}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="op-file-settings-field">
+        <div className="op-file-settings-label-row">
+          <label htmlFor={delayInputId}>{t('sendSection.file.delayMs', 'Inter-chunk delay (ms)')}</label>
+          <NumericInput
+            id={delayInputId}
+            className="input op-file-settings-input"
+            value={fileSendDelayMs}
+            min={CONFIG_BOUNDS.fileSendDelayMs[0]}
+            max={CONFIG_BOUNDS.fileSendDelayMs[1]}
+            onCommit={(value) => scheduleQuickPreferenceSave({ fileSendDelayMs: value })}
+          />
+        </div>
+        <div className="op-file-settings-chips">
+          {DELAY_MS_PRESETS.map((preset) => {
+            const label = 'labelKey' in preset ? t(preset.labelKey, preset.fallback) : preset.label;
+            return (
+              <button
+                key={preset.value}
+                type="button"
+                className={`btn btn-sm op-file-chip${fileSendDelayMs === preset.value ? ' is-active' : ''}`}
+                aria-pressed={fileSendDelayMs === preset.value}
+                onClick={() => scheduleQuickPreferenceSave({ fileSendDelayMs: preset.value })}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function FileSendSettingsPopover() {
+  const { t } = useTranslation();
+  const id = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
+  const close = useCallback(() => setAnchor(null), []);
+  const updateAnchor = useCallback(() => {
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (rect) setAnchor({ x: Math.max(8, rect.right - 260), y: rect.top - 160 });
+  }, []);
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    window.addEventListener('resize', updateAnchor);
+    return () => window.removeEventListener('resize', updateAnchor);
+  }, [!!anchor, updateAnchor]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`btn btn-icon btn-sm op-file-settings-btn${anchor ? ' active' : ''}`}
+        title={t('sendSection.file.settings', 'File send settings')}
+        aria-label={t('sendSection.file.settings', 'File send settings')}
+        aria-haspopup="dialog"
+        aria-controls={anchor ? id : undefined}
+        aria-expanded={!!anchor}
+        onClick={() => {
+          if (anchor) close();
+          else updateAnchor();
+        }}
+      >
+        <SlidersHorizontal size={13} />
+      </button>
+      {anchor && (
+        <FileSendSettingsPanel id={id} anchor={anchor} triggerRef={triggerRef} onClose={close} />
+      )}
+    </>
+  );
+}
 
 /** i18n key for a flow phase label; terminal phases stay visible until cleared. */
 function flowPhaseKey(phase: FlowPhase): string {
@@ -61,7 +227,6 @@ const SendSection: React.FC<SendSectionProps> = ({
   // 返回 undefined/字符串原语，zustand Object.is 比较安全——不会因选择器
   // 构造新对象在每次 terminal store 更新时误重渲染。
   const encoding = useTerminalStore((s) => (activePortId ? s.terminals[activePortId]?.encoding : undefined));
-  const setConfig = useAppStore((s) => s.setConfig);
   // issue #12：循环发送为每端口独立状态——按钮按**当前聚焦端口**查询，切换
   // 标签后按钮自动反映该端口的循环运行态（切回正在循环的端口显示「停止」）。
   const cyclicLoops = useOperationStore((s) => s.cyclicLoops);
@@ -404,19 +569,26 @@ const SendSection: React.FC<SendSectionProps> = ({
               <input
                 type="checkbox"
                 checked={clearSendInputAfterSend}
-                onChange={(e) => setConfig({ clearSendInputAfterSend: e.target.checked })}
+                onChange={(e) => {
+                  void saveQuickPreferences({ clearSendInputAfterSend: e.target.checked }).catch((err) =>
+                    console.warn('[SendSection] Failed to save clearSendInputAfterSend:', err),
+                  );
+                }}
               />
               {t('sendSection.clearAfterSend')}
             </label>
             <LineEndingSelect />
           </div>
-          <SendFileButton
-            progress={progress}
-            isConnected={isConnected && !flowBusy && canLocalFileSend}
-            disabledTitle={fileSendDisabledReason}
-            onStart={() => void startFileSend()}
-            onCancel={cancelFileSend}
-          />
+          <div className="op-file-send-group">
+            <SendFileButton
+              progress={progress}
+              isConnected={isConnected && !flowBusy && canLocalFileSend}
+              disabledTitle={fileSendDisabledReason}
+              onStart={() => void startFileSend()}
+              onCancel={cancelFileSend}
+            />
+            <FileSendSettingsPopover />
+          </div>
         </div>
       </div>
 

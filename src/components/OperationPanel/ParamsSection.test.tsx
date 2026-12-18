@@ -7,13 +7,38 @@ import { resetStoresForTests } from '../../stores/resetStores';
 import { clearTerminal, getViewportManager, hasViewportManager, releaseViewportManager } from '../../utils/terminal/viewportManager';
 import { getRxPipeline } from '../../utils/rxPipeline';
 import { ttyService } from '../../utils/ttyService';
+import { serialService, storageService } from '../../services/tauri';
+import { notifyError } from '../../stores/useToastStore';
+import { saveQuickPreferences, scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
 import ParamsSection from './ParamsSection';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => {} },
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, fallback?: string) => typeof fallback === 'string' ? fallback : key }),
 }));
-vi.mock('../../services/tauri', () => ({ storageService: { loadPortPresets: vi.fn(async () => []) } }));
+vi.mock('../../services/tauri', () => ({
+  storageService: {
+    loadPortPresets: vi.fn(async () => []),
+    savePortPreset: vi.fn(async (preset: { id: string }) => preset.id),
+    deletePortPreset: vi.fn(async () => {}),
+  },
+  serialService: {
+    pulseFlowControl: vi.fn(async () => {}),
+  },
+}));
+vi.mock('../../hooks/useConfigPersistence', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../hooks/useConfigPersistence')>();
+  return {
+    ...actual,
+    saveQuickPreferences: vi.fn(async () => {}),
+    scheduleQuickPreferenceSave: vi.fn(),
+  };
+});
+vi.mock('../../stores/useToastStore', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../stores/useToastStore')>(),
+  notifyError: vi.fn(),
+  notifySuccess: vi.fn(),
+}));
 vi.mock('../../utils/terminal/viewportManager', () => ({
   clearTerminal: vi.fn(),
   releaseViewportManager: vi.fn(),
@@ -153,5 +178,150 @@ describe('ParamsSection mode selection', () => {
     expect(container.querySelector('.op-params-virtual-hint')).not.toBeNull();
     const presetSelect = container.querySelector<HTMLSelectElement>('.op-param-item-wide select');
     expect(presetSelect?.disabled).toBe(true);
+  });
+
+  it('allows remote ports to switch between TRX and TTY unless loaned', () => {
+    const remoteId = 'remote::lab::COM1';
+    act(() => {
+      useAppStore.setState({
+        ports: [{
+          id: remoteId,
+          name: 'COM1',
+          status: 'connected',
+          type: 'remote',
+          remoteRole: 'observe',
+          isHidden: false,
+          mode: 'trx',
+        }],
+      });
+      const tabId = useAppStore.getState().openTab(remoteId);
+      useAppStore.setState({ activeTabId: tabId });
+    });
+
+    expect(radios().every(button => !button.disabled)).toBe(true);
+    act(() => radios()[1].click());
+    act(() => dialogButton('Confirm').click());
+    expect(mode(remoteId)).toBe('tty');
+
+    // Loaned remote port locks mode switching
+    act(() => {
+      useAppStore.getState().updatePort(remoteId, {
+        loan: {
+          leaseId: 'lease-1',
+          holder: 'plugin-a',
+          reason: 'flash',
+          acquiredAtMs: 1_700_000_000_000,
+          autoReopen: true,
+          connectionBound: false,
+        },
+      });
+    });
+    expect(radios().every(button => button.disabled)).toBe(true);
+  });
+});
+
+describe('ParamsSection pulse, ignoreEmptyChars, and custom presets', () => {
+  it('pulses DTR/RTS with flowPulseMs and expectedGeneration, disables in-flight and disconnected', async () => {
+    act(() => {
+      useAppStore.getState().setConfig({ flowPulseMs: 150 });
+      useAppStore.setState({
+        ports: [{
+          id: 'COM1', name: 'COM1', status: 'connected', type: 'real', isHidden: false, mode: 'trx', connectionGeneration: 42,
+        }],
+      });
+    });
+    let resolvePulse!: () => void;
+    vi.mocked(serialService.pulseFlowControl).mockImplementationOnce(() => new Promise<void>((res) => { resolvePulse = res; }));
+
+    const [dtrPulse, rtsPulse] = Array.from(container.querySelectorAll<HTMLButtonElement>('button.op-pulse-btn'));
+    expect(dtrPulse.disabled).toBe(false);
+    expect(rtsPulse.disabled).toBe(false);
+
+    act(() => { dtrPulse.click(); });
+    expect(serialService.pulseFlowControl).toHaveBeenCalledWith('COM1', 'dtr', false, false, 150, 42);
+    expect(dtrPulse.disabled).toBe(true);
+    expect(rtsPulse.disabled).toBe(true);
+
+    await act(async () => { resolvePulse(); });
+    expect(dtrPulse.disabled).toBe(false);
+
+    // Failure surfaces error toast
+    vi.mocked(serialService.pulseFlowControl).mockRejectedValueOnce(new Error('pulse failed'));
+    await act(async () => { rtsPulse.click(); });
+    expect(notifyError).toHaveBeenCalledTimes(1);
+
+    // Disconnected disables pulse buttons
+    act(() => { useAppStore.getState().updatePort('COM1', { status: 'disconnected' }); });
+    expect(dtrPulse.disabled).toBe(true);
+    expect(rtsPulse.disabled).toBe(true);
+  });
+
+  it('commits clamped flowPulseMs via scheduleQuickPreferenceSave and persists global ignoreEmptyChars', async () => {
+    const msInput = container.querySelector<HTMLInputElement>('input.op-pulse-ms-input')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(msInput, '2');
+      msInput.dispatchEvent(new Event('input', { bubbles: true }));
+      msInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(scheduleQuickPreferenceSave).toHaveBeenCalledWith({ flowPulseMs: 10 });
+
+    const ignoreCheckbox = container.querySelector<HTMLInputElement>('.op-checkbox-compact input[type="checkbox"]')!;
+    expect(ignoreCheckbox.disabled).toBe(false);
+    await act(async () => { ignoreCheckbox.click(); });
+    expect(saveQuickPreferences).toHaveBeenCalledWith({ ignoreEmptyChars: true });
+  });
+
+  it('allows custom preset naming, duplicate framing under different names, and renaming', async () => {
+    const stored: Array<{ id: string; name: string; baudRate: number; dataBits: number; parity: string; stopBits: string; handshake: string; dtr: boolean; rts: boolean }> = [
+      { id: 'p1', name: '115200-8N1', baudRate: 115200, dataBits: 8, parity: 'None', stopBits: 'One', handshake: 'None', dtr: false, rts: false },
+    ];
+    vi.mocked(storageService.loadPortPresets).mockImplementation(async () => [...stored]);
+    vi.mocked(storageService.savePortPreset).mockImplementation(async (preset) => {
+      const idx = stored.findIndex((p) => p.id === preset.id);
+      if (idx >= 0) stored[idx] = preset;
+      else stored.push(preset);
+      return preset.id;
+    });
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => root.render(createElement(ParamsSection, { isPortActive: true })));
+
+    const presetSelect = () => container.querySelectorAll<HTMLSelectElement>('.op-param-item-wide select')[0]!;
+    await vi.waitFor(() => {
+      expect(presetSelect().querySelectorAll('option').length).toBe(2);
+    });
+
+    // Save a second preset with identical framing under a custom name
+    const saveBtn = container.querySelector<HTMLButtonElement>('button[aria-label="paramsSection.preset.save"]')!;
+    act(() => { saveBtn.click(); });
+    const nameInput = container.querySelector<HTMLInputElement>('.op-preset-name-input')!;
+    expect(nameInput.value).toBe('115200-8N1');
+
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'ESP32-Download');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const confirmBtn = container.querySelector<HTMLButtonElement>('button[aria-label="confirmDialog.confirm"]')!;
+    await act(async () => { confirmBtn.click(); });
+
+    expect(stored.map((p) => p.name)).toEqual(['115200-8N1', 'ESP32-Download']);
+
+    // Rename selected preset
+    const renameBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Rename preset"]')!;
+    act(() => { renameBtn.click(); });
+    const renameInput = container.querySelector<HTMLInputElement>('.op-preset-name-input')!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(renameInput, 'Modbus-RTU');
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="confirmDialog.confirm"]')!.click();
+    });
+
+    expect(stored.map((p) => p.name)).toEqual(['115200-8N1', 'Modbus-RTU']);
   });
 });
