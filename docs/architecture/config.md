@@ -77,7 +77,7 @@ SQLite 层已整体移除——**config.json 是应用设置（标量 + 实体�
 - `commands/config.rs`（**5 个**）：`get_config` / `set_config` / `update_session_snapshot` / `get_session_snapshot` / `get_config_path`。「恢复默认」**没有**后端命令：内存态由 `useAppStore.resetConfig()` 重置（当前无 UI 调用点），落盘仍走同一条安全快照 `saveConfig`——多一条后端命令只会多一个写路径。
 - `commands/storage.rs`（**20 个**）：6 类带 `id` 实体 × save/load/delete = 18，加整体替换的 `save_port_groups` / `save_port_meta`。这 20 个命令共享 `read_config` / `save_entity` / `delete_entity` 三个助手 + `entity_accessors!` / `impl_entity_id!` 宏生成的访问器（不再是 20 份手抄的「加锁 → 找同 id → 替换/追加 → save」）。命令名 / 参数名 / 返回类型保持不变——前端 `storageService` 编译期依赖它们。
 - CRUD 语义：`save_entity` 按 id upsert，**空 id = 新建**（后端生成 UUID），返回最终 id；`delete_entity` 按 id 删除，**不存在的 id 是无操作**（不报错、不动其它条目、不打乱剩余顺序）；`save_port_groups` / `save_port_meta` 是**整组替换**，且**没有**对应 load 命令——读走 `get_config`（`port_groups` / `port_meta` 随 `AppConfig` 一并返回）。所有 CRUD 的 `ConfigManager::save()` 同样执行触发规则字段归一化，不会绕过 `matchType`/`isRegex` 与端口作用域契约。
-- **注册漂移守卫**：`config/mod.rs` 的 `test_generate_handler_matches_tauri_command_attribute` 对比 `lib.rs` 注册与命令定义。当前 **173** 个命令、**21** 个命令域文件（完整清单与每域职责见 [`src-tauri/src/commands/AGENTS.md`](../../src-tauri/src/commands/AGENTS.md)）；系统域 `complete_editor_close` 在主窗确认编辑处理后执行隐藏/退出。
+- **注册漂移守卫**：`config/mod.rs` 的 `test_generate_handler_matches_tauri_command_attribute` 对比 `lib.rs` 注册与命令定义。当前 **180** 个命令、**21** 个命令域文件（完整清单与每域职责见 [`src-tauri/src/commands/AGENTS.md`](../../src-tauri/src/commands/AGENTS.md)）；系统域 `complete_editor_close` 在主窗确认编辑处理后执行隐藏/退出。
 
 ## 时间工作区会话描述
 
@@ -116,7 +116,7 @@ SQLite 层已整体移除——**config.json 是应用设置（标量 + 实体�
 - **离开审批**（`utils/editorLeave.ts` + `shared/EditorLeaveDialog.tsx`）：参与者注册 `isDirty` / `save` / `discard` / `label`（设置普通草稿、五类实体草稿、主窗侧的命令面板未同步内容、独立窗口各自的草稿），决策只有保存并关闭 / 放弃并关闭 / 继续编辑。保存或放弃后再次复查脏状态：保存失败、或保存期间又产生编辑都不放行关闭，对话框保留并显示错误供重试；Escape 等价于继续编辑。对话框与设置/更新弹窗一样等原生插件视图让位后才显示（`usePluginViewOverlay`，见[插件视图](plugin-views.md)）。设置取消 / X / 遮罩 / Escape 只请求设置侧参与者（不处理独立命令面板的未同步内容），应用退出请求全部参与者；审批未决时收到范围更大的新请求（如设置关闭未决时托盘退出）会合并参与者复用同一决策，不叠加第二个对话框。
 - **原生关闭路径**：主窗 Rust `request_editor_close` 先 show/unminimize/focus 主窗再发 `editor:close-requested`（camelCase 载荷 `{requestId, forceExit}`）；主窗 CloseRequested、托盘 Quit 与 `RunEvent::ExitRequested` 都先 `prevent_close` / `prevent_exit`，等前端审批。审批通过后前端调 `complete_editor_close`：非强制关闭且 `closeBehavior = minimize` 时只隐藏窗口，托盘 Quit / ExitRequested（`force_exit`）直接走 `request_shutdown`；该命令只接受主窗及匹配的在飞 `requestId`，其他窗口/伪造或过期 token 返回错误；`cancel_editor_close` 撤销同一 token。主窗每 3 秒以 `acknowledge_editor_close` 续报审批存活，React 关闭监听卸载立即停心跳。15 秒无心跳由独立原生确认提供退出不保存/继续编辑选择，迟到原生回调不能作用新 token。批准真正退出后先禁用并隐藏全部托管窗口，再执行有界收尾。独立窗口在 `PopoutShell` 里 `onCloseRequested` → `preventDefault` → 审批通过才 `destroy`；审批进行中重复的关闭请求不叠加。
 - **保存完成后的边界**：设置底部“保存全部”成功后只清除脏状态并保持弹窗打开，同时应用 UI 缩放；关闭按钮、取消或遮罩仍单独经过离开审批。保存期间正文 `inert`、点击/输入被拦截且关闭按钮禁用；若弹窗已被外部关闭/重开，或保存后又出现新草稿，迟到的结果不应用未落盘缩放。
-- 备份导入在确认替换后走 `requestEditorLeave()`，导入成功后立即 reload（草稿随新基线丢弃）；更新安装在下载前走 `requestEditorLeave()`。
+- 备份导入先展示预览并支持按分类选择性与合并/替换策略，确认后走 `requestEditorLeave()` 并通过 `enqueueConfigWrite` 落盘，随后热同步 store、规则运行态、基线、语言与 UI 缩放（不再强刷页面）；更新安装在下载前走 `requestEditorLeave()`。
 - 插件不是五类规则页的实体：启停与权限动作立即独立持久化，取消设置仅回滚普通草稿，保留当前插件状态及 revision。备份导入只覆盖同安装身份的授权；导入中同 ID 不同身份清权禁用、未提及的当前插件保留，且不安装代码或迁移 KV。
 - **备份管理页只提供配置导出/导入**：配置模型不包含自动日志备份开关；旧配置中的未知备份字段由 serde 忽略。日志备份需手动复制日志目录（见[日志](logging.md)）。
 

@@ -16763,13 +16763,18 @@
           "level": 1
         },
         {
-          "id": "常用操作",
-          "text": "常用操作",
+          "id": "常用全局操作",
+          "text": "常用全局操作",
           "level": 2
         },
         {
-          "id": "终端搜索",
-          "text": "终端搜索",
+          "id": "终端搜索与标记",
+          "text": "终端搜索与标记",
+          "level": 2
+        },
+        {
+          "id": "标签页分屏与侧边栏",
+          "text": "标签页、分屏与侧边栏",
           "level": 2
         },
         {
@@ -16827,12 +16832,12 @@
         },
         {
           "type": "heading",
-          "id": "常用操作",
+          "id": "常用全局操作",
           "level": 2,
           "children": [
             {
               "type": "text",
-              "text": "常用操作"
+              "text": "常用全局操作"
             }
           ]
         },
@@ -16903,6 +16908,34 @@
               [
                 {
                   "type": "code",
+                  "text": "Ctrl+,"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "打开应用设置"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "F1"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "打开内置帮助中心"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
                   "text": "Ctrl+/"
                 }
               ],
@@ -16940,12 +16973,12 @@
         },
         {
           "type": "heading",
-          "id": "终端搜索",
+          "id": "终端搜索与标记",
           "level": 2,
           "children": [
             {
               "type": "text",
-              "text": "终端搜索"
+              "text": "终端搜索与标记"
             }
           ]
         },
@@ -16989,7 +17022,29 @@
               [
                 {
                   "type": "text",
-                  "text": "打开或关闭当前终端的搜索栏"
+                  "text": "打开或关闭当前 TRX 终端的搜索栏"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+Alt+F"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "在当前 TTY 终端内打开搜索栏（避免与远端 shell 的 "
+                },
+                {
+                  "type": "code",
+                  "text": "Ctrl+F"
+                },
+                {
+                  "type": "text",
+                  "text": " 冲突）"
                 }
               ]
             ],
@@ -17004,6 +17059,28 @@
                 {
                   "type": "text",
                   "text": "打开本窗口多终端全局搜索"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+Shift+M"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "在当前 TRX 终端插入一条 "
+                },
+                {
+                  "type": "code",
+                  "text": "[NOTE]"
+                },
+                {
+                  "type": "text",
+                  "text": " 时间书签标记"
                 }
               ]
             ],
@@ -17048,6 +17125,42 @@
                 {
                   "type": "text",
                   "text": "TRX 输出区：复制选中的文字或整行正文"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+Shift+C"
+                },
+                {
+                  "type": "text",
+                  "text": " / "
+                },
+                {
+                  "type": "code",
+                  "text": "Ctrl+Shift+V"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "TTY 终端：复制选中内容 / 粘贴到终端"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+滚轮"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "缩放终端字号（自动保存）"
                 }
               ]
             ],
@@ -17111,7 +17224,7 @@
               [
                 {
                   "type": "text",
-                  "text": "打开搜索并跳到下一个匹配项"
+                  "text": "打开搜索并跳到下一个匹配项（TRX 与 TTY 均适用）"
                 }
               ]
             ],
@@ -17125,7 +17238,7 @@
               [
                 {
                   "type": "text",
-                  "text": "打开搜索并跳到上一个匹配项"
+                  "text": "打开搜索并跳到上一个匹配项（TRX 与 TTY 均适用）"
                 }
               ]
             ],
@@ -17139,7 +17252,197 @@
               [
                 {
                   "type": "text",
-                  "text": "关闭搜索栏"
+                  "text": "关闭搜索栏或标记输入条"
+                }
+              ]
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "id": "标签页分屏与侧边栏",
+          "level": 2,
+          "children": [
+            {
+              "type": "text",
+              "text": "标签页、分屏与侧边栏"
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "align": [
+            null,
+            null
+          ],
+          "header": [
+            [
+              {
+                "type": "text",
+                "text": "快捷键"
+              }
+            ],
+            [
+              {
+                "type": "text",
+                "text": "作用"
+              }
+            ]
+          ],
+          "rows": [
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+W"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "关闭当前未固定的标签页（不会断开对应串口）"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+Tab"
+                },
+                {
+                  "type": "text",
+                  "text": " / "
+                },
+                {
+                  "type": "code",
+                  "text": "Ctrl+Shift+Tab"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "在当前聚焦窗格内切换下一个 / 上一个标签页"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Ctrl+1"
+                },
+                {
+                  "type": "text",
+                  "text": " ~ "
+                },
+                {
+                  "type": "code",
+                  "text": "Ctrl+9"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "跳转到当前聚焦窗格内的第 1–9 个标签页"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "F6"
+                },
+                {
+                  "type": "text",
+                  "text": " / "
+                },
+                {
+                  "type": "code",
+                  "text": "Shift+F6"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "在多个分屏窗格之间循环切换焦点"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Enter"
+                },
+                {
+                  "type": "text",
+                  "text": "（侧边栏端口列表）"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "打开或聚焦选中的串口标签页"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Space"
+                },
+                {
+                  "type": "text",
+                  "text": "（侧边栏端口列表）"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "连接或断开选中的串口"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Shift+F10"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "打开当前聚焦项的右键菜单"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "type": "code",
+                  "text": "Alt+1"
+                },
+                {
+                  "type": "text",
+                  "text": " ~ "
+                },
+                {
+                  "type": "code",
+                  "text": "Alt+9"
+                },
+                {
+                  "type": "text",
+                  "text": "（独立快捷发送面板）"
+                }
+              ],
+              [
+                {
+                  "type": "text",
+                  "text": "快速发送当前命令集中的第 1–9 条指令"
                 }
               ]
             ]
@@ -17323,8 +17626,8 @@
           ]
         }
       ],
-      "searchText": "键盘快捷键\n快捷键帮助有两种打开方式：点击标题栏的键盘图标，或按 Ctrl+/（macOS 通常使用 Cmd+/）。下面的快捷键在光标没有停在输入框、文本框或下拉框里时生效。\n键盘快捷键帮助\n常用操作\n快捷键 作用\nCtrl+L 清空当前终端的显示内容\nCtrl+K 连接或断开当前标签页对应的端口\nCtrl+B 显示或隐藏左侧串口列表\nCtrl+/ 打开或关闭快捷键帮助\nEsc 关闭当前最上层的搜索栏、弹窗或对话框；有未保存更改提示时等同「继续编辑」\n清空终端只清除当前画面，不会删除已经写入磁盘的日志，也不会断开串口。\n终端搜索\n先点击终端，再使用：\n快捷键 作用\nCtrl+F 打开或关闭当前终端的搜索栏\nCtrl+Shift+F 打开本窗口多终端全局搜索\nCtrl+A / Cmd+A TRX 输出区：全选当前筛选和暂停范围内的记录（含屏幕外）\nCtrl+C / Cmd+C TRX 输出区：复制选中的文字或整行正文\nCtrl+Enter / Ctrl+Shift+Enter 跨行输入模式下跳到下一个 / 上一个匹配项；Enter 用于输入换行\nEnter 跳到下一个匹配项（搜索栏已打开时）\nShift+Enter 跳到上一个匹配项\nF3 打开搜索并跳到下一个匹配项\nShift+F3 打开搜索并跳到上一个匹配项\nEsc 关闭搜索栏\n使用时注意\nWindows / Linux 使用 Ctrl；macOS 使用 Cmd。\n在输入框、文本框、下拉框或其他可编辑区域输入时，全局快捷键不会抢走你的按键。搜索栏里的 Enter、Shift+Enter 和 Esc 仍按搜索功能处理。\n在规则或命令编辑列表中，聚焦拖动排序手柄后，可按空格（或 Enter）开始拖动、用方向键移动、再按空格（或 Enter）放下；按 Esc 取消拖动。\n如果快捷键没有反应，先点击终端或空白区域，把焦点从输入框移开。\n更多终端操作见 终端显示，发送区的回车行为见 数据收发。"
+      "searchText": "键盘快捷键\n快捷键帮助有两种打开方式：点击标题栏的键盘图标，或按 Ctrl+/（macOS 通常使用 Cmd+/）。下面的快捷键在光标没有停在输入框、文本框或下拉框里时生效。\n键盘快捷键帮助\n常用全局操作\n快捷键 作用\nCtrl+L 清空当前终端的显示内容\nCtrl+K 连接或断开当前标签页对应的端口\nCtrl+B 显示或隐藏左侧串口列表\nCtrl+, 打开应用设置\nF1 打开内置帮助中心\nCtrl+/ 打开或关闭快捷键帮助\nEsc 关闭当前最上层的搜索栏、弹窗或对话框；有未保存更改提示时等同「继续编辑」\n清空终端只清除当前画面，不会删除已经写入磁盘的日志，也不会断开串口。\n终端搜索与标记\n先点击终端，再使用：\n快捷键 作用\nCtrl+F 打开或关闭当前 TRX 终端的搜索栏\nCtrl+Alt+F 在当前 TTY 终端内打开搜索栏（避免与远端 shell 的 Ctrl+F 冲突）\nCtrl+Shift+F 打开本窗口多终端全局搜索\nCtrl+Shift+M 在当前 TRX 终端插入一条 [NOTE] 时间书签标记\nCtrl+A / Cmd+A TRX 输出区：全选当前筛选和暂停范围内的记录（含屏幕外）\nCtrl+C / Cmd+C TRX 输出区：复制选中的文字或整行正文\nCtrl+Shift+C / Ctrl+Shift+V TTY 终端：复制选中内容 / 粘贴到终端\nCtrl+滚轮 缩放终端字号（自动保存）\nCtrl+Enter / Ctrl+Shift+Enter 跨行输入模式下跳到下一个 / 上一个匹配项；Enter 用于输入换行\nEnter 跳到下一个匹配项（搜索栏已打开时）\nShift+Enter 跳到上一个匹配项\nF3 打开搜索并跳到下一个匹配项（TRX 与 TTY 均适用）\nShift+F3 打开搜索并跳到上一个匹配项（TRX 与 TTY 均适用）\nEsc 关闭搜索栏或标记输入条\n标签页、分屏与侧边栏\n快捷键 作用\nCtrl+W 关闭当前未固定的标签页（不会断开对应串口）\nCtrl+Tab / Ctrl+Shift+Tab 在当前聚焦窗格内切换下一个 / 上一个标签页\nCtrl+1 ~ Ctrl+9 跳转到当前聚焦窗格内的第 1–9 个标签页\nF6 / Shift+F6 在多个分屏窗格之间循环切换焦点\nEnter（侧边栏端口列表） 打开或聚焦选中的串口标签页\nSpace（侧边栏端口列表） 连接或断开选中的串口\nShift+F10 打开当前聚焦项的右键菜单\nAlt+1 ~ Alt+9（独立快捷发送面板） 快速发送当前命令集中的第 1–9 条指令\n使用时注意\nWindows / Linux 使用 Ctrl；macOS 使用 Cmd。\n在输入框、文本框、下拉框或其他可编辑区域输入时，全局快捷键不会抢走你的按键。搜索栏里的 Enter、Shift+Enter 和 Esc 仍按搜索功能处理。\n在规则或命令编辑列表中，聚焦拖动排序手柄后，可按空格（或 Enter）开始拖动、用方向键移动、再按空格（或 Enter）放下；按 Esc 取消拖动。\n如果快捷键没有反应，先点击终端或空白区域，把焦点从输入框移开。\n更多终端操作见 终端显示，发送区的回车行为见 数据收发。"
     }
   ],
-  "sourceDigest": "b6cd58d63e51e33bc126f6af63f1cdee87edc77f9d3da01609721f7b95b679fe"
+  "sourceDigest": "4e10f8b18e076a55e30216201da7f65b52fbaca83a1380cd61c966187c5525f1"
 }
