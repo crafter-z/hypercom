@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { linePassesFilter, type DirectionFilter } from './lineFilter';
+import { compileLineFilterRegex, linePassesFilter, type DirectionFilter } from './lineFilter';
+import { MAX_SAFE_REGEX_PATTERN_LENGTH } from './safeRegex';
 import type { TerminalLine } from '../types';
 
 const bytes = (s: string): Uint8Array => new TextEncoder().encode(s);
@@ -73,5 +74,72 @@ describe('linePassesFilter', () => {
     const line = makeLine({ direction: 'RX', content: 'x' });
     // 'all' 与 'RX' 放行，'TX' 拒绝
     expect(dirs.map((d) => passes(line, d))).toEqual([true, false, true]);
+  });
+
+  it('supports exclude mode for literal keywords while preserving direction/empty semantics', () => {
+    const rxHeartbeat = makeLine({ direction: 'RX', rawData: bytes('HEARTBEAT 01') });
+    const rxPayload = makeLine({ direction: 'RX', rawData: bytes('DATA OK') });
+    const txHeartbeat = makeLine({ direction: 'TX', content: 'HEARTBEAT' });
+
+    expect(linePassesFilter(rxHeartbeat, 'all', 'heartbeat', 'UTF-8', false, { exclude: true })).toBe(false);
+    expect(linePassesFilter(rxPayload, 'all', 'heartbeat', 'UTF-8', false, { exclude: true })).toBe(true);
+    // Direction still filters before exclude keyword inversion.
+    expect(linePassesFilter(txHeartbeat, 'RX', 'heartbeat', 'UTF-8', false, { exclude: true })).toBe(false);
+    // Empty keyword passes even when exclude is enabled.
+    expect(linePassesFilter(rxHeartbeat, 'all', '   ', 'UTF-8', false, { exclude: true })).toBe(true);
+  });
+
+  it('supports case-insensitive regex mode and precompiled regex', () => {
+    const errLine = makeLine({ rawData: bytes('ERR_42: timeout') });
+    const okLine = makeLine({ rawData: bytes('INFO: ok') });
+
+    expect(linePassesFilter(errLine, 'all', '^err_\\d+', 'UTF-8', false, { isRegex: true })).toBe(true);
+    expect(linePassesFilter(okLine, 'all', '^err_\\d+', 'UTF-8', false, { isRegex: true })).toBe(false);
+
+    const { regex, error } = compileLineFilterRegex('^err_\\d+');
+    expect(error).toBeNull();
+    expect(regex).not.toBeNull();
+    expect(linePassesFilter(errLine, 'all', '^err_\\d+', 'UTF-8', false, { isRegex: true, compiledRegex: regex })).toBe(true);
+    expect(linePassesFilter(errLine, 'all', '^err_\\d+', 'UTF-8', false, { isRegex: true, exclude: true, compiledRegex: regex })).toBe(false);
+    expect(linePassesFilter(okLine, 'all', '^err_\\d+', 'UTF-8', false, { isRegex: true, exclude: true, compiledRegex: regex })).toBe(true);
+  });
+
+  it('resets stateful global compiledRegex between calls', () => {
+    const globalRegex = /err_\d+/gi;
+    const line1 = makeLine({ content: 'ERR_10' });
+    const line2 = makeLine({ content: 'ERR_20' });
+    expect(linePassesFilter(line1, 'all', 'err_\\d+', 'UTF-8', false, { isRegex: true, compiledRegex: globalRegex })).toBe(true);
+    expect(linePassesFilter(line2, 'all', 'err_\\d+', 'UTF-8', false, { isRegex: true, compiledRegex: globalRegex })).toBe(true);
+  });
+
+  it('passes unfiltered when regex is invalid or unsafe (even with exclude)', () => {
+    const line = makeLine({ content: 'anything' });
+    expect(linePassesFilter(line, 'all', '[unclosed', 'UTF-8', false, { isRegex: true })).toBe(true);
+    expect(linePassesFilter(line, 'all', '[unclosed', 'UTF-8', false, { isRegex: true, exclude: true })).toBe(true);
+    expect(linePassesFilter(line, 'all', '(a+)+$', 'UTF-8', false, { isRegex: true, compiledRegex: null })).toBe(true);
+    expect(linePassesFilter(line, 'all', '(a+)+$', 'UTF-8', false, { isRegex: true, exclude: true, compiledRegex: null })).toBe(true);
+  });
+});
+
+describe('compileLineFilterRegex', () => {
+  it('returns null regex and null error for empty or whitespace keyword', () => {
+    expect(compileLineFilterRegex('')).toEqual({ regex: null, error: null });
+    expect(compileLineFilterRegex('   \t ')).toEqual({ regex: null, error: null });
+  });
+
+  it('distinguishes syntax errors from unsafe patterns', () => {
+    expect(compileLineFilterRegex('[unterminated')).toEqual({ regex: null, error: 'invalid' });
+    expect(compileLineFilterRegex('(a+)+$')).toEqual({ regex: null, error: 'unsafe' });
+    expect(compileLineFilterRegex('(a|aa)+$')).toEqual({ regex: null, error: 'unsafe' });
+    expect(compileLineFilterRegex('a'.repeat(MAX_SAFE_REGEX_PATTERN_LENGTH + 1))).toEqual({
+      regex: null,
+      error: 'unsafe',
+    });
+  });
+
+  it('compiles trimmed safe case-insensitive regex', () => {
+    const compiled = compileLineFilterRegex('  ^ok:\\d+$  ');
+    expect(compiled.error).toBeNull();
+    expect(compiled.regex?.test('OK:123')).toBe(true);
   });
 });

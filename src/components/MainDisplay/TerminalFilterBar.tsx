@@ -10,11 +10,12 @@
  */
 import React, { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pause, Play, Pin, Clock, WrapText, Search, X } from 'lucide-react';
+import { Pause, Play, Pin, Clock, WrapText, Search, BookmarkPlus, X } from 'lucide-react';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import { getRxPipeline } from '../../utils/rxPipeline';
 import type { DisplayFormat, Encoding, TerminalState } from '../../types';
 import type { DirectionFilter } from '../../utils/lineFilter';
+import type { SafeRegexError } from '../../utils/safeRegex';
 import { SegmentedControl } from '../shared/SegmentedControl';
 import '../../styles/terminal-filter.css';
 
@@ -47,12 +48,19 @@ interface TerminalFilterBarProps {
   onDirectionChange: (d: DirectionFilter) => void;
   keyword: string;
   onKeywordChange: (k: string) => void;
+  filterRegex?: boolean;
+  onToggleFilterRegex?: () => void;
+  filterExclude?: boolean;
+  onToggleFilterExclude?: () => void;
+  filterRegexError?: SafeRegexError | null;
   matchCount: number;      // visible line count while the keyword filter is active
   showMatchCount: boolean; // true when a complete debounced keyword result is available
   paused: boolean;
   onTogglePause: () => void;
   onOpenSearch?: () => void;
   searchOpen?: boolean;
+  onOpenNoteInput?: () => void;
+  noteInputOpen?: boolean;
   viewPicker?: React.ReactNode;
 }
 
@@ -74,12 +82,19 @@ const TerminalFilterBar: React.FC<TerminalFilterBarProps> = ({
   onDirectionChange,
   keyword,
   onKeywordChange,
+  filterRegex = false,
+  onToggleFilterRegex,
+  filterExclude = false,
+  onToggleFilterExclude,
+  filterRegexError = null,
   matchCount,
   showMatchCount,
   paused,
   onTogglePause,
   onOpenSearch,
   searchOpen = false,
+  onOpenNoteInput,
+  noteInputOpen = false,
   viewPicker,
 }) => {
   const { t } = useTranslation();
@@ -128,12 +143,16 @@ const TerminalFilterBar: React.FC<TerminalFilterBarProps> = ({
         >
           {DIRECTION_OPTIONS.map(d => <option key={d} value={d}>{t(DIRECTION_LABEL_KEYS[d])}</option>)}
         </select>
-        <div className="terminal-filter-keyword-wrap">
+        <div
+          className={`terminal-filter-keyword-wrap${filterRegexError ? ' has-error' : ''}`}
+          title={filterRegexError ? t('terminal.filterRegexInvalid', 'Invalid or unsafe regular expression') : undefined}
+        >
           <input
             type="text"
             className="toolbar-input"
             value={keyword}
             placeholder={t('terminal.filter.keywordPlaceholder')}
+            aria-invalid={filterRegexError ? true : undefined}
             onChange={(e) => onKeywordChange(e.target.value)}
             onKeyDown={handleKeyDown}
           />
@@ -149,6 +168,26 @@ const TerminalFilterBar: React.FC<TerminalFilterBarProps> = ({
             </button>
           )}
         </div>
+        <button
+          type="button"
+          className={`icon-btn terminal-filter-mode-btn${filterRegex ? ' active' : ''}`}
+          onClick={onToggleFilterRegex}
+          aria-pressed={filterRegex}
+          aria-label={t('terminal.filterRegex', 'Regular expression')}
+          title={t('terminal.filterRegex', 'Regular expression')}
+        >
+          .*
+        </button>
+        <button
+          type="button"
+          className={`icon-btn terminal-filter-mode-btn${filterExclude ? ' active' : ''}`}
+          onClick={onToggleFilterExclude}
+          aria-pressed={filterExclude}
+          aria-label={t('terminal.filterExclude', 'Exclude matches')}
+          title={t('terminal.filterExclude', 'Exclude matches')}
+        >
+          !
+        </button>
         {showMatchCount && (
           <span className={`chip terminal-filter-count${matchCount === 0 ? ' no-results' : ''}`}>
             {t('terminal.filter.matchCount', { count: matchCount })}
@@ -172,6 +211,18 @@ const TerminalFilterBar: React.FC<TerminalFilterBarProps> = ({
             aria-pressed={searchOpen}
           >
             <Search size={13} />
+          </button>
+        )}
+        {onOpenNoteInput && (
+          <button
+            type="button"
+            className={`icon-btn terminal-note-trigger${noteInputOpen ? ' active' : ''}`}
+            onClick={onOpenNoteInput}
+            title={t('terminal.note.buttonTooltip', 'Insert bookmark note (Ctrl+Shift+M)')}
+            aria-label={t('terminal.note.buttonLabel', 'Insert note')}
+            aria-pressed={noteInputOpen}
+          >
+            <BookmarkPlus size={13} />
           </button>
         )}
         <button

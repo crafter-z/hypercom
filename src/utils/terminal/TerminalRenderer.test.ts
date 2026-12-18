@@ -923,4 +923,17 @@ describe('TerminalRenderer over-wide lines (issue #15)', () => {
     expect(getComputedStyle(row).overflowX).toBe('visible');
     expect(getComputedStyle(row).overflowY).toBe('visible');
   });
+
+  it('renders NOTE direction with its dedicated --terminal-note-color token', () => {
+    buf.append({
+      timestamp: 1000,
+      direction: 'NOTE',
+      content: '[USER] Checkpoint',
+      isHex: false,
+    });
+    renderer.render(buf, identityView({ followEnabled: false }));
+    const badge = container.querySelector('.terminal-direction') as HTMLElement;
+    expect(badge.textContent).toBe('NOTE');
+    expect(badge.style.color).toContain('--terminal-note-color');
+  });
 });

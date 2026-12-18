@@ -81,6 +81,7 @@
 
   --terminal-tx-color: #dcdcaa;
   --terminal-rx-color: #5eb1ff;
+  --terminal-note-color: #c792ea;
   --terminal-tool-color: #c3e88d;
   --terminal-tool-stderr-color: #f48771;
 
@@ -160,6 +161,7 @@
 
   --terminal-tx-color: #7f5b00;
   --terminal-rx-color: #0066cc;
+  --terminal-note-color: #7b1fa2;
   --terminal-tool-color: #33691e;
   --terminal-tool-stderr-color: #b3261e;
 

@@ -83,6 +83,29 @@ describe('TerminalViewportManager filter', () => {
     small.appendLines([makeLine('f')]); // evicts 'c'
     expect(small.getVisibleCount()).toBe(3);
   });
+
+  it('supports regex and exclude filter modes including incremental append', () => {
+    vm.appendLines([makeLine('ERR_10'), makeLine('INFO_1'), makeLine('err_20')]);
+    vm.setFilter('all', '^err_\\d+$', false, { isRegex: true });
+    expect(vm.getVisibleCount()).toBe(2);
+
+    vm.appendLines([makeLine('ERR_30'), makeLine('DEBUG_1')]);
+    expect(vm.getVisibleCount()).toBe(3);
+
+    vm.setFilter('all', '^err_\\d+$', false, { isRegex: true, exclude: true });
+    expect(vm.getVisibleCount()).toBe(2);
+
+    vm.setFilter('all', 'INFO', false, { exclude: true });
+    expect(vm.getVisibleCount()).toBe(4);
+  });
+
+  it('keeps rows unfiltered when regex is invalid or unsafe', () => {
+    vm.appendLines([makeLine('alpha'), makeLine('beta')]);
+    vm.setFilter('all', '[invalid', false, { isRegex: true });
+    expect(vm.getVisibleCount()).toBe(2);
+    vm.setFilter('all', '(a+)+$', false, { isRegex: true, exclude: true });
+    expect(vm.getVisibleCount()).toBe(2);
+  });
 });
 
 describe('TerminalViewportManager pause', () => {

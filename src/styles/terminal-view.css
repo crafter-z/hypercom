@@ -263,6 +263,12 @@
   opacity: 0.85;
 }
 
+/* NOTE direction: plugin or CSV annotation row */
+.terminal-direction-note {
+  font-style: italic;
+  opacity: 0.9;
+}
+
 .terminal-content {
   /* issue #9：禁止换行——引擎假设「1 行 = rowHeight」（流式布局下 spacer 高度按
      `visIdx × rowHeight` 计算，issue #18），CSS 换行会让行的实际绘制高度超出固定
@@ -545,6 +551,29 @@
 .terminal-search-counter {
   min-width: 36px;
   justify-content: center;
+}
+
+/* ==================== Terminal Note Bar ==================== */
+.terminal-note-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+  box-shadow: var(--edge-top);
+  flex-shrink: 0;
+}
+
+.terminal-note-icon {
+  color: var(--terminal-note-color, #c792ea);
+  flex-shrink: 0;
+}
+
+.terminal-note-input {
+  flex: 1 1 160px;
+  min-width: 100px;
+  max-width: none;
 }
 
 /* ==================== Terminal Row Selection / Match ==================== */

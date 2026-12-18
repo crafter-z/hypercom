@@ -20,15 +20,17 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { readText } from '@tauri-apps/plugin-clipboard-manager';
-import { ArrowLeftRight, Cable, ClipboardPaste, Copy, Trash2 } from 'lucide-react';
-import { useAppStore } from '../../stores/useAppStore';
+import { AlertCircle, ArrowLeftRight, Cable, ChevronDown, ChevronUp, ClipboardPaste, Copy, Search, Trash2, X } from 'lucide-react';
+import { getActivePortId, useAppStore } from '../../stores/useAppStore';
 import { notifyError } from '../../stores/useToastStore';
 import { useSerialConnection } from '../../hooks';
+import { scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
 import { CONFIG_BOUNDS } from '../../utils/bounds';
 import { writeClipboardText } from '../../utils/clipboard';
 import { getRxPipeline } from '../../utils/rxPipeline';
 import { clearTerminal } from '../../utils/terminal/viewportManager';
 import { ttyService } from '../../utils/ttyService';
+import { findTtyMatches, type TtySearchMatch, type TtySearchResult } from '../../utils/ttySearch';
 import { getPortCapabilities } from '../../utils/portCapabilities';
 import { isFlowRunning, useFlowStatus } from '../../utils/flowRuntime';
 import ContextMenu, { type ContextMenuEntry } from '../shared/ContextMenu';
@@ -59,25 +61,60 @@ async function readClipboardText(): Promise<string> {
   }
 }
 
+/** Reveal a TTY search match by selecting it and scrolling into the upper third. */
+function revealTtyMatch(term: Terminal, match: TtySearchMatch): void {
+  if (typeof term.select === 'function') {
+    term.select(match.col, match.row, match.length);
+  }
+  if (typeof term.scrollToLine === 'function') {
+    term.scrollToLine(Math.max(0, match.row - Math.floor(term.rows / 3)));
+  }
+}
+
 const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const terminalFont = useAppStore((s) => s.config.terminalFont);
   const terminalFontSize = useAppStore((s) => s.config.terminalFontSize);
+  const ttyScrollback = useAppStore((s) => s.config.ttyScrollback);
   const backgroundImageEnabled = useAppStore((s) => s.config.backgroundImageEnabled);
   const theme = useAppStore((s) => s.config.theme);
   const portStatus = useAppStore((s) => s.ports.find((p) => p.id === portId)?.status ?? 'disconnected');
+  const isRemote = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).isRemote);
   const canControl = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).canControl);
   const canWrite = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).canWrite);
   const isLoaned = useAppStore((s) => getPortCapabilities(s.ports.find((p) => p.id === portId)).isLoaned);
+  const controlDisabledReason = isLoaned
+    ? t('operationPanel.loanedHint')
+    : isRemote && !canControl
+      ? t('operationPanel.remoteControlHint')
+      : undefined;
+  const writeDisabledReason = isLoaned
+    ? t('operationPanel.loanedHint')
+    : isRemote && !canWrite
+      ? t('operationPanel.remoteObserveHint')
+      : undefined;
   const { toggleConnection } = useSerialConnection();
   const flowStatus = useFlowStatus(portId);
   const flowRunning = isFlowRunning(portId);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuEntry[] } | null>(null);
   const [confirmSwitchTrx, setConfirmSwitchTrx] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchRegex, setSearchRegex] = useState(false);
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchResult, setSearchResult] = useState<TtySearchResult>({
+    matches: [],
+    error: null,
+    truncated: false,
+  });
+  const [searchIndex, setSearchIndex] = useState(-1);
+  const [searchFocusSeq, setSearchFocusSeq] = useState(0);
+  const pendingSearchDirectionRef = useRef<'next' | 'prev' | null>(null);
 
   const copySelection = useCallback((text = termRef.current?.getSelection()) => {
     if (text) void writeClipboardText(text).catch(notifyError);
@@ -128,20 +165,84 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
     ttyService.clear(portId);
   }, [portId]);
 
+  const openOrFocusSearch = useCallback(() => {
+    setSearchOpen(true);
+    setSearchFocusSeq((n) => n + 1);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    if (typeof termRef.current?.focus === 'function') {
+      termRef.current.focus();
+    }
+  }, []);
+
+  const toggleSearch = useCallback(() => {
+    if (searchOpen) closeSearch();
+    else openOrFocusSearch();
+  }, [searchOpen, closeSearch, openOrFocusSearch]);
+
+  const stepMatch = useCallback((delta: 1 | -1) => {
+    const term = termRef.current;
+    const buffer = term?.buffer?.active;
+    if (!term || !buffer || !searchQuery) return;
+    let matches = searchResult.matches;
+    let currentIdx = searchIndex;
+    if (matches.length === 0 && !searchResult.error) {
+      const refreshed = findTtyMatches(buffer, searchQuery, {
+        isRegex: searchRegex,
+        caseSensitive: searchCaseSensitive,
+      });
+      setSearchResult(refreshed);
+      matches = refreshed.matches;
+      currentIdx = -1;
+    }
+    if (matches.length === 0) {
+      setSearchIndex(-1);
+      return;
+    }
+    const nextIdx = currentIdx < 0
+      ? (delta > 0 ? 0 : matches.length - 1)
+      : (currentIdx + delta + matches.length) % matches.length;
+    setSearchIndex(nextIdx);
+    revealTtyMatch(term, matches[nextIdx]);
+  }, [searchQuery, searchRegex, searchCaseSensitive, searchResult, searchIndex]);
+
+  const nextMatch = useCallback(() => stepMatch(1), [stepMatch]);
+  const prevMatch = useCallback(() => stepMatch(-1), [stepMatch]);
+
+  const navigateF3 = useCallback((reverse: boolean) => {
+    if (!searchOpen) {
+      if (!searchQuery) {
+        openOrFocusSearch();
+        return;
+      }
+      pendingSearchDirectionRef.current = reverse ? 'prev' : 'next';
+      openOrFocusSearch();
+      return;
+    }
+    if (reverse) prevMatch();
+    else nextMatch();
+  }, [searchOpen, searchQuery, openOrFocusSearch, prevMatch, nextMatch]);
+
   const pasteRef = useRef(handlePaste);
   pasteRef.current = handlePaste;
+  const openSearchRef = useRef(openOrFocusSearch);
+  openSearchRef.current = openOrFocusSearch;
+  const navigateF3Ref = useRef(navigateF3);
+  navigateF3Ref.current = navigateF3;
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    // 挂载一次性用当前配置创建 Terminal。字体/字号**不入依赖**——变更走下方
-    // options 活更新；若把字体字段放进 deps，effect 重跑 → cleanup dispose →
-    // 整个终端缓冲被清空（修复 issue #11 的字体切换丢会话缺陷）。
+    // 挂载一次性用当前配置创建 Terminal。字体/字号/回滚行数**不入依赖**——
+    // 变更走下方 options 活更新；若把配置字段放进 deps，effect 重跑 → cleanup
+    // dispose → 整个终端缓冲被清空（修复 issue #11 的字体切换丢会话缺陷）。
     const initialConnected = useAppStore.getState().ports.find((p) => p.id === portId)?.status === 'connected';
     const term = new Terminal({
       fontFamily: terminalFont || 'monospace',
       fontSize: terminalFontSize,
-      scrollback: 5000,
+      scrollback: ttyScrollback,
       cursorBlink: initialConnected,
       theme: {
         background: cssVar('--bg-primary', '#191a1e'),
@@ -156,11 +257,26 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
     term.loadAddon(fitAddon);
     fitRef.current = fitAddon;
 
+    // Ctrl/Cmd+Alt+F opens TTY search and F3/Shift+F3 navigates matches (leaving
+    // plain Ctrl+F untouched for bash/readline forward-char).
     // Ctrl+Shift+C copies selection, Ctrl+Shift+V pastes clipboard (keeping Ctrl+C as SIGINT).
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') return true;
-      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey) {
-        const key = event.key.toLowerCase();
+      const ctrl = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (ctrl && event.altKey && !event.shiftKey && key === 'f') {
+        event.preventDefault();
+        event.stopPropagation();
+        openSearchRef.current();
+        return false;
+      }
+      if (event.key === 'F3' && !ctrl && !event.altKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        navigateF3Ref.current(event.shiftKey);
+        return false;
+      }
+      if (ctrl && event.shiftKey && !event.altKey) {
         if (key === 'c') {
           const selected = term.getSelection();
           if (selected) {
@@ -289,6 +405,62 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
     }
   }, [terminalFont, terminalFontSize]);
 
+  // 回滚行数变更 → 活更新 xterm scrollback（不重建 Terminal）。
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.scrollback = ttyScrollback;
+  }, [ttyScrollback]);
+
+  // 全局快捷键委托打开 TTY 搜索（仅命中当前活动且可见的端口）。
+  useEffect(() => {
+    const onOpenTtySearch = () => {
+      if (!hidden && getActivePortId(useAppStore.getState()) === portId) {
+        openOrFocusSearch();
+      }
+    };
+    window.addEventListener('hypercom:open-tty-search', onOpenTtySearch);
+    return () => window.removeEventListener('hypercom:open-tty-search', onOpenTtySearch);
+  }, [portId, hidden, openOrFocusSearch]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    searchInputRef.current?.focus();
+    searchInputRef.current?.select();
+  }, [searchOpen, searchFocusSeq]);
+
+  useEffect(() => {
+    if (!searchOpen || !searchQuery) {
+      pendingSearchDirectionRef.current = null;
+      setSearchResult({ matches: [], error: null, truncated: false });
+      setSearchIndex(-1);
+      return;
+    }
+    const term = termRef.current;
+    const buffer = term?.buffer?.active;
+    if (!term || !buffer) {
+      pendingSearchDirectionRef.current = null;
+      setSearchResult({ matches: [], error: null, truncated: false });
+      setSearchIndex(-1);
+      return;
+    }
+    const result = findTtyMatches(buffer, searchQuery, {
+      isRegex: searchRegex,
+      caseSensitive: searchCaseSensitive,
+    });
+    setSearchResult(result);
+    if (result.matches.length > 0) {
+      const direction = pendingSearchDirectionRef.current;
+      pendingSearchDirectionRef.current = null;
+      const initialIdx = direction === 'prev' ? result.matches.length - 1 : 0;
+      setSearchIndex(initialIdx);
+      revealTtyMatch(term, result.matches[initialIdx]);
+    } else {
+      pendingSearchDirectionRef.current = null;
+      setSearchIndex(-1);
+    }
+  }, [searchOpen, searchQuery, searchRegex, searchCaseSensitive]);
+
   // 断开串口时抑制闪烁光标，避免误导用户以为仍可输入。
   useEffect(() => {
     const term = termRef.current;
@@ -355,7 +527,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
     const next = Math.max(CONFIG_BOUNDS.terminalFontSize[0], Math.min(CONFIG_BOUNDS.terminalFontSize[1], current + delta));
     if (next !== current) {
       document.documentElement.style.setProperty('--font-size-terminal', `${next}px`);
-      store.setConfig({ terminalFontSize: next });
+      scheduleQuickPreferenceSave({ terminalFontSize: next });
     }
   }, []);
 
@@ -379,8 +551,37 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
     setContextMenu({ x: e.clientX, y: e.clientY, items });
   }, [t, copySelection, handlePaste, handleClear, flowRunning, portStatus, canWrite, isLoaned]);
 
+  const handleRootKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      e.stopPropagation();
+      openOrFocusSearch();
+      return;
+    }
+    if (e.key === 'F3' && !ctrl && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      navigateF3(e.shiftKey);
+      return;
+    }
+    if (
+      e.key === 'Escape' &&
+      searchOpen &&
+      !(e.target instanceof Element && e.target.closest('.xterm-helper-textarea'))
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearch();
+    }
+  }, [openOrFocusSearch, navigateF3, searchOpen, closeSearch]);
+
+  const matchCount = searchResult.matches.length;
+  const hasSearchError = searchResult.error === 'invalid' || searchResult.error === 'unsafe';
+
   return (
-    <div ref={rootRef} className={`tty-view${hidden ? ' tty-view-hidden' : ''}`}>
+    <div ref={rootRef} className={`tty-view${hidden ? ' tty-view-hidden' : ''}`} onKeyDown={handleRootKeyDown}>
       <div className="tty-titlebar">
         <span className="tty-titlebar-label eyebrow">{t('tty.title')}</span>
         <span className="tty-titlebar-port">{portId}</span>
@@ -392,6 +593,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
           type="button"
           className={`btn btn-sm tty-connect-btn${portStatus === 'connected' ? '' : ' btn-primary'}`}
           disabled={portStatus === 'connecting' || !canControl || isLoaned}
+          title={controlDisabledReason}
           onClick={() => { void toggleConnection(portId); }}
         >
           {portStatus === 'connected'
@@ -401,6 +603,16 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
               : t('sendSection.connectBtn.open')}
         </button>
         <div className="tty-titlebar-actions">
+          <button
+            type="button"
+            className={`icon-btn tty-search-trigger${searchOpen ? ' active' : ''}`}
+            title={t('tty.action.search', 'Search terminal (Ctrl+Alt+F)')}
+            aria-label={t('tty.action.search', 'Search terminal (Ctrl+Alt+F)')}
+            aria-pressed={searchOpen}
+            onClick={toggleSearch}
+          >
+            <Search size={13} />
+          </button>
           <button
             type="button"
             className="icon-btn"
@@ -414,7 +626,7 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
             type="button"
             className="icon-btn"
             disabled={flowRunning || portStatus !== 'connected' || !canWrite || isLoaned}
-            title={t('tty.action.paste')}
+            title={writeDisabledReason ?? t('tty.action.paste')}
             aria-label={t('contextMenu.paste')}
             onClick={() => { void handlePaste(); }}
           >
@@ -440,6 +652,104 @@ const TtyView: React.FC<TtyViewProps> = ({ portId, hidden }) => {
           </button>
         </div>
       </div>
+      {searchOpen && (
+        <div className="tty-search-container">
+          <div className="tty-search-bar" role="search">
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="toolbar-input tty-search-input"
+              value={searchQuery}
+              placeholder={t('terminal.search.placeholder')}
+              aria-label={t('terminal.search.placeholder')}
+              aria-invalid={hasSearchError || undefined}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeSearch();
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.shiftKey) prevMatch();
+                  else nextMatch();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className={`icon-btn tty-search-mode-btn${searchRegex ? ' active' : ''}`}
+              aria-pressed={searchRegex}
+              aria-label={t('terminal.search.mode.regex')}
+              title={t('terminal.search.mode.regex')}
+              onClick={() => setSearchRegex((v) => !v)}
+            >
+              .*
+            </button>
+            <button
+              type="button"
+              className={`icon-btn tty-search-mode-btn${searchCaseSensitive ? ' active' : ''}`}
+              aria-pressed={searchCaseSensitive}
+              aria-label={t(searchCaseSensitive ? 'terminal.search.caseSensitiveActive' : 'terminal.search.caseSensitive')}
+              title={t(searchCaseSensitive ? 'terminal.search.caseSensitiveActive' : 'terminal.search.caseSensitive')}
+              onClick={() => setSearchCaseSensitive((v) => !v)}
+            >
+              Aa
+            </button>
+            <span
+              className={`chip tty-search-counter${searchQuery && !hasSearchError && matchCount === 0 ? ' no-results' : ''}`}
+              title={searchResult.truncated ? t('terminal.search.truncated') : undefined}
+            >
+              {matchCount > 0
+                ? `${searchIndex + 1} / ${matchCount}${searchResult.truncated ? '+' : ''}`
+                : '0 / 0'}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={matchCount === 0}
+              aria-label={t('terminal.search.previous')}
+              title={t('terminal.search.previous')}
+              onClick={prevMatch}
+            >
+              <ChevronUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={matchCount === 0}
+              aria-label={t('terminal.search.next')}
+              title={t('terminal.search.next')}
+              onClick={nextMatch}
+            >
+              <ChevronDown size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t('terminal.search.close')}
+              title={t('terminal.search.close')}
+              onClick={closeSearch}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          {(hasSearchError || searchResult.truncated) && (
+            <div className={`tty-search-feedback${hasSearchError ? ' has-error' : ''}`} role="status" aria-live="polite">
+              {hasSearchError ? (
+                <span className="tty-search-error">
+                  <AlertCircle size={13} aria-hidden="true" />
+                  {t('terminal.search.error.invalidRegex', 'Invalid regular expression or rejected by the safety policy.')}
+                </span>
+              ) : (
+                <span className="tty-search-warning">{t('terminal.search.truncated')}</span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {portStatus !== 'connected' && (
         <div className="tty-disconnected-hint" role="status" aria-live="polite">
           <Cable size={13} aria-hidden="true" />

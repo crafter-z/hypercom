@@ -16,9 +16,29 @@
 import type { TerminalLine } from '../types';
 import { getLineText } from './lineText';
 import { isLikelyAsciiNoise } from './asciiNoise';
+import { compileSafeRegex, tryCreateSafeRegex, type SafeRegexError } from './safeRegex';
 
 /** Direction filter: 'all' shows everything, 'TX'/'RX' only that direction. */
 export type DirectionFilter = 'all' | 'TX' | 'RX';
+
+export interface LineFilterOptions {
+  isRegex?: boolean;
+  exclude?: boolean;
+  compiledRegex?: RegExp | null;
+}
+
+/**
+ * Pre-compile a user-entered filter keyword as a case-insensitive safe regex.
+ * Empty/whitespace keywords return `{ regex: null, error: null }`.
+ */
+export function compileLineFilterRegex(keyword: string): {
+  regex: RegExp | null;
+  error: SafeRegexError | null;
+} {
+  const pattern = keyword.trim();
+  if (!pattern) return { regex: null, error: null };
+  return compileSafeRegex(pattern, 'i');
+}
 
 /**
  * Direction + keyword line predicate (encoding-aware lazy decode). Shared by
@@ -30,12 +50,24 @@ export function linePassesFilter(
   keyword: string,
   encoding: string,
   hideAsciiNoise = false,
+  options?: LineFilterOptions,
 ): boolean {
   if (direction !== 'all' && line.direction !== direction) return false;
   // Display-only: inspect original RX bytes, never mutate content/rawData or
   // gate upstream observers. Text-only replay rows without bytes stay visible.
   if (hideAsciiNoise && line.direction === 'RX' && line.rawData && isLikelyAsciiNoise(line.rawData)) return false;
-  const kw = keyword.trim().toLowerCase();
+  const kw = keyword.trim();
   if (!kw) return true;
-  return getLineText(line, encoding).toLowerCase().includes(kw);
+  const text = getLineText(line, encoding);
+  let matched: boolean;
+  if (options?.isRegex) {
+    const regex = options.compiledRegex !== undefined ? options.compiledRegex : tryCreateSafeRegex(kw, 'i');
+    // Pass unfiltered while invalid/unsafe so the user sees the error state without losing the view.
+    if (!regex) return true;
+    if (regex.global || regex.sticky) regex.lastIndex = 0;
+    matched = regex.test(text);
+  } else {
+    matched = text.toLowerCase().includes(kw.toLowerCase());
+  }
+  return options?.exclude ? !matched : matched;
 }

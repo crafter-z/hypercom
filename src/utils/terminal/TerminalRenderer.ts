@@ -872,7 +872,11 @@ export class TerminalRenderer {
         : '';
 
     const dirColor = this.directionColor(line.direction, line.toolStream);
-    const dirClass = line.direction === 'TOOL' ? ' terminal-direction-tool' : '';
+    const dirClass = line.direction === 'TOOL'
+      ? ' terminal-direction-tool'
+      : line.direction === 'NOTE'
+        ? ' terminal-direction-note'
+        : '';
     const dirHtml = `<span class="terminal-direction${dirClass}" style="color:${dirColor}">${line.direction}</span>`;
     // 行高固定（rowHeight）而内容 span 在 .terminal-content 的 white-space: pre
     // 下不被容器宽度换行——内嵌 \n 的第二视觉行被裁剪在固定行盒内（横向不裁：
@@ -894,6 +898,7 @@ export class TerminalRenderer {
 
   private directionColor(dir: string, stream?: string): string {
     if (dir === 'TX') return 'var(--terminal-tx-color)';
+    if (dir === 'NOTE') return 'var(--terminal-note-color, #c792ea)';
     if (dir === 'TOOL') {
       return stream === 'stderr'
         ? 'var(--terminal-tool-stderr-color, #f48771)'

@@ -120,4 +120,64 @@ describe('global shortcuts yield to modal owners', () => {
     key(document.body, 'F6', false);
     expect(useAppStore.getState().focusedPaneId).not.toBe(afterSplitPane);
   });
+
+  it('dispatches hypercom:open-terminal-note on Ctrl+Shift+M only for serial TRX tabs', () => {
+    const onNote = vi.fn();
+    window.addEventListener('hypercom:open-terminal-note', onNote);
+    try {
+      useAppStore.setState({
+        ports: [{ id: 'COM1', name: 'COM1', status: 'connected', type: 'real', isHidden: false, mode: 'trx' }],
+      });
+      key(document.body, 'M', true, { shiftKey: true });
+      expect(onNote).toHaveBeenCalledTimes(1);
+
+      useAppStore.getState().setPortMode('COM1', 'tty');
+      key(document.body, 'M', true, { shiftKey: true });
+      expect(onNote).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('hypercom:open-terminal-note', onNote);
+    }
+  });
+
+  it('dispatches hypercom:open-tty-search for Ctrl+Alt+F globally and Ctrl+F outside xterm on serial TTY tabs', () => {
+    const onTtySearch = vi.fn();
+    const onTerminalSearch = vi.fn();
+    window.addEventListener('hypercom:open-tty-search', onTtySearch);
+    window.addEventListener('hypercom:open-terminal-search', onTerminalSearch);
+    try {
+      useAppStore.setState({
+        ports: [{ id: 'COM1', name: 'COM1', status: 'connected', type: 'real', isHidden: false, mode: 'tty' }],
+      });
+
+      // Ctrl+F outside form fields dispatches hypercom:open-tty-search for active TTY tab
+      key(document.body, 'f');
+      expect(onTtySearch).toHaveBeenCalledTimes(1);
+      expect(onTerminalSearch).not.toHaveBeenCalled();
+
+      // Ctrl+F inside xterm helper textarea must NOT intercept bash/readline Ctrl+F
+      const xtermTextarea = document.createElement('textarea');
+      xtermTextarea.className = 'xterm-helper-textarea';
+      document.body.append(xtermTextarea);
+      xtermTextarea.focus();
+      key(xtermTextarea, 'f');
+      expect(onTtySearch).toHaveBeenCalledTimes(1);
+
+      // Ctrl+Alt+F dispatches hypercom:open-tty-search globally even inside form fields
+      const input = document.createElement('input');
+      document.body.append(input);
+      input.focus();
+      key(input, 'f', true, { altKey: true });
+      expect(onTtySearch).toHaveBeenCalledTimes(2);
+
+      // Switch back to TRX: Ctrl+Alt+F does not dispatch TTY search; Ctrl+F dispatches terminal search
+      useAppStore.getState().setPortMode('COM1', 'trx');
+      key(document.body, 'f', true, { altKey: true });
+      expect(onTtySearch).toHaveBeenCalledTimes(2);
+      key(document.body, 'f');
+      expect(onTerminalSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('hypercom:open-tty-search', onTtySearch);
+      window.removeEventListener('hypercom:open-terminal-search', onTerminalSearch);
+    }
+  });
 });

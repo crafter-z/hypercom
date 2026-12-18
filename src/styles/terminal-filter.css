@@ -49,6 +49,23 @@
   padding-right: 22px;
 }
 
+.terminal-filter-bar .terminal-filter-keyword-wrap.has-error > .toolbar-input {
+  border-color: var(--text-error);
+}
+
+.terminal-filter-bar .terminal-filter-keyword-wrap.has-error > .toolbar-input:focus {
+  border-color: var(--text-error);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text-error) 22%, transparent);
+}
+
+.terminal-filter-bar .terminal-filter-mode-btn {
+  font-family: var(--font-terminal);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  min-width: 24px;
+  padding: 0 4px;
+}
+
 .terminal-filter-bar .terminal-filter-keyword-clear {
   position: absolute;
   right: 3px;

@@ -22,12 +22,13 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowUpToLine, ArrowDownToLine, Cable, Globe, Lock, RotateCcw } from 'lucide-react';
+import { ArrowUpToLine, ArrowDownToLine, BookmarkPlus, Cable, Globe, Lock, RotateCcw, X } from 'lucide-react';
 import { useAppStore } from '../../stores/useAppStore';
 import { useRuleStore } from '../../stores/useRuleStore';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import { useSerialConnection } from '../../hooks';
-import { controlService } from '../../services/tauri';
+import { scheduleQuickPreferenceSave } from '../../hooks/useConfigPersistence';
+import { controlService, serialService } from '../../services/tauri';
 import { isRemotePortId } from '../../utils/portCapabilities';
 import '../../styles/terminal-empty.css';
 import { getViewportManager, type TerminalViewportManager } from '../../utils/terminal/viewportManager';
@@ -218,10 +219,11 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
   // Direction/keyword filter + pause (UI-local state, manager-backed).
   const {
     directionFilter, setDirectionFilter, keywordInput, setKeywordInput,
-    debouncedKeyword, paused, togglePause,
+    debouncedKeyword, filterRegex, toggleFilterRegex, filterExclude,
+    toggleFilterExclude, filterRegexError, paused, togglePause,
   } = useTerminalDisplay({ vm, hideAsciiNoise: effectiveHideAsciiNoise });
 
-  const localViewKey = JSON.stringify([directionFilter, debouncedKeyword, paused, encoding, displayFormat, effectiveHideAsciiNoise]);
+  const localViewKey = JSON.stringify([directionFilter, debouncedKeyword, filterRegex, filterExclude, paused, encoding, displayFormat, effectiveHideAsciiNoise]);
   const previousLocalViewKey = useRef(localViewKey);
   useEffect(() => {
     const changed = previousLocalViewKey.current !== localViewKey;
@@ -271,6 +273,47 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
     else openSearch();
   }, [searchOpen, openSearch]);
 
+  const canInsertNote = Boolean(portId && !vm.readonlySource);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteText, setNoteText] = useState('');
+  const [noteSubmitting, setNoteSubmitting] = useState(false);
+  const noteInputRef = useRef<HTMLInputElement>(null);
+
+  const openNoteInput = useCallback(() => {
+    if (!canInsertNote) return;
+    setNoteOpen(true);
+    window.setTimeout(() => {
+      noteInputRef.current?.focus();
+      noteInputRef.current?.select();
+    }, 0);
+  }, [canInsertNote]);
+
+  const closeNoteInput = useCallback(() => {
+    setNoteOpen(false);
+    containerRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const toggleNoteInput = useCallback(() => {
+    if (noteOpen) closeNoteInput();
+    else openNoteInput();
+  }, [noteOpen, closeNoteInput, openNoteInput]);
+
+  const handleSubmitNote = useCallback(async () => {
+    const trimmed = noteText.trim();
+    if (!portId || !trimmed || noteSubmitting) return;
+    setNoteSubmitting(true);
+    try {
+      await serialService.insertSerialNote(portId, trimmed, 'USER');
+      setNoteText('');
+      setNoteOpen(false);
+      containerRef.current?.focus({ preventScroll: true });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setNoteSubmitting(false);
+    }
+  }, [noteText, portId, noteSubmitting]);
+
   useEffect(() => {
     if (!tabId) return;
     const onOpenTerminalSearch = () => {
@@ -281,6 +324,17 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
     window.addEventListener('hypercom:open-terminal-search', onOpenTerminalSearch);
     return () => window.removeEventListener('hypercom:open-terminal-search', onOpenTerminalSearch);
   }, [tabId, openOrFocusSearch]);
+
+  useEffect(() => {
+    if (!tabId || !canInsertNote) return;
+    const onOpenTerminalNote = () => {
+      if (tabId === useAppStore.getState().activeTabId) {
+        openNoteInput();
+      }
+    };
+    window.addEventListener('hypercom:open-terminal-note', onOpenTerminalNote);
+    return () => window.removeEventListener('hypercom:open-terminal-note', onOpenTerminalNote);
+  }, [tabId, canInsertNote, openNoteInput]);
 
   // Track the highest sequence number seen while pinned/at bottom so we can
   // surface a compact "+N" unread badge on the bottom-jump button when detached.
@@ -296,7 +350,7 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
 
   const searchableRawView = useAppStore(state => {
     const tab = state.tabs.find(item => item.id === tabId);
-    return !tab || tab.kind === 'replay' || (tab.kind === 'serial' && !tab.poppedOut && !getTabViewPreference(tab));
+    return !tab || tab.kind === 'replay' || (tab.kind === 'serial' && !getTabViewPreference(tab));
   });
   useEffect(() => {
     if (!searchableRawView) return;
@@ -421,7 +475,7 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
       );
       if (next !== current) {
         document.documentElement.style.setProperty('--font-size-terminal', `${next}px`);
-        store.setConfig({ terminalFontSize: next });
+        scheduleQuickPreferenceSave({ terminalFontSize: next });
       }
     },
     [beginGesture],
@@ -727,12 +781,19 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
         onDirectionChange={setDirectionFilter}
         keyword={keywordInput}
         onKeywordChange={setKeywordInput}
+        filterRegex={filterRegex}
+        onToggleFilterRegex={toggleFilterRegex}
+        filterExclude={filterExclude}
+        onToggleFilterExclude={toggleFilterExclude}
+        filterRegexError={filterRegexError}
         matchCount={matchCount}
-        showMatchCount={debouncedKeyword.trim().length > 0 && !vm.isLoading}
+        showMatchCount={debouncedKeyword.trim().length > 0 && !filterRegexError && !vm.isLoading}
         paused={paused}
         onTogglePause={togglePause}
         onOpenSearch={openOrFocusSearch}
         searchOpen={searchOpen}
+        onOpenNoteInput={canInsertNote ? toggleNoteInput : undefined}
+        noteInputOpen={noteOpen}
         viewPicker={(() => {
           const tab = useAppStore.getState().tabs.find(item => item.kind === 'serial' && item.portId === portId);
           const preference = tab ? getTabViewPreference(tab) : null;
@@ -778,6 +839,50 @@ const TerminalView: React.FC<TerminalViewProps> = ({ portId, tabId, sourceId, ma
           onCancel={cancelSearch}
           focusSignal={searchFocusSeq}
         />
+      )}
+      {noteOpen && canInsertNote && (
+        <div className="terminal-note-bar" role="region" aria-label={t('terminal.note.buttonLabel', 'Insert note')}>
+          <BookmarkPlus size={13} className="terminal-note-icon" aria-hidden="true" />
+          <input
+            ref={noteInputRef}
+            type="text"
+            className="toolbar-input terminal-note-input"
+            value={noteText}
+            disabled={noteSubmitting}
+            placeholder={t('terminal.note.placeholder', 'Add [NOTE] bookmark...')}
+            aria-label={t('terminal.note.placeholder', 'Add [NOTE] bookmark...')}
+            onChange={(e) => setNoteText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                void handleSubmitNote();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeNoteInput();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={!noteText.trim() || noteSubmitting}
+            onClick={() => void handleSubmitNote()}
+          >
+            {t('terminal.note.insert', 'Add')}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('terminal.note.cancel', 'Cancel')}
+            aria-label={t('terminal.note.cancel', 'Cancel')}
+            onClick={closeNoteInput}
+          >
+            <X size={14} />
+          </button>
+        </div>
       )}
       {paused && (
         <div className="terminal-status-banner terminal-pause-banner" role="status" aria-live="polite">

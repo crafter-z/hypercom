@@ -152,3 +152,27 @@ export function tryCreateSafeRegex(pattern: string, flags?: string): RegExp | nu
     return null;
   }
 }
+
+export type SafeRegexError = 'invalid' | 'unsafe';
+
+/**
+ * Compile a user-authored regex with the ReDoS guard and classify failures as
+ * `'invalid'` (syntax error) or `'unsafe'` (exceeds length/complexity policy).
+ */
+export function compileSafeRegex(
+  pattern: string,
+  flags?: string,
+): { regex: RegExp | null; error: SafeRegexError | null } {
+  if (typeof pattern !== 'string' || pattern.length > MAX_SAFE_REGEX_PATTERN_LENGTH) {
+    return { regex: null, error: 'unsafe' };
+  }
+  const regex = tryCreateSafeRegex(pattern, flags);
+  if (regex) return { regex, error: null };
+  try {
+    // Only test syntax when pattern length is bounded; never retain or run it.
+    new RegExp(pattern, flags);
+    return { regex: null, error: 'unsafe' };
+  } catch {
+    return { regex: null, error: 'invalid' };
+  }
+}

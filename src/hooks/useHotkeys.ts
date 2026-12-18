@@ -32,6 +32,14 @@ function isFormField(el: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 }
 
+function isActiveSerialTtyTab(): boolean {
+  const state = useAppStore.getState();
+  const tab = state.tabs.find((item) => item.id === state.activeTabId);
+  if (!tab || tab.kind !== 'serial' || !isRawSerialDisplay(tab)) return false;
+  const port = state.ports.find((p) => p.id === tab.portId);
+  return port?.mode === 'tty';
+}
+
 function getFocusedPaneVisibleTabIds(): string[] {
   const state = useAppStore.getState();
   const leaf = findLeafById(state.paneTree, state.focusedPaneId) ?? collectLeaves(state.paneTree)[0];
@@ -96,6 +104,13 @@ export function useHotkeys(): void {
         useSystemStore.getState().toggleConfigModal(true);
         return;
       }
+      if (ctrl && e.altKey && !e.shiftKey && lowerKey === 'f') {
+        if (isActiveSerialTtyTab()) {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('hypercom:open-tty-search'));
+          return;
+        }
+      }
 
       // F6 cycles focus across split panes.
       if (e.key === 'F6' && !ctrl && !e.altKey) {
@@ -132,9 +147,23 @@ export function useHotkeys(): void {
         const portId = getActivePortId(useAppStore.getState());
         if (portId) void toggleRef.current(portId);
       } else if (singleMod && lowerKey === 'f') {
-        // Delegate to TerminalView when focus is outside the terminal container.
-        e.preventDefault();
-        window.dispatchEvent(new CustomEvent('hypercom:open-terminal-search'));
+        if (isActiveSerialTtyTab()) {
+          if (e.target instanceof Element && e.target.closest('.xterm-helper-textarea')) return;
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('hypercom:open-tty-search'));
+        } else {
+          // Delegate to TerminalView when focus is outside the terminal container.
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('hypercom:open-terminal-search'));
+        }
+      } else if (ctrl && e.shiftKey && !e.altKey && lowerKey === 'm') {
+        const state = useAppStore.getState();
+        const tab = state.tabs.find((item) => item.id === state.activeTabId);
+        const port = tab?.kind === 'serial' ? state.ports.find((p) => p.id === tab.portId) : undefined;
+        if (tab?.kind === 'serial' && isRawSerialDisplay(tab) && (port?.mode ?? 'trx') === 'trx') {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('hypercom:open-terminal-note'));
+        }
       } else if (singleMod && lowerKey === 'w') {
         e.preventDefault();
         const state = useAppStore.getState();

@@ -7,6 +7,7 @@ import Modal from './Modal';
 interface ShortcutRow {
   keys: string;
   actionKey: string;
+  fallback?: string;
   /** Keep Control key literal on macOS (e.g. Ctrl+Tab). */
   preserveCtrlOnMac?: boolean;
 }
@@ -37,6 +38,8 @@ const SHORTCUT_CATEGORIES: ShortcutCategory[] = [
       { keys: 'Ctrl+K', actionKey: 'hotkeys.toggleConnect' },
       { keys: 'Ctrl+L', actionKey: 'hotkeys.clearTerminal' },
       { keys: 'Ctrl+F', actionKey: 'hotkeys.focusSearch' },
+      { keys: 'Ctrl+Alt+F', actionKey: 'hotkeys.ttySearch', fallback: 'Search inside TTY terminal' },
+      { keys: 'Ctrl+Shift+M', actionKey: 'hotkeys.insertNote', fallback: 'Insert terminal note' },
       { keys: 'F3 / Shift+F3', actionKey: 'hotkeys.findNextPrev' },
     ],
   },
@@ -69,9 +72,9 @@ function isMacPlatform(): boolean {
 function formatShortcut(keys: string, isMac: boolean, preserveCtrlOnMac?: boolean): string {
   if (!isMac) return keys;
   if (preserveCtrlOnMac) {
-    return keys.replace(/Ctrl\+/g, '⌃').replace(/Shift\+/g, '⇧');
+    return keys.replace(/Ctrl\+/g, '⌃').replace(/Shift\+/g, '⇧').replace(/Alt\+/g, '⌥');
   }
-  return keys.replace(/Ctrl\+/g, '⌘').replace(/Shift\+/g, '⇧');
+  return keys.replace(/Ctrl\+/g, '⌘').replace(/Shift\+/g, '⇧').replace(/Alt\+/g, '⌥');
 }
 
 const kbdStyle: React.CSSProperties = {
@@ -153,7 +156,7 @@ const HotkeyHelpDialog: React.FC = () => {
                       <kbd style={kbdStyle}>{formatShortcut(row.keys, isMac, row.preserveCtrlOnMac)}</kbd>
                     </td>
                     <td style={{ padding: '6px 8px', borderBottom: '1px solid var(--border-color)', color: 'var(--text-primary)' }}>
-                      {t(row.actionKey)}
+                      {row.fallback ? t(row.actionKey, row.fallback) : t(row.actionKey)}
                     </td>
                   </tr>
                 ))}

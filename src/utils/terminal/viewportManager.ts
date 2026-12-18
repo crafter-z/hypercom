@@ -23,7 +23,7 @@
 import type { DisplayFormat, Encoding, TerminalLine } from '../../types';
 import { useAppStore } from '../../stores/useAppStore';
 import { useTerminalStore } from '../../stores/useTerminalStore';
-import { linePassesFilter, type DirectionFilter } from '../lineFilter';
+import { compileLineFilterRegex, linePassesFilter, type DirectionFilter, type LineFilterOptions } from '../lineFilter';
 import { shouldFollow } from '../followLogic';
 import { getSearchableText } from '../terminalSearch';
 import { bytesToSpacedHex } from '../hexFormat';
@@ -116,6 +116,9 @@ export class TerminalViewportManager {
   private filterDirection: DirectionFilter = 'all';
   private filterKeyword = '';
   private filterHideAsciiNoise = false;
+  private filterRegex = false;
+  private filterExclude = false;
+  private compiledFilterRegex: RegExp | null = null;
   private filtered: SortedList = { seqs: [], offset: 0 };
   private filterActive = false;
 
@@ -151,11 +154,20 @@ export class TerminalViewportManager {
     this.requestRender();
   }
 
+  private getFilterOptions(): LineFilterOptions {
+    return {
+      isRegex: this.filterRegex,
+      exclude: this.filterExclude,
+      compiledRegex: this.compiledFilterRegex,
+    };
+  }
+
   private revealSearchRange(start: number, end: number): void {
     if (!this.filterActive || this.searchRevealAll) return;
+    const filterOptions = this.getFilterOptions();
     for (let seq = start; seq <= end; seq++) {
       const line = this.buffer.getBySeq(seq);
-      if (line && !linePassesFilter(line, this.filterDirection, this.filterKeyword, this.getEncoding(), this.filterHideAsciiNoise)) {
+      if (line && !linePassesFilter(line, this.filterDirection, this.filterKeyword, this.getEncoding(), this.filterHideAsciiNoise, filterOptions)) {
         // An explicit hit navigation may temporarily reveal filtered records,
         // without copying a million-entry filter array or changing user settings.
         this.clearSelection();
@@ -217,7 +229,7 @@ export class TerminalViewportManager {
       if (r.trimmed) trimmed = true;
       // Incremental filter/search: match the new line once, extend the lists.
       if (this.filterActive) {
-        if (linePassesFilter(line, this.filterDirection, this.filterKeyword, encoding, this.filterHideAsciiNoise)) {
+        if (linePassesFilter(line, this.filterDirection, this.filterKeyword, encoding, this.filterHideAsciiNoise, this.getFilterOptions())) {
           this.filtered.seqs.push(r.seq);
         }
       }
@@ -294,10 +306,23 @@ export class TerminalViewportManager {
 
   // ==================== Filter ====================
 
-  /** Set display filters (keyword debounced by the caller; noise opt-in). */
-  setFilter(direction: DirectionFilter, keyword: string, hideAsciiNoise = false): void {
+  /** Set display filters (keyword debounced by the caller; noise/regex/exclude opt-in). */
+  setFilter(
+    direction: DirectionFilter,
+    keyword: string,
+    hideAsciiNoise = false,
+    options?: { isRegex?: boolean; exclude?: boolean },
+  ): void {
+    const isRegex = options?.isRegex ?? false;
+    const exclude = options?.exclude ?? false;
     const noiseChanged = hideAsciiNoise !== this.filterHideAsciiNoise;
-    if (noiseChanged || direction !== this.filterDirection || keyword !== this.filterKeyword) {
+    if (
+      noiseChanged ||
+      direction !== this.filterDirection ||
+      keyword !== this.filterKeyword ||
+      isRegex !== this.filterRegex ||
+      exclude !== this.filterExclude
+    ) {
       this.clearSelection();
       this.searchContextGeneration = ++nextSearchGeneration;
       this.revealedHit = null;
@@ -306,6 +331,9 @@ export class TerminalViewportManager {
     this.filterDirection = direction;
     this.filterKeyword = keyword;
     this.filterHideAsciiNoise = hideAsciiNoise;
+    this.filterRegex = isRegex;
+    this.filterExclude = exclude;
+    this.compiledFilterRegex = isRegex ? compileLineFilterRegex(keyword).regex : null;
     this.recomputeFilter();
     // Keep search navigation off the hidden noisy rows. Direction/keyword
     // retain their existing independent search semantics.
@@ -379,7 +407,7 @@ export class TerminalViewportManager {
         firstSeq: this.buffer.firstSeq,
         lastSeq: Math.min(this.buffer.lastSeq, this.frozenSeq ?? this.buffer.lastSeq),
         configKey: JSON.stringify([this.getEncoding(), this.getDisplayFormat(), this.filterDirection,
-          this.filterKeyword, this.filterHideAsciiNoise, this.frozenSeq]),
+          this.filterKeyword, this.filterHideAsciiNoise, this.filterRegex, this.filterExclude, this.frozenSeq]),
         available: !this.destroyed,
       }),
       readRecord: (seq, spec) => {
@@ -391,7 +419,7 @@ export class TerminalViewportManager {
         }
         const encoding = this.getEncoding();
         if (!linePassesFilter(line, 'all', '', encoding, spec.mode === 'hex' ? false : this.filterHideAsciiNoise)) return null;
-        if (spec.scope === 'visible' && !linePassesFilter(line, this.filterDirection, this.filterKeyword, encoding, this.filterHideAsciiNoise)) return null;
+        if (spec.scope === 'visible' && !linePassesFilter(line, this.filterDirection, this.filterKeyword, encoding, this.filterHideAsciiNoise, this.getFilterOptions())) return null;
         return { seq, timestamp: line.timestamp, direction: line.direction,
           text: spec.mode === 'hex' ? '' : getSearchableText(line, this.getDisplayFormat(), encoding),
           rawData: spec.mode === 'hex' ? line.rawData : undefined };
@@ -993,7 +1021,8 @@ export class TerminalViewportManager {
     this.cancelFilterScan?.(); this.cancelFilterScan = null;
     const version = ++this.filterBuildVersion;
     this.cancelIndexBuild();
-    const active = this.filterHideAsciiNoise || this.filterDirection !== 'all' || this.filterKeyword.trim().length > 0;
+    const hasEffectiveKeyword = this.filterKeyword.trim().length > 0 && (!this.filterRegex || this.compiledFilterRegex !== null);
+    const active = this.filterHideAsciiNoise || this.filterDirection !== 'all' || hasEffectiveKeyword;
     this.filterActive = active;
     this.filtered = { seqs: [], offset: 0 };
     this.filterLoading = active && this.buffer.length > TERMINAL_REBUILD_SYNC_LIMIT;
@@ -1002,8 +1031,9 @@ export class TerminalViewportManager {
     this.timeIndexReady = !this.filterLoading;
     const encoding = this.getEncoding(), direction = this.filterDirection, keyword = this.filterKeyword;
     const hideAsciiNoise = this.filterHideAsciiNoise;
+    const filterOptions = this.getFilterOptions();
     this.cancelFilterScan = this.scanSource(
-      line => linePassesFilter(line, direction, keyword, encoding, hideAsciiNoise),
+      line => linePassesFilter(line, direction, keyword, encoding, hideAsciiNoise, filterOptions),
       (seqs, end) => {
         if (version !== this.filterBuildVersion || this.destroyed) return;
         // Appends newer than the captured tail have already matched exactly
