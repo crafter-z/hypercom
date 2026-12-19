@@ -79,10 +79,13 @@ struct McpState {
     backend: McpBackend,
     dynamic_tools: HashMap<String, DynamicToolRoute>,
     dynamic_tools_loaded: bool,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    _cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl McpState {
     fn new(target: Target) -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
         Self {
             backend: McpBackend::Live {
                 target,
@@ -90,6 +93,21 @@ impl McpState {
             },
             dynamic_tools: HashMap::new(),
             dynamic_tools_loaded: false,
+            cancel_rx: rx,
+            _cancel_tx: Some(tx),
+        }
+    }
+
+    fn with_cancel_rx(target: Target, cancel_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            backend: McpBackend::Live {
+                target,
+                client: None,
+            },
+            dynamic_tools: HashMap::new(),
+            dynamic_tools_loaded: false,
+            cancel_rx,
+            _cancel_tx: None,
         }
     }
 
@@ -98,10 +116,13 @@ impl McpState {
     where
         F: FnMut(ControlCommand) -> Result<Value, HostError> + Send + 'static,
     {
+        let (tx, rx) = tokio::sync::watch::channel(false);
         Self {
             backend: McpBackend::Mock(Box::new(handler)),
             dynamic_tools: HashMap::new(),
             dynamic_tools_loaded: false,
+            cancel_rx: rx,
+            _cancel_tx: Some(tx),
         }
     }
 
@@ -169,14 +190,202 @@ async fn connect_target_host(target: &Target) -> Result<AsyncControlClient, Host
     }
 }
 
-pub async fn run_stdio(target: Target) -> Result<(), crate::Failure> {
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut writer = stdout;
-    serve_loop(&mut reader, &mut writer, target).await
+const MAX_LOAN_OUTPUT_BYTES: usize = 512 * 1024;
+const LOAN_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct LoanProcessTreeGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    pid: Option<u32>,
 }
 
+#[cfg(windows)]
+unsafe impl Send for LoanProcessTreeGuard {}
+
+impl LoanProcessTreeGuard {
+    fn new(child: &mut tokio::process::Child) -> Option<Self> {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let guard = Self { handle };
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                return None;
+            }
+            if let Some(raw) = child.raw_handle() {
+                let _ = AssignProcessToJobObject(handle, raw as HANDLE);
+            }
+            Some(guard)
+        }
+        #[cfg(unix)]
+        {
+            Some(Self { pid: child.id() })
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = child;
+            None
+        }
+    }
+
+    fn terminate(&self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, 1);
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for LoanProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate();
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+fn spawn_bounded_pipe_reader<R>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> (
+    std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let captured = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+    let sink = std::sync::Arc::clone(&captured);
+    let handle = tokio::spawn(async move {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = sink.lock() {
+                        let remaining = max_bytes.saturating_sub(guard.0.len());
+                        if remaining > 0 {
+                            let take = remaining.min(n);
+                            guard.0.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                guard.1 = true;
+                            }
+                        } else {
+                            guard.1 = true;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (captured, handle)
+}
+
+async fn drain_pipe_reader(
+    captured: std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+    handle: tokio::task::JoinHandle<()>,
+) -> (Vec<u8>, bool) {
+    let abort_handle = handle.abort_handle();
+    let timed_out = tokio::time::timeout(LOAN_PIPE_DRAIN_TIMEOUT, handle)
+        .await
+        .is_err();
+    if timed_out {
+        abort_handle.abort();
+    }
+    let (bytes, mut truncated) = captured
+        .lock()
+        .map(|mut guard| (std::mem::take(&mut guard.0), guard.1))
+        .unwrap_or_default();
+    if timed_out {
+        truncated = true;
+    }
+    (bytes, truncated)
+}
+
+async fn wait_mcp_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+pub async fn run_stdio(target: Target) -> Result<(), crate::Failure> {
+    let stdin = tokio::io::stdin();
+    let mut writer = tokio::io::stdout();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(16);
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => {
+                    cancel_tx.send_replace(true);
+                    break;
+                }
+                Ok(_) => {
+                    if line_tx.send(Ok(line.clone())).await.is_err() {
+                        cancel_tx.send_replace(true);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    cancel_tx.send_replace(true);
+                    let _ = line_tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let mut state = McpState::with_cancel_rx(target, cancel_rx);
+    while let Some(res) = line_rx.recv().await {
+        let raw = res?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle_raw_line(&mut state, trimmed).await {
+            let mut bytes = serde_json::to_vec(&reply)?;
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await?;
+            writer.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub async fn serve_loop<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -905,6 +1114,19 @@ async fn invoke_plugin_tool_mcp(state: &mut McpState, args: Value) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
+const MAX_ACCUMULATED_JOB_EVENTS: usize = 2_000;
+
+fn append_job_events_bounded(
+    acc: &mut Vec<PluginJobEventDto>,
+    incoming: &[PluginJobEventDto],
+) {
+    acc.extend(incoming.iter().cloned());
+    if acc.len() > MAX_ACCUMULATED_JOB_EVENTS {
+        let excess = acc.len() - MAX_ACCUMULATED_JOB_EVENTS;
+        acc.drain(..excess);
+    }
+}
+
 async fn invoke_and_optionally_wait_plugin_tool(
     state: &mut McpState,
     target: Option<String>,
@@ -915,6 +1137,15 @@ async fn invoke_and_optionally_wait_plugin_tool(
     timeout_ms: Option<u64>,
     wait: bool,
 ) -> Value {
+    if wait {
+        let wait_budget_ms = timeout_ms.unwrap_or(DEFAULT_PLUGIN_JOB_WAIT_MS);
+        if Instant::now()
+            .checked_add(Duration::from_millis(wait_budget_ms))
+            .is_none()
+        {
+            return tool_err("invalid_request", "timeoutMs exceeds representable instant range");
+        }
+    }
     let res: PluginToolInvokeResultDto = match state
         .call_host_typed(ControlCommand::InvokePluginTool {
             target: target.clone(),
@@ -951,13 +1182,15 @@ async fn invoke_and_optionally_wait_plugin_tool(
     }
 
     let wait_budget_ms = timeout_ms.unwrap_or(DEFAULT_PLUGIN_JOB_WAIT_MS);
-    let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
+    let Some(deadline) = Instant::now().checked_add(Duration::from_millis(wait_budget_ms)) else {
+        return tool_err("invalid_request", "timeoutMs exceeds representable instant range");
+    };
     let mut accumulated_events: Vec<PluginJobEventDto> = Vec::new();
     let mut cursor: Option<u64> = None;
     let mut last_status: Option<PluginJobStatusDto> = res.status;
 
     if let Some(status) = last_status.as_mut() {
-        accumulated_events.extend(status.events.iter().cloned());
+        append_job_events_bounded(&mut accumulated_events, &status.events);
         cursor = Some(status.next_seq);
         if is_terminal_job_state(&status.state) {
             status.events = accumulated_events;
@@ -996,7 +1229,7 @@ async fn invoke_and_optionally_wait_plugin_tool(
         };
 
         cursor = Some(status.next_seq);
-        accumulated_events.extend(status.events.iter().cloned());
+        append_job_events_bounded(&mut accumulated_events, &status.events);
 
         if is_terminal_job_state(&status.state) {
             status.events = accumulated_events;
@@ -1317,6 +1550,15 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
     let ttl_ms = opt_u64(&args, "ttlMs").unwrap_or(60_000);
     let auto_reopen = opt_bool(&args, "autoReopen").unwrap_or(true);
     let timeout_ms = opt_u64(&args, "timeoutMs");
+    let timeout_deadline = match timeout_ms {
+        Some(ms) => match Instant::now().checked_add(Duration::from_millis(ms)) {
+            Some(d) => Some(d),
+            None => {
+                return tool_err("invalid_request", "timeoutMs exceeds representable instant range");
+            }
+        },
+        None => None,
+    };
     let expected_generation = opt_u64(&args, "expectedGeneration");
 
     let loan = match state
@@ -1343,7 +1585,12 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
         .args(&resolved_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     apply_loan_child_env(&mut command, &port_id, &lease_id, &target_lbl);
     if let Some(dir) = &cwd {
         command.current_dir(dir);
@@ -1361,21 +1608,16 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
             return tool_err("spawn_failed", format!("failed to spawn `{program}`: {err}"));
         }
     };
+    let tree_guard = LoanProcessTreeGuard::new(&mut child);
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-            buf
-        })
-    });
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_bounded_pipe_reader(pipe, MAX_LOAN_OUTPUT_BYTES));
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_bounded_pipe_reader(pipe, MAX_LOAN_OUTPUT_BYTES));
 
     let hb_ms = (ttl_ms / 3).clamp(250, 30_000);
     let mut hb_interval = tokio::time::interval(Duration::from_millis(hb_ms));
@@ -1383,14 +1625,16 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
     hb_interval.tick().await;
 
     let timeout_fut = async {
-        match timeout_ms {
-            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        match timeout_deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
             None => std::future::pending::<()>().await,
         }
     };
     tokio::pin!(timeout_fut);
 
+    let mut cancel_rx = state.cancel_rx.clone();
     let mut timed_out = false;
+    let mut cancelled = false;
     let exit_code: Option<i32> = loop {
         tokio::select! {
             status = child.wait() => {
@@ -1404,6 +1648,18 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
             }
             _ = &mut timeout_fut => {
                 timed_out = true;
+                if let Some(guard) = &tree_guard {
+                    guard.terminate();
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break None;
+            }
+            _ = wait_mcp_cancel(&mut cancel_rx) => {
+                cancelled = true;
+                if let Some(guard) = &tree_guard {
+                    guard.terminate();
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 break None;
@@ -1411,13 +1667,19 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
         }
     };
 
-    let stdout_bytes = match stdout_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
+    // Ensure descendants holding stdout/stderr cannot keep the pipes open forever.
+    if let Some(guard) = &tree_guard {
+        guard.terminate();
+    }
+    drop(tree_guard);
+
+    let (stdout_bytes, stdout_truncated) = match stdout_pipe {
+        Some((buf, h)) => drain_pipe_reader(buf, h).await,
+        None => (Vec::new(), false),
     };
-    let stderr_bytes = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
+    let (stderr_bytes, stderr_truncated) = match stderr_pipe {
+        Some((buf, h)) => drain_pipe_reader(buf, h).await,
+        None => (Vec::new(), false),
     };
 
     let recovery: Result<SerialRecoveryDto, HostError> = state
@@ -1436,12 +1698,14 @@ async fn run_with_serial_loan_tool(state: &mut McpState, args: Value) -> Value {
         "portId": port_id,
         "exitCode": exit_code,
         "timedOut": timed_out,
+        "cancelled": cancelled,
         "stdout": String::from_utf8_lossy(&stdout_bytes),
         "stderr": String::from_utf8_lossy(&stderr_bytes),
+        "outputTruncated": stdout_truncated || stderr_truncated,
         "serialRecovery": recovery_val,
     });
 
-    let failed = timed_out || exit_code != Some(0);
+    let failed = timed_out || cancelled || exit_code != Some(0);
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": text }],

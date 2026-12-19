@@ -572,6 +572,13 @@ async fn send_serial_file_mcp(state: &mut McpState, args: Value) -> Value {
         Ok(v) => v.unwrap_or(120_000),
         Err(msg) => return tool_err("invalid_request", msg),
     };
+    if wait
+        && Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .is_none()
+    {
+        return tool_err("invalid_request", "timeoutMs exceeds representable instant range");
+    }
 
     let mut status: SerialFileTransferDto = match state
         .call_host_typed(ControlCommand::StartSerialFileSend {
@@ -589,7 +596,9 @@ async fn send_serial_file_mcp(state: &mut McpState, args: Value) -> Value {
     };
 
     if wait && status.state == "running" {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(timeout_ms)) else {
+            return tool_err("invalid_request", "timeoutMs exceeds representable instant range");
+        };
         while status.state == "running" {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
