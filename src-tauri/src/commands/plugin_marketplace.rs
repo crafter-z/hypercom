@@ -87,16 +87,8 @@ async fn fetch_remote_bytes(
     label: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, CommandError> {
-    network.prepare(url).await.map_err(marketplace_error)?;
-    let client = network
-        .configure(reqwest::Client::builder())
-        .timeout(DOWNLOAD_TIMEOUT)
-        .user_agent(MARKETPLACE_USER_AGENT)
-        .build()
-        .map_err(|e| marketplace_error(format!("{label} HTTP 客户端初始化失败: {e}")))?;
-    let response = client
-        .get(url.clone())
-        .send()
+    let response = network
+        .get_with_redirects(url, DOWNLOAD_TIMEOUT, MARKETPLACE_USER_AGENT, None)
         .await
         .map_err(|e| marketplace_error(format!("{label} 下载失败: {e}")))?;
     if !response.status().is_success() {
@@ -139,16 +131,8 @@ async fn fetch_remote_to_file(
     max_bytes: u64,
     dest_path: &std::path::Path,
 ) -> Result<(), CommandError> {
-    network.prepare(url).await.map_err(marketplace_error)?;
-    let client = network
-        .configure(reqwest::Client::builder())
-        .timeout(DOWNLOAD_TIMEOUT)
-        .user_agent(MARKETPLACE_USER_AGENT)
-        .build()
-        .map_err(|e| marketplace_error(format!("{label} HTTP 客户端初始化失败: {e}")))?;
-    let response = client
-        .get(url.clone())
-        .send()
+    let response = network
+        .get_with_redirects(url, DOWNLOAD_TIMEOUT, MARKETPLACE_USER_AGENT, None)
         .await
         .map_err(|e| marketplace_error(format!("{label} 下载失败: {e}")))?;
     if !response.status().is_success() {

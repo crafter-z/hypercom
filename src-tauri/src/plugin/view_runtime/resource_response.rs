@@ -316,12 +316,60 @@ struct PendingServiceRequest {
     deferral: ICoreWebView2Deferral,
     env: ICoreWebView2Environment,
     alive: Arc<AtomicBool>,
+    abort_handle: Option<tokio::task::AbortHandle>,
 }
 impl Drop for PendingServiceRequest {
     fn drop(&mut self) {
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+        }
         let _ = unsafe { self.deferral.Complete() };
     }
 }
+const MAX_CONCURRENT_SERVICE_REQUESTS_PER_VIEW: usize = 8;
+const MAX_GLOBAL_SERVICE_REQUESTS: usize = 16;
+const MAX_SERVICE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_SERVICE_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+const SERVICE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SERVICE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+static SERVICE_IN_FLIGHT_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ServiceByteBudgetGuard(usize);
+impl ServiceByteBudgetGuard {
+    fn try_reserve(&mut self, add: usize) -> bool {
+        let mut current = SERVICE_IN_FLIGHT_BYTES.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(add) else {
+                return false;
+            };
+            if next > MAX_TOTAL_SERVICE_RESPONSE_BYTES {
+                return false;
+            }
+            match SERVICE_IN_FLIGHT_BYTES.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.0 = self.0.saturating_add(add);
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+impl Drop for ServiceByteBudgetGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            SERVICE_IN_FLIGHT_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+        }
+    }
+}
+
 thread_local! { static PENDING_SERVICE_REQUESTS: std::cell::RefCell<HashMap<String, PendingServiceRequest>> = std::cell::RefCell::new(HashMap::new()); }
 pub(super) fn cancel_pending_service_requests(owner: &str) {
     let removed = PENDING_SERVICE_REQUESTS.with(|requests| {
@@ -335,7 +383,10 @@ pub(super) fn cancel_pending_service_requests(owner: &str) {
             .filter_map(|id| requests.remove(&id))
             .collect::<Vec<_>>()
     });
-    for pending in removed {
+    for mut pending in removed {
+        if let Some(handle) = pending.abort_handle.take() {
+            handle.abort();
+        }
         set_service_response(&pending, 403, "text/plain", &[], &[]);
     }
 }
@@ -467,6 +518,27 @@ impl ResourceServer {
                 iterator.MoveNext(&mut has)?;
             }
         }
+        let too_many = PENDING_SERVICE_REQUESTS.with(|requests| {
+            let requests = requests.borrow();
+            let view_count = requests
+                .values()
+                .filter(|p| p.owner == self.view_instance_id)
+                .count();
+            view_count >= MAX_CONCURRENT_SERVICE_REQUESTS_PER_VIEW
+                || requests.len() >= MAX_GLOBAL_SERVICE_REQUESTS
+        });
+        if too_many {
+            unsafe {
+                let response = env.CreateWebResourceResponse(
+                    None::<&IStream>,
+                    429,
+                    &HSTRING::from("Too Many Requests"),
+                    &HSTRING::from("Cache-Control: no-store\r\n"),
+                )?;
+                args.SetResponse(&response)?;
+            }
+            return Ok(true);
+        }
         let req_id = uuid::Uuid::new_v4().to_string();
         let pending = PendingServiceRequest {
             owner: self.view_instance_id.clone(),
@@ -474,10 +546,13 @@ impl ResourceServer {
             deferral: unsafe { args.GetDeferral()? },
             env: env.clone(),
             alive: self.alive.clone(),
+            abort_handle: None,
         };
         PENDING_SERVICE_REQUESTS.with(|r| r.borrow_mut().insert(req_id.clone(), pending));
         let dispatch = self.ui_dispatch.clone();
         let method = method.to_string();
+        let alive = self.alive.clone();
+        let task_req_id = req_id.clone();
         let task = async move {
             let outcome = async {
                 static CLIENT: std::sync::LazyLock<Result<reqwest::Client, reqwest::Error>> =
@@ -486,6 +561,8 @@ impl ResourceServer {
                             .no_proxy()
                             .redirect(reqwest::redirect::Policy::none())
                             .connect_timeout(std::time::Duration::from_secs(5))
+                            .read_timeout(SERVICE_READ_TIMEOUT)
+                            .timeout(SERVICE_REQUEST_TIMEOUT)
                             .build()
                     });
                 let client = CLIENT.as_ref().map_err(|e| e.to_string())?;
@@ -521,22 +598,36 @@ impl ResourceServer {
                     })
                     .collect();
                 let mut bytes = Vec::new();
+                let mut budget = ServiceByteBudgetGuard(0);
                 while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-                    if bytes.len() + chunk.len() > 256 * 1024 * 1024 {
+                    if !alive.load(Ordering::Acquire) {
+                        return Err("service view closed".into());
+                    }
+                    if bytes.len().saturating_add(chunk.len()) > MAX_SERVICE_RESPONSE_BYTES {
                         return Err("service response too large".into());
+                    }
+                    if !budget.try_reserve(chunk.len()) {
+                        return Err("aggregate service response buffer limit reached".into());
                     }
                     bytes.extend_from_slice(&chunk);
                 }
                 Ok((status, mime, bytes, headers))
             }
             .await;
-            dispatch(Box::new(move || finish_service_request(&req_id, outcome)));
+            dispatch(Box::new(move || finish_service_request(&task_req_id, outcome)));
         };
-        if let Some(handle) = &self.runtime_handle {
-            handle.spawn(task);
+        let abort_handle = if let Some(handle) = &self.runtime_handle {
+            handle.spawn(task).abort_handle()
         } else {
-            tauri::async_runtime::spawn(task);
-        }
+            tauri::async_runtime::spawn(task).inner().abort_handle()
+        };
+        PENDING_SERVICE_REQUESTS.with(|r| {
+            if let Some(p) = r.borrow_mut().get_mut(&req_id) {
+                p.abort_handle = Some(abort_handle);
+            } else {
+                abort_handle.abort();
+            }
+        });
         Ok(true)
     }
 }

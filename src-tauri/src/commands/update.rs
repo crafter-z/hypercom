@@ -50,17 +50,13 @@ async fn preview_endpoint(network: &UpdateNetwork) -> Result<url::Url, CommandEr
         "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases?per_page=100"
     ))
     .map_err(|e| CommandError::Other(format!("invalid GitHub API URL: {e}")))?;
-    network
-        .prepare(&api_url)
-        .await
-        .map_err(CommandError::Other)?;
     let resp = network
-        .check_client()
-        .map_err(CommandError::Other)?
-        .get(api_url)
-        .header(reqwest::header::USER_AGENT, "hypercom-updater")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
+        .get_with_redirects(
+            &api_url,
+            CHECK_TIMEOUT,
+            "hypercom-updater",
+            Some("application/vnd.github+json"),
+        )
         .await
         .map_err(|e| CommandError::Other(format!("GitHub API request failed: {e}")))?;
     if !resp.status().is_success() {

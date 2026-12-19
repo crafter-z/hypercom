@@ -74,7 +74,16 @@ impl UpdateNetwork {
                     {
                         return attempt.error("update redirect would downgrade HTTPS");
                     }
-                    match redirect_router.prepare(attempt.url()) {
+                    let prepared = match tokio::runtime::Handle::try_current() {
+                        Ok(handle)
+                            if handle.runtime_flavor()
+                                == tokio::runtime::RuntimeFlavor::MultiThread =>
+                        {
+                            tokio::task::block_in_place(|| redirect_router.prepare(attempt.url()))
+                        }
+                        _ => redirect_router.prepare(attempt.url()),
+                    };
+                    match prepared {
                         Ok(()) => attempt.follow(),
                         Err(error) => attempt.error(error),
                     }
@@ -96,11 +105,57 @@ impl UpdateNetwork {
         }
     }
 
-    pub(crate) fn check_client(&self) -> Result<reqwest::Client, String> {
-        self.configure(reqwest::Client::builder())
-            .timeout(CHECK_TIMEOUT)
+    /// Perform an HTTP GET with async per-hop proxy preparation (no synchronous
+    /// redirect-callback proxy resolution on Tokio workers).
+    pub(crate) async fn get_with_redirects(
+        &self,
+        url: &url::Url,
+        timeout: Duration,
+        user_agent: &str,
+        accept: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        let client = self
+            .configure(reqwest::Client::builder())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent(user_agent)
             .build()
-            .map_err(|e| format!("update HTTP client init failed: {e}"))
+            .map_err(|e| format!("update HTTP client init failed: {e}"))?;
+
+        let mut current = url.clone();
+        let mut saw_https = current.scheme() == "https";
+        for hop in 0..=10 {
+            self.prepare(&current).await?;
+            let mut req = client.get(current.clone());
+            if let Some(value) = accept {
+                req = req.header(reqwest::header::ACCEPT, value);
+            }
+            let response = req.send().await.map_err(|e| e.to_string())?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            if hop == 10 {
+                return Err("too many update redirects".into());
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .ok_or_else(|| "redirect response missing Location header".to_string())?
+                .to_str()
+                .map_err(|_| "redirect Location header is not valid UTF-8".to_string())?;
+            let next = current
+                .join(location)
+                .map_err(|e| format!("invalid redirect URL: {e}"))?;
+            if saw_https && next.scheme() != "https" {
+                return Err("update redirect would downgrade HTTPS".into());
+            }
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err("unsupported redirect URL scheme".into());
+            }
+            saw_https |= next.scheme() == "https";
+            current = next;
+        }
+        Err("too many update redirects".into())
     }
 }
 
