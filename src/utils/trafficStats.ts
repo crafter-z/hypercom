@@ -41,7 +41,10 @@ function ensureTimer(): void {
 
 /** 把全部累计值写入 store 并清空（定时器到期 / flushNow / 测试收尾）。 */
 function flush(): void {
-  timer = null;
+  if (timer !== null) {
+    clearTimeout(timer);
+    timer = null;
+  }
   if (accum.size === 0) return;
   const app = useSystemStore.getState();
   const stats = app.trafficStats;

@@ -140,7 +140,6 @@ const QuickSendPanel: React.FC = () => {
       ackSupported.current = false;
       return;
     }
-    ackSupported.current = true;
     let cancelled = false;
     let stop: (() => void) | undefined;
     void Promise.resolve(popoutEventService.onSendCommandResult(result => {
@@ -152,11 +151,19 @@ const QuickSendPanel: React.FC = () => {
         resolve({ ok: result.ok, error: result.error });
       }
     })).then(unlisten => {
-      if (cancelled) unlisten();
-      else stop = unlisten;
+      if (cancelled) {
+        unlisten();
+        return;
+      }
+      stop = unlisten;
+      ackSupported.current = true;
+    }).catch((err) => {
+      ackSupported.current = false;
+      console.debug('[QuickSendPanel] onSendCommandResult registration failed:', err);
     });
     return () => {
       cancelled = true;
+      ackSupported.current = false;
       stop?.();
       for (const resolve of pendingAcks.current.values()) resolve({ ok: false });
       pendingAcks.current.clear();

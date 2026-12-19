@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { jsonEqual } from '../utils/jsonEqual';
-import { useTranslation } from 'react-i18next';
+import i18n from '../i18n';
 import { findSerialTabByPortId, getActivePortId, useAppStore } from '../stores/useAppStore';
 import { useRuleStore } from '../stores/useRuleStore';
 import { useSystemStore } from '../stores/useSystemStore';
@@ -67,7 +67,6 @@ function commandEditorSnapshot(clientId?: string): CommandEditorSnapshot {
  * 与 useSerialReceive 同属"App 级单例监听器"：重复调用会双重注册。
  */
 export function usePopoutBridge() {
-  const { t } = useTranslation();
   const unresolvedClient = useRef(false);
   // Undo only accepted panel changes, back to the draft it actually edited (not
   // the persisted baseline, which may predate unrelated main-window work).
@@ -126,7 +125,7 @@ export function usePopoutBridge() {
       discard: async () => {
         if (!await leaveClient('discard')) throw new Error('editor.saveFailed');
       },
-      label: () => t('popout.quickSendTitle'),
+      label: () => i18n.t('popout.quickSendTitle'),
     });
     void popoutEventService.onCommandEditorClientState(state => {
       if (cancelled) return;
@@ -283,7 +282,7 @@ export function usePopoutBridge() {
               } else if (reported === undefined && !request.id) {
                 // Compatibility for legacy panels without attribution. Current
                 // panels send even an empty ids list for unaccepted local text.
-                if (!confirmCrossWindowDiscard(t('editor.crossWindowDiscardWarning'))) throw new Error('editor.crossWindowDiscardWarning');
+                if (!confirmCrossWindowDiscard(i18n.t('editor.crossWindowDiscardWarning'))) throw new Error('editor.crossWindowDiscardWarning');
                 discardEntityDraft('sendCommandSets');
               }
               for (const id of owned) panelEdits.current.delete(id);
@@ -690,5 +689,5 @@ export function usePopoutBridge() {
       unsubscribeApp();
       setQuickSendPopoutActive(false);
     };
-  }, [t]);
+  }, []);
 }

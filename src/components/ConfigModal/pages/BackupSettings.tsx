@@ -140,7 +140,7 @@ function applyHotImportedConfig(fresh: AppConfig): void {
           groupId: groupByPort.get(port.id),
           alias: meta?.alias,
           isHidden: meta?.isHidden ?? false,
-          mode: meta?.mode ?? 'trx',
+          mode: meta?.mode ?? port.mode ?? 'trx',
           displayView: meta?.displayView,
         };
       }),

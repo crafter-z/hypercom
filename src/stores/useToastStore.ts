@@ -70,6 +70,7 @@ interface ToastStoreState {
 }
 
 const MAX_VISIBLE = 5;
+export const MAX_STASHED = 200;
 const DEFAULT_DURATION_MS = 4000;
 const ERROR_DURATION_MS = 6000;
 
@@ -127,9 +128,12 @@ function makeToast(input: ToastPushInput, pluginId?: string): ToastItem {
 
 function appendToast(state: Pick<ToastStoreState, 'toasts' | 'stashed'>, toast: ToastItem): void {
   state.toasts.push(toast);
-  // Core overflow remains preserved, including sticky and serial notifications.
+  // Overflow moves into a bounded FIFO stash so unattended sessions cannot OOM.
   if (state.toasts.length > MAX_VISIBLE) {
     state.stashed.push(...state.toasts.splice(0, state.toasts.length - MAX_VISIBLE));
+  }
+  if (state.stashed.length > MAX_STASHED) {
+    state.stashed.splice(0, state.stashed.length - MAX_STASHED);
   }
 }
 

@@ -117,11 +117,18 @@ export function restoreReplayDescriptions(descriptions: ReplaySessionDescription
   for (const description of descriptions) if (!sessions.has(description.id)) sessions.set(description.id, { description, tracks: new Map(), clock: new ReplayClock({ startTimeMs: 0, endTimeMs: 0 }), missing: true });
   publish();
 }
-export function closeReplayTab(tabId: string): void {
+export function closeReplayTab(tabId: string, closingTabIds?: ReadonlySet<string>): void {
   const state = useAppStore.getState(), tab = state.tabs.find(t => t.id === tabId);
   if (tab?.kind !== 'replay') return;
   timelineCoordinator.removeMember(tabId);
-  if (!state.tabs.some(t => t.kind === 'replay' && t.sessionId === tab.sessionId && t.id !== tabId)) { sessions.get(tab.sessionId)?.clock.dispose(); sessions.delete(tab.sessionId); publish(); }
+  const hasRemainingSibling = state.tabs.some(
+    t => t.kind === 'replay' && t.sessionId === tab.sessionId && t.id !== tabId && !closingTabIds?.has(t.id),
+  );
+  if (!hasRemainingSibling && sessions.has(tab.sessionId)) {
+    sessions.get(tab.sessionId)?.clock.dispose();
+    sessions.delete(tab.sessionId);
+    publish();
+  }
 }
 export function selectReplaySegment(sessionId: string, trackId: string, segment: number | undefined): void {
   const track = sessions.get(sessionId)?.tracks.get(trackId);

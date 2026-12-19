@@ -17,6 +17,7 @@ import { useTerminalStore } from './useTerminalStore';
 import { useToastStore } from './useToastStore';
 import { resetEntityEditorForTests } from '../utils/entityEditor';
 import { resetOrdinaryConfigBaselineForTests } from '../hooks/useConfigPersistence';
+import { resetSerialConnectionGenerationsForTests } from '../utils/serialConnectionRuntime';
 
 const INITIAL_STATE = {
   app: useAppStore.getState(),
@@ -37,4 +38,5 @@ export function resetStoresForTests(): void {
   useToastStore.setState(INITIAL_STATE.toast, true);
   resetEntityEditorForTests();
   resetOrdinaryConfigBaselineForTests();
+  resetSerialConnectionGenerationsForTests();
 }

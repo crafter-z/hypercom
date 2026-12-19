@@ -282,6 +282,7 @@ const TerminalPopout: React.FC<TerminalPopoutProps> = ({ portId }) => {
         // 监听器注册是异步的：必须 await 就绪后再请求快照，否则主窗的 reply
         // 会早于监听器到达而丢失。
         const u = await popoutEventService.onTerminalSnapshot((payload) => {
+          if (cancelled) return;
           if (payload.portId !== portId) return;
           if (payload.tabId) {
             setTabId(payload.tabId);

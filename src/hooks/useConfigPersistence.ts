@@ -177,6 +177,26 @@ export function saveQuickPreferences(patch: QuickPreferencePatch): Promise<void>
  * or Ctrl+wheel zoom). Updates live store & baseline immediately so Settings
  * stays clean, while batching the disk write.
  */
+function cancelPendingQuickPreferenceSave(keys?: readonly string[]): void {
+  if (!keys) {
+    if (quickPreferenceTimer !== null) {
+      clearTimeout(quickPreferenceTimer);
+      quickPreferenceTimer = null;
+    }
+    pendingQuickPreferencePatch = {};
+    return;
+  }
+  const next = { ...pendingQuickPreferencePatch };
+  for (const key of keys) {
+    delete (next as Record<string, unknown>)[key];
+  }
+  pendingQuickPreferencePatch = next;
+  if (Object.keys(pendingQuickPreferencePatch).length === 0 && quickPreferenceTimer !== null) {
+    clearTimeout(quickPreferenceTimer);
+    quickPreferenceTimer = null;
+  }
+}
+
 export function scheduleQuickPreferenceSave(patch: QuickPreferencePatch, delayMs = 250): void {
   const cleanPatch = sanitizeQuickPreferencePatch(patch);
   if (Object.keys(cleanPatch).length === 0) return;
@@ -333,6 +353,7 @@ export function applyRemoteConfigSnapshot(incoming: AppConfig): Promise<void> {
     ) {
       return;
     }
+    cancelPendingQuickPreferenceSave();
     const migrated = migrateLegacyFontConfig(incoming);
     const merged = mergeOrdinary(migrated, current, ordinaryBaseline ?? migrated);
     applyingRemoteConfig = true;
@@ -467,6 +488,8 @@ export function useConfigPersistence() {
    */
   const saveConfig = useCallback((patch?: Partial<AppConfig>, fieldOnly = false) => enqueueConfigWrite(async () => {
     try {
+      if (!fieldOnly) cancelPendingQuickPreferenceSave();
+      else if (patch) cancelPendingQuickPreferenceSave(Object.keys(patch));
       for (let attempt = 0; attempt < 5; attempt++) {
         const persisted = await configService.getConfig();
         const { revision } = persisted;

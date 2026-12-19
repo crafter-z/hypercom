@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import PopoutShell from "./components/Popout/PopoutShell";
+import { PopoutErrorBoundary } from "./components/Popout/PopoutErrorBoundary";
 import ThemeProvider from "./components/shared/ThemeProvider";
 import "./styles.css";
 import "./i18n"; // 初始化 i18next + react-i18next (副作用导入)
@@ -20,7 +21,9 @@ ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
     {popoutKind != null ? (
       <ThemeProvider>
-        <PopoutShell kind={popoutKind} targetId={popoutTargetId} articleId={popoutArticleId} anchor={popoutAnchor} />
+        <PopoutErrorBoundary>
+          <PopoutShell kind={popoutKind} targetId={popoutTargetId} articleId={popoutArticleId} anchor={popoutAnchor} />
+        </PopoutErrorBoundary>
       </ThemeProvider>
     ) : (
       <App />

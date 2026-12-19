@@ -8,6 +8,7 @@ import type { DataBits, Handshake, Parity, SerialPort, StopBits } from '../types
 import { notifySuccess, extractErrorMessage, useToastStore } from '../stores/useToastStore';
 import { userClosingPortIds, lostPortIds } from '../hooks/disconnectTracking';
 import { ttyService } from './ttyService';
+import { isRemotePortId } from './portCapabilities';
 
 export type SerialConnectionErrorCode = 'port-not-found' | 'tool-running' | 'connection-busy' | 'superseded';
 
@@ -75,6 +76,7 @@ interface ReconnectLoop {
 }
 const state = {
   portOps: new Map<string, PortOperation>(),
+  lastBackendGenerations: new Map<string, number>(),
   reconnecting: new Map<string, ReconnectLoop>(),
   manualOpening: new Map<string, { hintPending: boolean; background: boolean }>(),
   exhaustedReconnects: new Set<string>(),
@@ -177,17 +179,67 @@ function assertCurrentOperation(portId: string, generation: number): void {
 }
 
 /** Terminal events invalidate completed/connected opens, not a queued manual close. */
-export function acceptSerialStatus(portId: string, status: string): boolean {
+export function acceptSerialStatus(portId: string, status: string, backendGeneration?: number | null): boolean {
   const current = state.portOps.get(portId);
   const port = useAppStore.getState().ports.find((item) => item.id === portId);
   const toolActive = Boolean(port?.toolRunning || port?.pluginToolRunning || port?.loan);
-  if (status === 'connected' && (current?.intent === 'close' || (current?.intent === 'terminal' && !toolActive))) return false;
-  if (status === 'connected' && current?.intent === 'terminal' && toolActive) {
-    state.portOps.set(portId, { ...current, intent: 'open' });
+  const recordedGen = state.lastBackendGenerations.get(portId);
+  const effectiveKnownGen = recordedGen !== undefined && port?.connectionGeneration !== undefined
+    ? Math.max(recordedGen, port.connectionGeneration)
+    : (recordedGen ?? port?.connectionGeneration);
+  const hasNewerBackendGen = backendGeneration != null
+    && (effectiveKnownGen === undefined || backendGeneration > effectiveKnownGen);
+  const isOlderBackendGen = backendGeneration != null
+    && effectiveKnownGen !== undefined
+    && backendGeneration < effectiveKnownGen;
+  if (status === 'connected') {
+    if (isOlderBackendGen && !(current?.intent === 'open' && current.active && current.started && isRemotePortId(portId))) {
+      return false;
+    }
+    const isRemoteLinkRecovery = isRemotePortId(portId)
+      && !userClosingPortIds.has(portId)
+      && !(current?.intent === 'close' && current.active);
+    if (current?.intent === 'close') {
+      if (current.active || !hasNewerBackendGen) return false;
+      userClosingPortIds.delete(portId);
+      state.portOps.set(portId, {
+        ...current,
+        generation: current.generation + 1,
+        intent: 'open',
+        active: false,
+        started: false,
+        sawConnected: true,
+      });
+    } else if (current?.intent === 'terminal' && !toolActive) {
+      if (!hasNewerBackendGen && !isRemoteLinkRecovery) return false;
+      userClosingPortIds.delete(portId);
+      state.portOps.set(portId, {
+        ...current,
+        generation: current.generation + 1,
+        intent: 'open',
+        active: false,
+        started: false,
+        sawConnected: true,
+      });
+    } else if (current?.intent === 'terminal' && toolActive) {
+      state.portOps.set(portId, { ...current, intent: 'open' });
+    } else if (hasNewerBackendGen && userClosingPortIds.has(portId)) {
+      userClosingPortIds.delete(portId);
+    }
+    if (backendGeneration != null) {
+      state.lastBackendGenerations.set(portId, backendGeneration);
+    }
+    state.exhaustedReconnects.delete(portId);
+    if (current?.intent === 'open' && current.active && current.started) current.sawConnected = true;
+    return true;
   }
-  if (status === 'connected') state.exhaustedReconnects.delete(portId);
-  if (status === 'connected' && current?.intent === 'open' && current.active && current.started) current.sawConnected = true;
   if (status === 'disconnected' || status === 'error') {
+    if (backendGeneration != null) {
+      state.lastBackendGenerations.set(
+        portId,
+        recordedGen === undefined ? backendGeneration : Math.max(recordedGen, backendGeneration),
+      );
+    }
     if (current?.intent === 'close' && current.active) return true;
     if (current?.intent === 'open' && current.active && (!current.started || !current.sawConnected)) return true;
     state.portOps.set(portId, {
@@ -385,6 +437,13 @@ export async function closeSerialConnection<T = void>(portId: string, options: S
       options.assertAuthority?.();
       const live = availablePort(portId, options.allowUnknownPort);
       const alreadyClosed = live?.status === 'disconnected';
+      if (live?.connectionGeneration !== undefined) {
+        const prevGen = state.lastBackendGenerations.get(portId);
+        state.lastBackendGenerations.set(
+          portId,
+          prevGen === undefined ? live.connectionGeneration : Math.max(prevGen, live.connectionGeneration),
+        );
+      }
       const value = options.perform ? await options.perform() : await serialService.closeSerialPort(portId) as T;
       nativeClosed = true;
       assertCurrentOperation(portId, generation);
@@ -412,4 +471,9 @@ export async function toggleSerialConnection(portId: string): Promise<SerialOpen
   const port = availablePort(portId)!;
   if (port.status === 'connecting') throw new SerialConnectionError('connection-busy', portId);
   return port.status === 'connected' ? closeSerialConnection(portId) : openSerialConnection(portId);
+}
+
+/** Clear recorded backend generations between isolated tests. */
+export function resetSerialConnectionGenerationsForTests(): void {
+  state.lastBackendGenerations.clear();
 }

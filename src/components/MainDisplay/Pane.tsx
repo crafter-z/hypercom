@@ -53,11 +53,11 @@ const Pane: React.FC<PaneProps> = ({ paneId, tabIds, isFocused, isMultiPane, onF
     disabled: !isMultiPane,
   });
 
-  const cleanupClosedTab = useCallback((tabId: string) => {
+  const cleanupClosedTab = useCallback((tabId: string, closingTabIds?: ReadonlySet<string>) => {
     const tab = useAppStore.getState().tabs.find(item => item.id === tabId);
     dismissPluginTab(tabId);
     timelineCoordinator.removeMember(tabId);
-    if (tab?.kind === 'replay') closeReplayTab(tabId);
+    if (tab?.kind === 'replay') closeReplayTab(tabId, closingTabIds);
     if (tab?.kind === 'serial') {
       ttyService.detach(tab.portId);
       void popoutService.closePopout('terminal', tab.portId).catch(error => console.debug('[MainDisplay] closePopout', error));
@@ -74,9 +74,11 @@ const Pane: React.FC<PaneProps> = ({ paneId, tabIds, isFocused, isMultiPane, onF
   }, [cleanupClosedTab, storeCloseTab]);
 
   const closeScope = useCallback((tabId: string, scope: CloseScope) => {
+    const closingIds = getClosingTabIds(tabId, scope);
+    const closingSet = new Set(closingIds);
     const portsToRelease = new Set<string>();
-    for (const id of getClosingTabIds(tabId, scope)) {
-      const portId = cleanupClosedTab(id);
+    for (const id of closingIds) {
+      const portId = cleanupClosedTab(id, closingSet);
       if (portId) portsToRelease.add(portId);
     }
     if (scope === 'toRight') closeTabsToRight(tabId);

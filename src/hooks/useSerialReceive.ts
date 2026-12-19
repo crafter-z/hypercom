@@ -394,7 +394,7 @@ export function useSerialReceive() {
         ) {
           return;
         }
-        if (!acceptSerialStatus(event.port_id, event.status)) return;
+        if (!acceptSerialStatus(event.port_id, event.status, event.generation)) return;
         const statusMap: Record<string, PortStatus> = {
           connected: 'connected',
           disconnected: 'disconnected',

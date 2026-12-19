@@ -144,6 +144,8 @@ export function useAppInit() {
       return { entries: collectPortMeta(ports), presentIds: ports.map((port) => port.id) };
     };
     // 签名只包含在线端口的元数据；端口移除也触发保存，但不会删除其后端条目。
+    let disposed = false;
+    let isDisposed = () => disposed;
     const computeSignature = () => JSON.stringify(collectPortMeta(useAppStore.getState().ports));
     let lastSignature = computeSignature();
     // Cleanup 若仍有待触发防抖，同样将最新端口状态排入写队列。签名只在
@@ -163,9 +165,10 @@ export function useAppInit() {
         }
       }).catch((e) => {
         console.warn('[useAppInit] Failed to auto-save port meta:', e);
+        if (isDisposed()) return;
         retryId = setTimeout(() => {
           retryId = null;
-          if (pendingSignature !== null) flushMeta();
+          if (!isDisposed() && pendingSignature !== null) flushMeta();
         }, 2000);
       });
     };
@@ -221,6 +224,7 @@ export function useAppInit() {
       }, 500);
     });
     return () => {
+      disposed = true;
       unsubscribe();
       if (timeoutId !== null) clearTimeout(timeoutId);
       if (retryId !== null) clearTimeout(retryId);
