@@ -70,7 +70,7 @@ pub async fn set_config(
         None
     };
     crate::plugin::view_runtime::require_main(&source)?;
-    let (saved, cfg, restored_entries) = {
+    let (saved, cfg, restored_entries) = tokio::task::block_in_place(|| -> Result<_, CommandError> {
         let mut manager = state
             .config_manager
             .lock()
@@ -124,12 +124,12 @@ pub async fn set_config(
                 .clear_plugin_recovery_marker()
                 .map_err(|e| CommandError::Config(format!("清除插件信任恢复标记失败: {e}")))?;
         }
-        (
+        Ok((
             saved,
             saved.then(|| manager.get_config().clone()),
             saved.then(|| manager.get_config().entities.plugin_configs.clone()),
-        )
-    };
+        ))
+    })?;
     if let Some(cfg) = cfg {
         // Log-directory switches do create_dir_all/allocation/fsync; keep
         // that filesystem work off the async worker's cooperative budget.

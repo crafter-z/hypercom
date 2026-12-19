@@ -1673,7 +1673,13 @@ pub fn image_mime_from_ext(ext: &str) -> Option<&'static str> {
 /// 背景图是纯装饰：它的缺失不该让设置页弹错误、也不该中断启动流程，前端按「空串
 /// = 无背景图」判定，因此这些分支不得改成 `Err`。单测钉住的就是这条契约。
 #[tauri::command]
-pub fn read_image_data_url(path: String) -> Result<String, CommandError> {
+pub async fn read_image_data_url(path: String) -> Result<String, CommandError> {
+    tokio::task::spawn_blocking(move || read_image_data_url_sync(path))
+        .await
+        .map_err(|e| CommandError::Other(format!("Read image task failed: {e}")))?
+}
+
+fn read_image_data_url_sync(path: String) -> Result<String, CommandError> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -1764,7 +1770,7 @@ mod tests {
     // 避免 glob 把无关符号拖进测试二进制）。
     use crate::commands::file::{
         create_directory_grant, create_plugin_directory, directory_grant_root,
-        image_mime_from_ext, list_plugin_directory, read_image_data_url, read_picked_file,
+        image_mime_from_ext, list_plugin_directory, read_image_data_url_sync as read_image_data_url, read_picked_file,
         read_plugin_directory_file, remove_plugin_directory_entry, rename_plugin_directory_entry,
         revoke_plugin_directory_grants, sanitize_directory_rel, stat_plugin_directory_entry,
         write_plugin_directory_file, write_plugin_directory_file_authorized, plugin_dialog_budget, PLUGIN_DIALOG_BUDGETS,

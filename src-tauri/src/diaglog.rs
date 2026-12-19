@@ -47,6 +47,16 @@ pub struct DiagLogger {
 }
 
 impl DiagLogger {
+    /// 创建不落盘的空诊断日志器（仅用于启动回退路径，避免 TEMP 不可写时 panic）。
+    pub fn disabled() -> Self {
+        Self {
+            path: PathBuf::new(),
+            file: Mutex::new(None),
+            enabled: AtomicBool::new(false),
+            failures: AtomicUsize::new(0),
+        }
+    }
+
     /// 在 `dir` 目录下创建诊断日志器（目录不存在则创建）。
     pub fn new(dir: PathBuf) -> anyhow::Result<Self> {
         fs::create_dir_all(&dir)?;

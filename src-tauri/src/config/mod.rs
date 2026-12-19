@@ -787,39 +787,49 @@ impl ConfigManager {
         Ok(())
     }
 
-    /// 创建配置管理器。
+    /// 解析配置文件路径（只做纯路径选择和必要的父目录创建，不读写/恢复/落盘配置文件）。
     ///
     /// 配置文件路径按优先级解析：
     /// 1. `custom_path`（CLI `--config` 参数显式指定）
     /// 2. `HYPERCOM_CONFIG` 环境变量
     /// 3. 便携模式：可执行文件同目录下已存在的 `config.json`
     /// 4. 默认：%APPDATA%/hypercom/config.json（`dirs::config_dir`）
-    pub fn new(custom_path: Option<PathBuf>) -> anyhow::Result<Self> {
-        let config_path = if let Some(p) = custom_path {
+    pub fn resolve_config_path(custom_path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+        if let Some(p) = custom_path {
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent)?;
             }
-            p
+            Ok(p)
         } else if let Ok(env_path) = std::env::var("HYPERCOM_CONFIG") {
             let p = PathBuf::from(env_path);
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent)?;
             }
-            p
+            Ok(p)
         } else {
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(|dir| dir.join("config.json")));
             if let Some(ref p) = portable {
                 if p.exists() {
-                    p.clone()
+                    Ok(p.clone())
                 } else {
-                    Self::default_config_path()?
+                    Self::default_config_path()
                 }
             } else {
-                Self::default_config_path()?
+                Self::default_config_path()
             }
-        };
+        }
+    }
+
+    /// 创建配置管理器。
+    pub fn new(custom_path: Option<PathBuf>) -> anyhow::Result<Self> {
+        let config_path = Self::resolve_config_path(custom_path)?;
+        Self::load_at(config_path)
+    }
+
+    /// 在已获取实例独占锁的前提下加载、恢复并初始化指定路径的配置管理器。
+    pub fn load_at(config_path: PathBuf) -> anyhow::Result<Self> {
 
         let session_path = config_path.with_file_name("session.json");
         let mut primary_valid = false;

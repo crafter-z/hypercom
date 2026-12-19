@@ -167,6 +167,8 @@ pub struct AppState {
     pub log_manager: std::sync::Arc<logger::LogManager>,
     /// 诊断日志器：应用自身维测日志（后端 `log::*` + 前端 `console.*` 转发，统一落盘+轮转）
     pub diag_logger: std::sync::Arc<diaglog::DiagLogger>,
+    /// 最近已应用的配置版本，防止并发 `set_config` 锁外执行 `apply_runtime_config` 时旧快照覆盖新状态。
+    applied_config_revision: std::sync::Mutex<Option<u64>>,
     /// 缓存的 sysinfo::System 实例（增量刷新，避免每次 new_all 的高开销）。
     /// `Arc<Mutex<..>>`（issue #6-1 同款）：`get_system_status` 改 async +
     /// spawn_blocking 后，需要从 State 克隆出 'static 句柄供阻塞线程使用；
@@ -275,14 +277,14 @@ impl AppState {
             .and_then(|i| std::env::args().nth(i + 2))
             .map(std::path::PathBuf::from);
 
-        // 先建 ConfigManager，再用其配置初始化运行期镜像（消除双数据源）
-        let config_manager = config::ConfigManager::new(config_arg.clone())?;
+        // One writer per config directory: lock BEFORE ConfigManager loads,
+        // recovers plugin transactions/trust markers, or writes config.json/.bak.
+        let config_path = config::ConfigManager::resolve_config_path(config_arg.clone())?;
+        let instance_lock = acquire_instance_lock(&config_path)?;
+        let config_manager = config::ConfigManager::load_at(config_path)?;
         let system_info = sysinfo::System::new()
             .map_err(|error| anyhow::anyhow!("Failed to initialize system information: {error}"))?;
         let cfg = config_manager.get_config().clone();
-        // One writer per config directory: concurrent instances otherwise race
-        // config.json/session.json (fixed temp names + per-process revision CAS).
-        let instance_lock = acquire_instance_lock(config_manager.config_path())?;
 
         let config_dir = config_manager
             .config_path()
@@ -351,6 +353,7 @@ impl AppState {
             plugin_shell: commands::PluginShellRegistry::new(),
             log_manager,
             diag_logger,
+            applied_config_revision: std::sync::Mutex::new(None),
             system_info: std::sync::Arc::new(std::sync::Mutex::new(system_info)),
             serial_work,
             tool_processes: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -378,6 +381,14 @@ impl AppState {
     /// 此前两份逐字段手抄的 setter 列表（启动一份、set_config 一份）在新增设置项时
     /// 必然漏掉一处，导致「配置改了但日志行为没变」。
     pub fn apply_runtime_config(&self, cfg: &config::AppConfig) {
+        let mut applied = self
+            .applied_config_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if applied.is_some_and(|prev| cfg.revision < prev) {
+            return;
+        }
+        *applied = Some(cfg.revision);
         self.log_manager
             .apply_settings(&logger::LogSettings::from_config(cfg));
         self.diag_logger.set_enabled(cfg.diag_log_enabled);
@@ -646,7 +657,7 @@ pub fn run() {
                     );
                     std::sync::Arc::new(
                         diaglog::DiagLogger::new(std::env::temp_dir())
-                            .expect("diag logger fallback"),
+                            .unwrap_or_else(|_| diaglog::DiagLogger::disabled()),
                     )
                 }
             }

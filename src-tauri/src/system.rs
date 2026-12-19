@@ -32,25 +32,28 @@ pub fn prevent_sleep(enable: bool) -> Result<(), String> {
 /// Release any platform power inhibitor during coordinated application shutdown.
 /// This is idempotent and waits for child-process based inhibitors to be reaped.
 pub fn shutdown_power_inhibitor() -> Result<(), String> {
+    let mut guard = DESIRED_STATE
+        .lock()
+        .map_err(|e| format!("Failed to lock power state: {}", e))?;
     POWER_SHUTTING_DOWN.store(true, Ordering::Release);
-    apply_state_with(
-        &DESIRED_STATE,
-        |state| {
-            state.0 = false;
-            state.1 = false;
-        },
-        apply_backend,
-    )
+    guard.0 = false;
+    guard.1 = false;
+    apply_backend(*guard)
 }
 
 /// 更新期望状态的一半，再把**完整**状态交给当前平台后端应用。
 fn apply_state(update: impl FnOnce(&mut (bool, bool))) -> Result<(), String> {
+    let mut guard = DESIRED_STATE
+        .lock()
+        .map_err(|e| format!("Failed to lock power state: {}", e))?;
     if POWER_SHUTTING_DOWN.load(Ordering::Acquire) {
         return Ok(());
     }
-    apply_state_with(&DESIRED_STATE, update, apply_backend)
+    update(&mut guard);
+    apply_backend(*guard)
 }
 
+#[cfg(test)]
 fn apply_state_with(
     state: &Mutex<(bool, bool)>,
     update: impl FnOnce(&mut (bool, bool)),
@@ -181,6 +184,7 @@ mod child_process_backend {
     fn spawn_inhibitor(sleep: bool, screen: bool) -> Result<Option<Child>, String> {
         let mut cmd = Command::new("caffeinate");
         cmd.args(caffeinate_args(sleep, screen));
+        cmd.arg("-w").arg(std::process::id().to_string());
         // caffeinate 是 macOS 自带工具，spawn 失败说明环境异常（不是「系统不支持」），
         // 上报给前端而不是静默无抑制。
         cmd.spawn().map(Some).map_err(|e| {
@@ -192,7 +196,9 @@ mod child_process_backend {
     /// 启动持有抑制的子进程；`Ok(None)` = 本平台无法抑制，降级为无抑制。
     #[cfg(target_os = "linux")]
     fn spawn_inhibitor(sleep: bool, screen: bool) -> Result<Option<Child>, String> {
+        use std::os::unix::process::CommandExt;
         let what = inhibit_what(sleep, screen);
+        let parent_pid = std::process::id() as libc::pid_t;
         let mut cmd = Command::new("systemd-inhibit");
         cmd.args([
             format!("--what={}", what),
@@ -202,6 +208,15 @@ mod child_process_backend {
             "sleep".to_string(),
             "infinity".to_string(),
         ]);
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
         // 非 systemd 系统（容器、Alpine 等）没有 systemd-inhibit：属预期情况，
         // 降级为「无抑制」而不是让前端开关报错。
         match cmd.spawn() {
