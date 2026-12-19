@@ -30,6 +30,8 @@ const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 30_000;
 const MIN_INVOKE_TIMEOUT_MS: u64 = 100;
 const MAX_INVOKE_TIMEOUT_MS: u64 = 300_000;
 const FINISHED_JOB_TTL_MS: i64 = 30 * 60 * 1000;
+const RUNNING_JOB_TTL_MS: i64 = 60 * 60 * 1000;
+const MAX_TOTAL_JOBS: usize = 256;
 /// Cap serialized page event payload well below protocol MAX_FRAME_BYTES (2 MiB).
 const MAX_PAGE_PAYLOAD_BYTES: usize = 1_280 * 1024;
 
@@ -56,6 +58,7 @@ struct PluginJobEntry {
     state: String,
     result: Option<Value>,
     error: Option<HostError>,
+    last_activity_ms: i64,
     finished_at_ms: Option<i64>,
     next_seq: u64,
     events: VecDeque<PluginJobEventDto>,
@@ -77,6 +80,7 @@ impl PluginJobEntry {
     ) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
+        self.last_activity_ms = now_ms();
         while self.events.len() >= MAX_JOB_EVENTS {
             self.events.pop_front();
         }
@@ -94,11 +98,57 @@ impl PluginJobEntry {
     fn snapshot(&self, after_seq: Option<u64>, limit: usize) -> PluginJobStatusDto {
         let latest_seq = self.latest_seq();
         let after = after_seq.unwrap_or(0);
+        let mut state = self.state.clone();
+        let mut result = self.result.clone();
+        let mut error = self.error.clone();
+        let result_bytes = result
+            .as_ref()
+            .and_then(|v| serde_json::to_vec(v).ok())
+            .map(|b| b.len())
+            .unwrap_or(0);
+        if result_bytes > MAX_PAGE_PAYLOAD_BYTES {
+            result = None;
+            if error.is_none() {
+                state = "failed".to_string();
+                error = Some(HostError::new(
+                    "response_too_large",
+                    format!(
+                        "plugin job result exceeded control frame budget ({result_bytes} > {MAX_PAGE_PAYLOAD_BYTES})"
+                    ),
+                ));
+            }
+        }
+        let error_bytes = error
+            .as_ref()
+            .and_then(|e| serde_json::to_vec(e).ok())
+            .map(|b| b.len())
+            .unwrap_or(0);
+        let event_budget = MAX_PAGE_PAYLOAD_BYTES
+            .saturating_sub(if result.is_some() { result_bytes } else { 0 })
+            .saturating_sub(error_bytes);
         let mut events = Vec::new();
         let mut used_bytes = 0usize;
         for ev in self.events.iter().filter(|ev| ev.seq > after).take(limit) {
             let approx = serde_json::to_vec(ev).map(|b| b.len()).unwrap_or(256);
-            if !events.is_empty() && used_bytes.saturating_add(approx) > MAX_PAGE_PAYLOAD_BYTES {
+            if approx > MAX_PAGE_PAYLOAD_BYTES {
+                if !events.is_empty() {
+                    break;
+                }
+                events.push(PluginJobEventDto {
+                    seq: ev.seq,
+                    timestamp_ms: ev.timestamp_ms,
+                    kind: ev.kind.clone(),
+                    message: Some("[event omitted: payload exceeded control frame limit]".into()),
+                    stream: ev.stream.clone(),
+                    progress: ev.progress,
+                    data: Some(json!({ "truncated": true, "originalBytes": approx })),
+                });
+                break;
+            }
+            if !events.is_empty() && used_bytes.saturating_add(approx) > event_budget {
+                break;
+            }
+            if events.is_empty() && approx > event_budget {
                 break;
             }
             used_bytes = used_bytes.saturating_add(approx);
@@ -116,9 +166,9 @@ impl PluginJobEntry {
             host: "local".to_string(),
             plugin_id: self.plugin_id.clone(),
             tool: self.tool.clone(),
-            state: self.state.clone(),
-            result: self.result.clone(),
-            error: self.error.clone(),
+            state,
+            result,
+            error,
             latest_seq,
             next_seq,
             events,
@@ -161,6 +211,17 @@ impl RemoteViewProxyEntry {
         let mut used_bytes = 0usize;
         for ev in self.events.iter().filter(|ev| ev.seq > after) {
             let approx = serde_json::to_vec(ev).map(|b| b.len()).unwrap_or(256);
+            if approx > MAX_PAGE_PAYLOAD_BYTES {
+                if !events.is_empty() {
+                    break;
+                }
+                events.push(RemoteViewEventDto {
+                    seq: ev.seq,
+                    kind: ev.kind.clone(),
+                    payload: json!({ "truncated": true, "originalBytes": approx }),
+                });
+                break;
+            }
             if !events.is_empty() && used_bytes.saturating_add(approx) > MAX_PAGE_PAYLOAD_BYTES {
                 break;
             }
@@ -396,9 +457,25 @@ impl PluginControlBridge {
         plugin_id: &str,
         tool: &str,
     ) -> Result<PluginJobStatusDto, HostError> {
+        let now = now_ms();
         let mut guard = self.jobs.lock().map_err(|_| {
             HostError::new("host_unavailable", "plugin job registry poisoned")
         })?;
+        guard.retain(|_, entry| {
+            if entry.state == "running" {
+                now.saturating_sub(entry.last_activity_ms) < RUNNING_JOB_TTL_MS
+            } else {
+                entry
+                    .finished_at_ms
+                    .is_none_or(|finished| now.saturating_sub(finished) < FINISHED_JOB_TTL_MS)
+            }
+        });
+        if guard.len() >= MAX_TOTAL_JOBS {
+            return Err(HostError::new(
+                "resource_exhausted",
+                format!("too many active/retained plugin jobs (limit {MAX_TOTAL_JOBS})"),
+            ));
+        }
         let entry = PluginJobEntry {
             owner,
             job_id: job_id.to_string(),
@@ -407,6 +484,7 @@ impl PluginControlBridge {
             state: "running".to_string(),
             result: None,
             error: None,
+            last_activity_ms: now,
             finished_at_ms: None,
             next_seq: 1,
             events: VecDeque::new(),
@@ -980,10 +1058,13 @@ impl PluginControlBridge {
         };
         let before = guard.len();
         guard.retain(|_, entry| {
-            entry.state == "running"
-                || entry
+            if entry.state == "running" {
+                now.saturating_sub(entry.last_activity_ms) < RUNNING_JOB_TTL_MS
+            } else {
+                entry
                     .finished_at_ms
                     .is_none_or(|finished| now.saturating_sub(finished) < FINISHED_JOB_TTL_MS)
+            }
         });
         before.saturating_sub(guard.len())
     }

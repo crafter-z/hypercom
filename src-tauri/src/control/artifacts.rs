@@ -18,6 +18,8 @@ pub const DEFAULT_ARTIFACT_TTL_MS: u64 = 30 * 60 * 1000;
 pub const MAX_ARTIFACT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MIN_ARTIFACT_TTL_MS: u64 = 1_000;
 const STALE_UPLOAD_IDLE_MS: i64 = 30 * 60 * 1000;
+const MAX_CONCURRENT_UPLOADS: usize = 32;
+const MAX_TOTAL_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
 
 struct PendingUpload {
     owner: ControlPrincipal,
@@ -52,6 +54,24 @@ impl ArtifactStore {
         }
     }
 
+    fn total_bytes_usage(&self) -> u64 {
+        let committed_bytes = self
+            .committed
+            .lock()
+            .map(|g| g.values().map(|a| a.info.size_bytes).fold(0u64, u64::saturating_add))
+            .unwrap_or(0);
+        let in_progress_bytes = self
+            .in_progress
+            .lock()
+            .map(|g| {
+                g.values()
+                    .map(|p| p.total_bytes.unwrap_or(p.written_bytes).max(p.written_bytes))
+                    .fold(0u64, u64::saturating_add)
+            })
+            .unwrap_or(0);
+        committed_bytes.saturating_add(in_progress_bytes)
+    }
+
     pub(crate) fn begin(
         &self,
         owner: ControlPrincipal,
@@ -59,6 +79,28 @@ impl ArtifactStore {
         total_bytes: Option<u64>,
         ttl_ms: Option<u64>,
     ) -> Result<String, HostError> {
+        let _ = self.reap_expired();
+        let existing_total = self.total_bytes_usage();
+        let requested = total_bytes.unwrap_or(0);
+        if existing_total.saturating_add(requested) > MAX_TOTAL_ARTIFACT_BYTES {
+            return Err(HostError::new(
+                "resource_exhausted",
+                format!(
+                    "artifact storage quota exceeded (limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)"
+                ),
+            ));
+        }
+        {
+            let guard = self.in_progress.lock().map_err(|_| {
+                HostError::new("host_unavailable", "artifact upload table poisoned")
+            })?;
+            if guard.len() >= MAX_CONCURRENT_UPLOADS {
+                return Err(HostError::new(
+                    "resource_exhausted",
+                    format!("too many concurrent artifact uploads (limit {MAX_CONCURRENT_UPLOADS})"),
+                ));
+            }
+        }
         ensure_private_artifact_dir(&self.base_dir)?;
         let safe_name = sanitize_artifact_name(name);
         let upload_id = Uuid::new_v4().to_string();
@@ -85,7 +127,7 @@ impl ArtifactStore {
         let pending = PendingUpload {
             owner,
             name: safe_name,
-            part_path,
+            part_path: part_path.clone(),
             file: Some(file),
             written_bytes: 0,
             total_bytes,
@@ -95,8 +137,17 @@ impl ArtifactStore {
         };
 
         let mut guard = self.in_progress.lock().map_err(|_| {
+            let _ = fs::remove_file(&part_path);
             HostError::new("host_unavailable", "artifact upload table poisoned")
         })?;
+        if guard.len() >= MAX_CONCURRENT_UPLOADS {
+            drop(pending);
+            let _ = fs::remove_file(&part_path);
+            return Err(HostError::new(
+                "resource_exhausted",
+                format!("too many concurrent artifact uploads (limit {MAX_CONCURRENT_UPLOADS})"),
+            ));
+        }
         guard.insert(upload_id.clone(), pending);
         Ok(upload_id)
     }
@@ -119,9 +170,19 @@ impl ArtifactStore {
             ));
         }
 
+        let committed_bytes = self
+            .committed
+            .lock()
+            .map(|g| g.values().map(|a| a.info.size_bytes).fold(0u64, u64::saturating_add))
+            .unwrap_or(0);
         let mut guard = self.in_progress.lock().map_err(|_| {
             HostError::new("host_unavailable", "artifact upload table poisoned")
         })?;
+        let other_in_progress_bytes = guard
+            .iter()
+            .filter(|(id, _)| id.as_str() != upload_id)
+            .map(|(_, p)| p.total_bytes.unwrap_or(p.written_bytes).max(p.written_bytes))
+            .fold(0u64, u64::saturating_add);
         let pending = guard
             .get_mut(upload_id)
             .filter(|entry| &entry.owner == owner)
@@ -148,6 +209,17 @@ impl ArtifactStore {
                     format!("artifact upload exceeds declared totalBytes ({next_written} > {total})"),
                 ));
             }
+        }
+        let projected_total = committed_bytes
+            .saturating_add(other_in_progress_bytes)
+            .saturating_add(pending.total_bytes.unwrap_or(next_written).max(next_written));
+        if projected_total > MAX_TOTAL_ARTIFACT_BYTES {
+            return Err(HostError::new(
+                "resource_exhausted",
+                format!(
+                    "artifact storage quota exceeded (limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)"
+                ),
+            ));
         }
 
         let file = pending.file.as_mut().ok_or_else(|| {

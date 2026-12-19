@@ -108,6 +108,7 @@ struct LiveHostEntry {
     profile: RemoteProfile,
     host_id: String,
     rpc_client: Arc<tokio::sync::Mutex<AsyncControlClient>>,
+    long_rpc_client: Arc<tokio::sync::Mutex<Option<AsyncControlClient>>>,
     view_client: Arc<tokio::sync::Mutex<Option<AsyncControlClient>>>,
     refresh_notify: Arc<Notify>,
     refresh_requested: Arc<AtomicBool>,
@@ -366,6 +367,7 @@ impl RemoteClientManager {
         let (stop_tx, stop_rx) = watch::channel(false);
         let host_id = rpc_client.host_id().to_owned();
         let rpc_client = Arc::new(tokio::sync::Mutex::new(rpc_client));
+        let long_rpc_client = Arc::new(tokio::sync::Mutex::new(None));
         let view_client = Arc::new(tokio::sync::Mutex::new(None));
         let refresh_notify = Arc::new(Notify::new());
         let refresh_requested = Arc::new(AtomicBool::new(false));
@@ -397,6 +399,7 @@ impl RemoteClientManager {
                 profile,
                 host_id,
                 rpc_client,
+                long_rpc_client,
                 view_client,
                 refresh_notify,
                 refresh_requested,
@@ -622,12 +625,19 @@ impl RemoteClientManager {
         profile_id: &str,
         cmd: ControlCommand,
     ) -> Result<serde_json::Value, HostError> {
-        let (rpc, profile, expected_host_id) = {
+        let is_long_running = matches!(
+            cmd,
+            ControlCommand::InvokePluginTool { .. }
+                | ControlCommand::PollPluginJob { .. }
+                | ControlCommand::PollEvents { .. }
+        );
+        let (rpc, long_rpc, profile, expected_host_id) = {
             let live = self.live.lock().await;
             live.get(profile_id)
                 .map(|entry| {
                     (
                         Arc::clone(&entry.rpc_client),
+                        Arc::clone(&entry.long_rpc_client),
                         entry.profile.clone(),
                         entry.host_id.clone(),
                     )
@@ -639,6 +649,24 @@ impl RemoteClientManager {
                     )
                 })?
         };
+        if is_long_running {
+            let mut guard = long_rpc.lock().await;
+            if guard.as_ref().is_none_or(|c| !c.is_connected()) {
+                let fresh = AsyncControlClient::connect_remote(&profile).await?;
+                if fresh.host_id() != expected_host_id {
+                    return Err(HostError::new(
+                        "host_unavailable",
+                        "remote host restarted; reconnect explicitly",
+                    ));
+                }
+                *guard = Some(fresh);
+            }
+            return guard
+                .as_mut()
+                .expect("long rpc client initialized above")
+                .call(cmd)
+                .await;
+        }
         let mut client = rpc.lock().await;
         Self::ensure_rpc_connected(&mut client, &profile, &expected_host_id).await?;
         client.call(cmd).await

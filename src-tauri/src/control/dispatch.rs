@@ -25,6 +25,9 @@ use super::plugin_bridge::ResolvedArtifactDto;
 use super::{Actor, ControlHub, ControlPrincipal, RemoteLeaseTrack};
 
 const MAX_NOTE_BYTES: usize = 4096;
+const DEFAULT_REMOTE_LOAN_TTL_MS: u64 = 5 * 60 * 1000;
+const MIN_REMOTE_LOAN_TTL_MS: u64 = 1_000;
+const MAX_REMOTE_LOAN_TTL_MS: u64 = 60 * 60 * 1000;
 
 pub(crate) fn loan_meta_to_dto(
     port_id: &str,
@@ -501,15 +504,25 @@ impl ControlHub {
                 TargetPort::Remote {
                     profile_id,
                     port_id: remote_port_id,
-                    ..
+                    namespaced_port_id,
                 } => {
-                    self.forward_to_remote(
-                        profile_id,
-                        ControlCommand::ReclaimLoan {
-                            port_id: remote_port_id.to_string(),
-                        },
-                    )
-                    .await
+                    let res = self
+                        .forward_to_remote(
+                            profile_id,
+                            ControlCommand::ReclaimLoan {
+                                port_id: remote_port_id.to_string(),
+                            },
+                        )
+                        .await;
+                    if res.is_ok() {
+                        if let Ok(mut leases) = self.remote_leases.lock() {
+                            leases.retain(|_, track| {
+                                !(track.profile_id == profile_id
+                                    && track.namespaced_port_id == namespaced_port_id)
+                            });
+                        }
+                    }
+                    res
                 }
             },
             ControlCommand::ListLoans => {
@@ -960,22 +973,34 @@ impl ControlHub {
         let manager = Arc::clone(&self.serial_manager);
         let pid = port_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), HostError> {
-            let mut mgr = manager
-                .lock()
-                .map_err(|err| HostError::new("host_unavailable", err))?;
-            if let Some(expected) = expected_generation {
-                mgr.check_control_generation(&pid, expected)
-                    .map_err(|err| HostError::new("generation_changed", err))?;
+            let (generation, write_port, parsed) = {
+                let mgr = manager
+                    .lock()
+                    .map_err(|err| HostError::new("host_unavailable", err))?;
+                mgr.prepare_set_params(
+                    &pid,
+                    expected_generation,
+                    args.baud_rate,
+                    args.data_bits,
+                    &args.parity,
+                    &args.stop_bits,
+                    &args.handshake,
+                )
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("generation") || msg.contains("changed") {
+                        HostError::new("generation_changed", msg)
+                    } else {
+                        HostError::new("serial_error", msg)
+                    }
+                })?
+            };
+            serial::SerialManager::apply_params_unlocked(&write_port, &pid, &parsed)
+                .map_err(|err| HostError::new("serial_error", err))?;
+            if let Ok(mut mgr) = manager.lock() {
+                mgr.commit_set_params(&pid, generation, parsed);
             }
-            mgr.set_params(
-                &pid,
-                args.baud_rate,
-                args.data_bits,
-                &args.parity,
-                &args.stop_bits,
-                &args.handshake,
-            )
-            .map_err(|err| HostError::new("serial_error", err))
+            Ok(())
         })
         .await
         .map_err(|err| {
@@ -996,18 +1021,26 @@ impl ControlHub {
         let manager = Arc::clone(&self.serial_manager);
         let pid = port_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), HostError> {
-            let mut mgr = manager
-                .lock()
-                .map_err(|err| HostError::new("host_unavailable", err))?;
-            mgr.set_flow_control(&pid, dtr, rts, expected_generation)
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    if msg.contains("generation") || msg.contains("changed") {
-                        HostError::new("generation_changed", msg)
-                    } else {
-                        HostError::new("serial_error", msg)
-                    }
-                })
+            let (generation, write_port) = {
+                let mgr = manager
+                    .lock()
+                    .map_err(|err| HostError::new("host_unavailable", err))?;
+                mgr.prepare_set_flow_control(&pid, expected_generation)
+                    .map_err(|err| {
+                        let msg = err.to_string();
+                        if msg.contains("generation") || msg.contains("changed") {
+                            HostError::new("generation_changed", msg)
+                        } else {
+                            HostError::new("serial_error", msg)
+                        }
+                    })?
+            };
+            serial::SerialManager::apply_flow_control_unlocked(&write_port, dtr, rts)
+                .map_err(|err| HostError::new("serial_error", err))?;
+            if let Ok(mut mgr) = manager.lock() {
+                mgr.commit_set_flow_control(&pid, generation, dtr, rts);
+            }
+            Ok(())
         })
         .await
         .map_err(|err| {
@@ -1251,7 +1284,20 @@ impl ControlHub {
         let owner_tag = if connection_bound {
             actor.conn_owner().to_string()
         } else {
-            format!("detached:{}", Uuid::new_v4())
+            match actor {
+                Actor::Remote { peer, .. } => {
+                    format!("remote:{}:detached:{}", peer.id(), Uuid::new_v4())
+                }
+                Actor::Local { .. } => format!("detached:{}", Uuid::new_v4()),
+            }
+        };
+        let effective_ttl_ms = match actor {
+            Actor::Remote { .. } => Some(
+                ttl_ms
+                    .unwrap_or(DEFAULT_REMOTE_LOAN_TTL_MS)
+                    .clamp(MIN_REMOTE_LOAN_TTL_MS, MAX_REMOTE_LOAN_TTL_MS),
+            ),
+            Actor::Local { .. } => ttl_ms,
         };
 
         let meta = self
@@ -1264,7 +1310,7 @@ impl ControlHub {
                     holder: holder_trimmed,
                     reason,
                     expected_generation,
-                    ttl_ms,
+                    ttl_ms: effective_ttl_ms,
                     auto_reopen,
                     owner_tag,
                     connection_bound,
@@ -1303,9 +1349,14 @@ impl ControlHub {
     ) -> Result<Value, HostError> {
         if let Some((port_id, generation, _, _)) = self.lease_registry.get_entry(lease_id) {
             actor.check_access(Access::Loan, Some(&port_id))?;
+            let effective_extend = match actor {
+                Actor::Remote { .. } => extend_ttl_ms
+                    .map(|ms| ms.clamp(MIN_REMOTE_LOAN_TTL_MS, MAX_REMOTE_LOAN_TTL_MS)),
+                Actor::Local { .. } => extend_ttl_ms,
+            };
             let meta = self
                 .lease_registry
-                .heartbeat(&self.serial_manager, lease_id, extend_ttl_ms)
+                .heartbeat(&self.serial_manager, lease_id, effective_extend)
                 .map_err(map_lease_error)?;
             return to_json(loan_meta_to_dto(&port_id, generation, meta));
         }

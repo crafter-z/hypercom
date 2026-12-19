@@ -18,7 +18,8 @@ use uuid::Uuid;
 use hypercom_protocol::{
     Access, ConfigEntityDeleteDto, ConfigEntityMutationDto, ConfigSnapshotDto, ControlCommand,
     DiagLogResultDto, HostError, LogFileInfoDto, LogReadResultDto, PortRef,
-    SerialFileTransferDto, MAX_LOG_READ_BYTES, MAX_POLL_MS, MAX_SERIAL_FILE_CHUNK_BYTES,
+    SerialFileTransferDto, MAX_FRAME_BYTES, MAX_LOG_READ_BYTES, MAX_POLL_MS,
+    MAX_SERIAL_FILE_CHUNK_BYTES,
 };
 
 use crate::commands::{
@@ -35,6 +36,36 @@ use super::{Actor, ControlHub, ControlPrincipal};
 
 const FINISHED_TRANSFER_TTL_MS: i64 = 30 * 60 * 1000;
 const MAX_FINISHED_TRANSFERS: usize = 256;
+/// Keep serialized control replies comfortably below MAX_FRAME_BYTES (2 MiB).
+const MAX_SAFE_REPLY_JSON_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
+
+fn truncate_diag_content_for_frame(mut content: String, max_json_bytes: usize) -> String {
+    let fits = |s: &str| serde_json::to_vec(s).map(|b| b.len()).unwrap_or(usize::MAX) <= max_json_bytes;
+    if fits(&content) {
+        return content;
+    }
+    const MARKER: &str = "...[truncated older diagnostic log lines to fit control frame limit]...\n";
+    let target_budget = max_json_bytes.saturating_sub(MARKER.len() * 2);
+    while content.len() > 1 && !fits(&content) {
+        let drop_at = (content.len() / 2).max(1);
+        let mut split = drop_at;
+        while split < content.len() && !content.is_char_boundary(split) {
+            split += 1;
+        }
+        if let Some(nl) = content[split..].find('\n') {
+            content.drain(..split + nl + 1);
+        } else {
+            content.drain(..split);
+        }
+        if content.len() <= target_budget && fits(&content) {
+            break;
+        }
+    }
+    if content.is_empty() {
+        return MARKER.to_string();
+    }
+    format!("{MARKER}{content}")
+}
 
 #[derive(Clone)]
 struct SerialFileTransferEntry {
@@ -906,20 +937,33 @@ impl ControlHub {
                             total_read += n;
                         }
                     }
-                    let next_offset = start.saturating_add(buf.len() as u64);
-                    let eof = next_offset >= total_bytes;
                     let rel_path = normalize_rel_path(&target_canon, &root_canon);
-                    Ok(LogReadResultDto {
-                        path: target_canon.to_string_lossy().into_owned(),
-                        rel_path,
-                        port_id,
-                        total_bytes,
-                        offset: start,
-                        next_offset,
-                        eof,
-                        data_base64: STANDARD.encode(&buf),
-                        text: String::from_utf8_lossy(&buf).into_owned(),
-                    })
+                    let build_dto = |slice: &[u8]| {
+                        let next_offset = start.saturating_add(slice.len() as u64);
+                        let eof = next_offset >= total_bytes;
+                        LogReadResultDto {
+                            path: target_canon.to_string_lossy().into_owned(),
+                            rel_path: rel_path.clone(),
+                            port_id: port_id.clone(),
+                            total_bytes,
+                            offset: start,
+                            next_offset,
+                            eof,
+                            data_base64: STANDARD.encode(slice),
+                            text: String::from_utf8_lossy(slice).into_owned(),
+                        }
+                    };
+                    let mut dto = build_dto(&buf);
+                    while buf.len() > 1
+                        && serde_json::to_vec(&dto)
+                            .map(|b| b.len())
+                            .unwrap_or(usize::MAX)
+                            > MAX_SAFE_REPLY_JSON_BYTES
+                    {
+                        buf.truncate(buf.len() / 2);
+                        dto = build_dto(&buf);
+                    }
+                    Ok(dto)
                 })
                 .await
                 .map_err(|err| {
@@ -1029,11 +1073,15 @@ impl ControlHub {
             HostError::new("host_unavailable", "diagnostic logger is not attached")
         })?;
         let lines_requested = limit.unwrap_or(2000).clamp(1, 20_000);
+        let path_str = diag.file_path().display().to_string();
+        let overhead = path_str.len().saturating_add(256);
+        let content_budget = MAX_SAFE_REPLY_JSON_BYTES.saturating_sub(overhead);
+        let content = truncate_diag_content_for_frame(diag.read(lines_requested), content_budget);
         to_json(DiagLogResultDto {
-            path: diag.file_path().display().to_string(),
+            path: path_str,
             enabled: diag.is_enabled(),
             lines_requested,
-            content: diag.read(lines_requested),
+            content,
         })
     }
 

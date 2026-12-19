@@ -8,19 +8,121 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use hypercom_protocol::{
     build_tls_acceptor, read_frame, validate_remote_endpoint, write_frame, Authority, BoxedStream,
     ControlCommand, HostError, LocalListener, Peer, RemoteStatusDto, ReplyEnvelope, CONTROL_ALPN,
-    PROTOCOL_VERSION,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 
 use super::{Actor, ControlHub, RemoteServerHandle};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_REMOTE_CONNECTIONS: usize = 64;
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn configure_tcp_socket(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let enabled: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&enabled) as libc::socklen_t,
+            );
+        }
+    }
+}
+
+struct RemoteConnGuard {
+    hub: Arc<ControlHub>,
+    conn_owner: String,
+    cleaned: bool,
+}
+
+impl RemoteConnGuard {
+    fn new(hub: Arc<ControlHub>, conn_owner: String) -> Self {
+        Self {
+            hub,
+            conn_owner,
+            cleaned: false,
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        self.hub
+            .lease_registry
+            .release_by_owner(Some(&self.hub.event_hub), &self.conn_owner)
+            .await;
+        let app = self.hub.app_handle();
+        self.hub
+            .plugin_bridge
+            .close_remote_views_by_owner(app.as_ref(), &self.conn_owner);
+    }
+}
+
+impl Drop for RemoteConnGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        let hub = Arc::clone(&self.hub);
+        let owner = std::mem::take(&mut self.conn_owner);
+        let app = hub.app_handle();
+        hub.plugin_bridge
+            .close_remote_views_by_owner(app.as_ref(), &owner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                hub.lease_registry
+                    .release_by_owner(Some(&hub.event_hub), &owner)
+                    .await;
+            });
+        }
+    }
+}
+
+fn encode_reply_within_limit(reply: &ReplyEnvelope) -> std::io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(reply).map_err(std::io::Error::other)?;
+    if bytes.len() <= MAX_FRAME_BYTES {
+        return Ok(bytes);
+    }
+    let fallback = ReplyEnvelope::err(HostError::new(
+        "response_too_large",
+        format!(
+            "control reply exceeded max frame size ({} > {})",
+            bytes.len(),
+            MAX_FRAME_BYTES
+        ),
+    ));
+    serde_json::to_vec(&fallback).map_err(std::io::Error::other)
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
 
 struct ClientCountGuard(Arc<AtomicUsize>);
 
@@ -119,14 +221,17 @@ impl ControlHub {
                 )),
             };
 
-            let reply_bytes = match serde_json::to_vec(&reply) {
+            let reply_bytes = match encode_reply_within_limit(&reply) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     log::error!("Failed to serialize local control reply: {err}");
                     break;
                 }
             };
-            if write_frame(&mut stream, &reply_bytes).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut stream, &reply_bytes)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -206,25 +311,36 @@ impl ControlHub {
 
         let task = tokio::spawn(async move {
             let mut conns = JoinSet::new();
+            let conn_limit = Arc::new(Semaphore::new(MAX_REMOTE_CONNECTIONS));
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((tcp, peer_addr)) => {
-                                let _ = tcp.set_nodelay(true);
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    log::warn!("Remote TLS connection limit ({MAX_REMOTE_CONNECTIONS}) reached; rejecting {peer_addr}");
+                                    drop(tcp);
+                                    continue;
+                                };
+                                configure_tcp_socket(&tcp);
                                 let conn_hub = Arc::clone(&hub);
                                 let conn_auth = Arc::clone(&auth_clone);
                                 let conn_acceptor = acceptor.clone();
                                 let conn_clients = Arc::clone(&clients_clone);
-                                let conn_stop = stop_rx.clone();
+                                let mut conn_stop = stop_rx.clone();
+                                let mut conn_shutdown = shutdown_rx.clone();
                                 conns.spawn(async move {
-                                    let Ok(Ok(tls)) = tokio::time::timeout(
-                                        HANDSHAKE_TIMEOUT,
-                                        conn_acceptor.accept(tcp),
-                                    )
-                                    .await
-                                    else {
-                                        return;
+                                    let _permit = permit;
+                                    let tls = tokio::select! {
+                                        res = tokio::time::timeout(
+                                            HANDSHAKE_TIMEOUT,
+                                            conn_acceptor.accept(tcp),
+                                        ) => match res {
+                                            Ok(Ok(tls)) => tls,
+                                            _ => return,
+                                        },
+                                        _ = wait_watch_true(&mut conn_stop) => return,
+                                        _ = wait_watch_true(&mut conn_shutdown) => return,
                                     };
                                     if tls.get_ref().1.alpn_protocol() != Some(CONTROL_ALPN) {
                                         return;
@@ -236,6 +352,7 @@ impl ControlHub {
                                         peer_addr,
                                         conn_clients,
                                         conn_stop,
+                                        conn_shutdown,
                                     )
                                     .await;
                                 });
@@ -260,7 +377,16 @@ impl ControlHub {
                 }
             }
             drop(listener);
-            while conns.join_next().await.is_some() {}
+            if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, async {
+                while conns.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                log::warn!("Remote TLS connections exceeded shutdown grace window; aborting remaining tasks");
+                conns.abort_all();
+                while conns.join_next().await.is_some() {}
+            }
         });
 
         let mut guard = self.remote_state.lock().await;
@@ -326,20 +452,28 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
     peer_addr: SocketAddr,
     clients: Arc<AtomicUsize>,
     mut stop_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let first_frame = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut tls)).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => return,
+    let first_frame = tokio::select! {
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut tls)) => match res {
+            Ok(Ok(bytes)) => bytes,
+            _ => return,
+        },
+        _ = wait_watch_true(&mut stop_rx) => return,
+        _ = wait_watch_true(&mut shutdown_rx) => return,
     };
     let first_cmd = match serde_json::from_slice::<ControlCommand>(&first_frame) {
         Ok(cmd) => cmd,
         Err(err) => {
-            let _ = send_reply(
+            let _ = send_reply_with_cancel(
                 &mut tls,
                 &ReplyEnvelope::err(HostError::new(
                     "invalid_request",
                     format!("invalid remote handshake frame: {err}"),
                 )),
+                &mut stop_rx,
+                &mut shutdown_rx,
+                None,
             )
             .await;
             return;
@@ -362,7 +496,8 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     Err(err) => ReplyEnvelope::err(err),
                 }
             };
-            let _ = send_reply(&mut tls, &reply).await;
+            let _ = send_reply_with_cancel(&mut tls, &reply, &mut stop_rx, &mut shutdown_rx, None)
+                .await;
             return;
         }
         ControlCommand::Authenticate {
@@ -371,12 +506,15 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
             token,
         } => {
             if server_id != authority.server_id() {
-                let _ = send_reply(
+                let _ = send_reply_with_cancel(
                     &mut tls,
                     &ReplyEnvelope::err(HostError::new(
                         "pin_mismatch",
                         "remote Host serverId does not match profile",
                     )),
+                    &mut stop_rx,
+                    &mut shutdown_rx,
+                    None,
                 )
                 .await;
                 return;
@@ -397,24 +535,37 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             "remotePluginViews": true,
                         }
                     }));
-                    if send_reply(&mut tls, &reply).await.is_err() {
+                    if send_reply_with_cancel(&mut tls, &reply, &mut stop_rx, &mut shutdown_rx, None)
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     peer
                 }
                 Err(err) => {
-                    let _ = send_reply(&mut tls, &ReplyEnvelope::err(err)).await;
+                    let _ = send_reply_with_cancel(
+                        &mut tls,
+                        &ReplyEnvelope::err(err),
+                        &mut stop_rx,
+                        &mut shutdown_rx,
+                        None,
+                    )
+                    .await;
                     return;
                 }
             }
         }
         _ => {
-            let _ = send_reply(
+            let _ = send_reply_with_cancel(
                 &mut tls,
                 &ReplyEnvelope::err(HostError::new(
                     "unauthorized",
                     "first remote command must be pair or authenticate",
                 )),
+                &mut stop_rx,
+                &mut shutdown_rx,
+                None,
             )
             .await;
             return;
@@ -424,8 +575,8 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
     clients.fetch_add(1, Ordering::AcqRel);
     let _client_guard = ClientCountGuard(clients);
     let conn_owner = format!("remote:{}:{}", peer.id(), Uuid::new_v4());
+    let mut conn_guard = RemoteConnGuard::new(Arc::clone(&hub), conn_owner.clone());
     let mut revoked_rx = peer.revoked();
-    let mut shutdown_rx = hub.shutdown_tx.subscribe();
     log::info!(
         "Remote client '{}' ({}) authenticated from {}",
         peer.label(),
@@ -439,9 +590,9 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         let frame_bytes = tokio::select! {
-            res = read_frame(&mut tls) => match res {
-                Ok(bytes) => bytes,
-                Err(_) => break,
+            res = tokio::time::timeout(IDLE_READ_TIMEOUT, read_frame(&mut tls)) => match res {
+                Ok(Ok(bytes)) => bytes,
+                _ => break,
             },
             _ = revoked_rx.changed() => {
                 if *revoked_rx.borrow() {
@@ -465,7 +616,14 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
         if let Err(err) = peer.require_active() {
-            let _ = send_reply(&mut tls, &ReplyEnvelope::err(err)).await;
+            let _ = send_reply_with_cancel(
+                &mut tls,
+                &ReplyEnvelope::err(err),
+                &mut stop_rx,
+                &mut shutdown_rx,
+                Some(&mut revoked_rx),
+            )
+            .await;
             break;
         }
 
@@ -475,7 +633,13 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     peer: Arc::clone(&peer),
                     conn_owner: conn_owner.clone(),
                 };
-                ReplyEnvelope::from(hub.dispatch_remote_command(cmd, actor).await)
+                let outcome = tokio::select! {
+                    res = hub.dispatch_remote_command(cmd, actor) => res,
+                    _ = wait_watch_true(&mut revoked_rx) => break,
+                    _ = wait_watch_true(&mut stop_rx) => break,
+                    _ = wait_watch_true(&mut shutdown_rx) => break,
+                };
+                ReplyEnvelope::from(outcome)
             }
             Err(err) => ReplyEnvelope::err(HostError::new(
                 "invalid_request",
@@ -486,25 +650,49 @@ async fn serve_remote_stream<S: AsyncRead + AsyncWrite + Unpin>(
         if peer.is_revoked() || *stop_rx.borrow() || *shutdown_rx.borrow() {
             break;
         }
-        if send_reply(&mut tls, &reply).await.is_err() {
+        if send_reply_with_cancel(
+            &mut tls,
+            &reply,
+            &mut stop_rx,
+            &mut shutdown_rx,
+            Some(&mut revoked_rx),
+        )
+        .await
+        .is_err()
+        {
             break;
         }
     }
 
-    hub.lease_registry
-        .release_by_owner(Some(&hub.event_hub), &conn_owner)
-        .await;
-    let app = hub.app_handle();
-    hub.plugin_bridge
-        .close_remote_views_by_owner(app.as_ref(), &conn_owner);
+    conn_guard.cleanup().await;
 }
 
-async fn send_reply<S: AsyncRead + AsyncWrite + Unpin>(
+async fn send_reply_with_cancel<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     reply: &ReplyEnvelope,
+    stop_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    revoked_rx: Option<&mut watch::Receiver<bool>>,
 ) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(reply).map_err(std::io::Error::other)?;
-    write_frame(stream, &bytes).await
+    let bytes = encode_reply_within_limit(reply)?;
+    let write_fut = tokio::time::timeout(WRITE_TIMEOUT, write_frame(stream, &bytes));
+    match revoked_rx {
+        Some(revoked) => {
+            tokio::select! {
+                res = write_fut => res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "remote reply write timed out"))?,
+                _ = wait_watch_true(revoked) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "remote client revoked")),
+                _ = wait_watch_true(stop_rx) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "remote listener stopping")),
+                _ = wait_watch_true(shutdown_rx) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "host shutting down")),
+            }
+        }
+        None => {
+            tokio::select! {
+                res = write_fut => res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "remote reply write timed out"))?,
+                _ = wait_watch_true(stop_rx) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "remote listener stopping")),
+                _ = wait_watch_true(shutdown_rx) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "host shutting down")),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

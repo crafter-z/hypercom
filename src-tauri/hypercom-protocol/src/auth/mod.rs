@@ -416,7 +416,16 @@ impl ProfileStore {
             if Self::validate_profile_id(stem).is_err() {
                 continue;
             }
-            let profile = load_profile(&path)?;
+            let profile = match load_profile(&path) {
+                Ok(profile) => profile,
+                Err(err) => {
+                    eprintln!(
+                        "[hypercom-protocol] skipping unreadable remote profile '{}': {err}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
             profiles.push(StoredProfile {
                 id: stem.to_owned(),
                 profile,
