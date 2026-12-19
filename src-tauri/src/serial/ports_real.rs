@@ -627,6 +627,77 @@ pub(super) fn write_handle(
     })
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedSerialParams {
+    pub(crate) baud_rate: u32,
+    pub(crate) data_bits: u8,
+    pub(crate) parity: String,
+    pub(crate) stop_bits: String,
+    pub(crate) handshake: String,
+    data_bits_value: serialport::DataBits,
+    parity_value: serialport::Parity,
+    stop_bits_value: serialport::StopBits,
+    flow_control_value: serialport::FlowControl,
+}
+
+pub(crate) fn parse_serial_params(
+    baud_rate: u32,
+    data_bits: u8,
+    parity: &str,
+    stop_bits: &str,
+    handshake: &str,
+) -> anyhow::Result<ParsedSerialParams> {
+    Ok(ParsedSerialParams {
+        baud_rate,
+        data_bits,
+        parity: parity.to_string(),
+        stop_bits: stop_bits.to_string(),
+        handshake: handshake.to_string(),
+        data_bits_value: parse_data_bits(data_bits)?,
+        parity_value: parse_parity(parity)?,
+        stop_bits_value: parse_stop_bits(stop_bits)?,
+        flow_control_value: parse_flow_control(handshake)?,
+    })
+}
+
+pub(crate) fn apply_params_to_port(
+    port: &mut dyn serialport::SerialPort,
+    port_id: &str,
+    params: &ParsedSerialParams,
+) -> anyhow::Result<()> {
+    // Only the writer owns settings changes. Do not wait for the reader:
+    // its timeout/re-read loop can starve a std::Mutex waiter indefinitely,
+    // pinning both the write lock and the global manager lock. Device-level
+    // settings also apply to the cloned read handle without borrowing it.
+    port.set_baud_rate(params.baud_rate)?;
+    // 无条件应用帧格式与流控：仅在非默认值时才设置会导致无法从
+    // 7E1 / 硬件流控等配置改回 8N1 / None 默认值。
+    port.set_data_bits(params.data_bits_value)?;
+    port.set_parity(params.parity_value)?;
+    port.set_stop_bits(params.stop_bits_value)?;
+    port.set_flow_control(params.flow_control_value)?;
+    log::info!(
+        "Params set for {}: baud={}, data_bits={}, parity={}, stop_bits={}, handshake={}",
+        port_id,
+        params.baud_rate,
+        params.data_bits,
+        params.parity,
+        params.stop_bits,
+        params.handshake
+    );
+    Ok(())
+}
+
+pub(crate) fn apply_flow_control_to_port(
+    port: &mut dyn serialport::SerialPort,
+    dtr: bool,
+    rts: bool,
+) -> anyhow::Result<()> {
+    port.write_data_terminal_ready(dtr)?;
+    port.write_request_to_send(rts)?;
+    Ok(())
+}
+
 /// 修改串口参数（完整）。
 pub(super) fn set_params(
     manager: &mut SerialManager,
@@ -639,51 +710,28 @@ pub(super) fn set_params(
 ) -> anyhow::Result<()> {
     // 先解析全部参数：非法值必须在触碰设备之前报错——否则波特率已生效、校验位才
     // 失败，设备会停在半套参数上。
-    let data_bits_value = parse_data_bits(data_bits)?;
-    let parity_value = parse_parity(parity)?;
-    let stop_bits_value = parse_stop_bits(stop_bits)?;
-    let flow_control_value = parse_flow_control(handshake)?;
+    let parsed = parse_serial_params(baud_rate, data_bits, parity, stop_bits, handshake)?;
 
     {
         let handle = manager
             .ports
             .get(port_id)
             .ok_or_else(|| anyhow::anyhow!("Port not found: {}", port_id))?;
-        // Only the writer owns settings changes. Do not wait for the reader:
-        // its timeout/re-read loop can starve a std::Mutex waiter indefinitely,
-        // pinning both the write lock and the global manager lock. Device-level
-        // settings also apply to the cloned read handle without borrowing it.
         let mut port = handle
             .write_port
             .lock()
             .map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
-        port.set_baud_rate(baud_rate)?;
-        // 无条件应用帧格式与流控：仅在非默认值时才设置会导致无法从
-        // 7E1 / 硬件流控等配置改回 8N1 / None 默认值。
-        port.set_data_bits(data_bits_value)?;
-        port.set_parity(parity_value)?;
-        port.set_stop_bits(stop_bits_value)?;
-        port.set_flow_control(flow_control_value)?;
+        apply_params_to_port(&mut **port, port_id, &parsed)?;
     }
 
     // 同步更新重连参数缓存
     if let Some(params) = manager.last_params.get_mut(port_id) {
-        params.baud_rate = baud_rate;
-        params.data_bits = data_bits;
-        params.parity = parity.to_string();
-        params.stop_bits = stop_bits.to_string();
-        params.handshake = handshake.to_string();
+        params.baud_rate = parsed.baud_rate;
+        params.data_bits = parsed.data_bits;
+        params.parity = parsed.parity;
+        params.stop_bits = parsed.stop_bits;
+        params.handshake = parsed.handshake;
     }
-
-    log::info!(
-        "Params set for {}: baud={}, data_bits={}, parity={}, stop_bits={}, handshake={}",
-        port_id,
-        baud_rate,
-        data_bits,
-        parity,
-        stop_bits,
-        handshake
-    );
     Ok(())
 }
 
@@ -712,9 +760,7 @@ pub(super) fn set_flow_control(
         .write_port
         .lock()
         .map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
-    port.write_data_terminal_ready(dtr)?;
-    port.write_request_to_send(rts)?;
-    Ok(())
+    apply_flow_control_to_port(&mut **port, dtr, rts)
 }
 
 /// 读线程主体：独占读句柄，读到的字节派发为 RX 事件，退出时派发状态与重连提示。
@@ -745,7 +791,14 @@ fn read_loop(
         // cloned write handle, so an idle blocking read cannot hold up either.
         let outcome = match read_port.read(&mut buffer) {
             Ok(n) => ReadOutcome::Data(n),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => ReadOutcome::Timeout,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                ReadOutcome::Timeout
+            }
             Err(e) => ReadOutcome::Error(e),
         };
 

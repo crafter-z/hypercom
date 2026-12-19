@@ -127,14 +127,22 @@ pub(crate) fn emit_status(
                 if let Some((format, encoding)) = log_config {
                     if let Err(e) = state
                         .log_manager
-                        .create_writer_with_encoding(port_id, &format, &encoding)
+                        .create_writer_with_encoding_for_generation(
+                            port_id,
+                            &format,
+                            &encoding,
+                            generation,
+                        )
                     {
                         log::warn!("Failed to create log writer for {}: {}", port_id, e);
                     }
                 }
             }
             PortStatus::Disconnected | PortStatus::Error => {
-                if let Err(e) = state.log_manager.close_writer(port_id) {
+                if let Err(e) = state
+                    .log_manager
+                    .close_writer_if_generation(port_id, generation)
+                {
                     log::warn!("Failed to close log writer for {}: {}", port_id, e);
                 }
             }
@@ -156,18 +164,66 @@ pub(crate) fn emit_status_if_current(
     status: PortStatus,
     generation: u64,
 ) {
-    let allowed = app_handle
-        .try_state::<crate::AppState>()
-        .map(|state| {
-            state
-                .serial_manager
-                .lock()
-                .map(|manager| manager.status_generation(port_id) == Some(generation))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    if allowed {
-        emit_status(app_handle, port_id, status, Some(generation));
+    let Some(state) = app_handle.try_state::<crate::AppState>() else {
+        return;
+    };
+    let is_current = || {
+        state
+            .serial_manager
+            .lock()
+            .map(|manager| manager.status_generation(port_id) == Some(generation))
+            .unwrap_or(false)
+    };
+    if !is_current() {
+        return;
+    }
+    record_status_in_hub(
+        &state.event_hub,
+        port_id,
+        status,
+        Some(generation),
+        chrono::Utc::now().timestamp_millis(),
+    );
+    match status {
+        PortStatus::Connected => {
+            let log_config = state.config_manager.lock().ok().map(|config| {
+                let cfg = config.get_config();
+                (cfg.log_format.clone(), cfg.log_encoding.clone())
+            });
+            if let Some((format, encoding)) = log_config {
+                if is_current() {
+                    if let Err(e) = state
+                        .log_manager
+                        .create_writer_with_encoding_for_generation(
+                            port_id,
+                            &format,
+                            &encoding,
+                            Some(generation),
+                        )
+                    {
+                        log::warn!("Failed to create log writer for {}: {}", port_id, e);
+                    }
+                }
+            }
+        }
+        PortStatus::Disconnected | PortStatus::Error => {
+            if let Err(e) = state
+                .log_manager
+                .close_writer_if_generation(port_id, Some(generation))
+            {
+                log::warn!("Failed to close log writer for {}: {}", port_id, e);
+            }
+        }
+    }
+    if is_current() {
+        let _ = app_handle.emit(
+            "serial:status",
+            SerialStatusEvent {
+                port_id: port_id.to_string(),
+                status: status.as_str().to_string(),
+                generation: Some(generation),
+            },
+        );
     }
 }
 

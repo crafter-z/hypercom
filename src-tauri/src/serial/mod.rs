@@ -542,6 +542,110 @@ impl SerialManager {
         ports_real::write_handle(self, port_id)
     }
 
+    /// 准备锁外串口改参：持短锁完成校验、解析和克隆 `write_port` 句柄。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_set_params(
+        &self,
+        port_id: &str,
+        expected_generation: Option<u64>,
+        baud_rate: u32,
+        data_bits: u8,
+        parity: &str,
+        stop_bits: &str,
+        handshake: &str,
+    ) -> anyhow::Result<(
+        u64,
+        ports_real::RealWriteHandle,
+        ports_real::ParsedSerialParams,
+    )> {
+        self.ensure_port_available(port_id)?;
+        if let Some(expected) = expected_generation {
+            self.check_control_generation(port_id, expected)?;
+        }
+        let parsed =
+            ports_real::parse_serial_params(baud_rate, data_bits, parity, stop_bits, handshake)?;
+        let generation = self
+            .connection_generation(port_id)
+            .ok_or_else(|| anyhow::anyhow!("Port not found: {}", port_id))?;
+        let write_port = self.get_write_handle(port_id)?;
+        Ok((generation, write_port, parsed))
+    }
+
+    pub(crate) fn apply_params_unlocked(
+        write_port: &ports_real::RealWriteHandle,
+        port_id: &str,
+        params: &ports_real::ParsedSerialParams,
+    ) -> anyhow::Result<()> {
+        let mut port = write_port
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
+        ports_real::apply_params_to_port(&mut **port, port_id, params)
+    }
+
+    pub(crate) fn commit_set_params(
+        &mut self,
+        port_id: &str,
+        generation: u64,
+        params: ports_real::ParsedSerialParams,
+    ) {
+        if self.connection_matches(port_id, generation) {
+            if let Some(last) = self.last_params.get_mut(port_id) {
+                last.baud_rate = params.baud_rate;
+                last.data_bits = params.data_bits;
+                last.parity = params.parity;
+                last.stop_bits = params.stop_bits;
+                last.handshake = params.handshake;
+            }
+        }
+    }
+
+    /// 准备锁外流控设置：持短锁校验代次并克隆 `write_port` 句柄。
+    pub(crate) fn prepare_set_flow_control(
+        &self,
+        port_id: &str,
+        expected_generation: Option<u64>,
+    ) -> anyhow::Result<(u64, ports_real::RealWriteHandle)> {
+        self.ensure_port_available(port_id)?;
+        if let Some(expected) = expected_generation {
+            if !self.connection_matches(port_id, expected) {
+                return Err(anyhow::anyhow!(
+                    "Port connection changed before applying flow control"
+                ));
+            }
+        }
+        let generation = self
+            .connection_generation(port_id)
+            .ok_or_else(|| anyhow::anyhow!("Port not found: {}", port_id))?;
+        let write_port = self.get_write_handle(port_id)?;
+        Ok((generation, write_port))
+    }
+
+    pub(crate) fn apply_flow_control_unlocked(
+        write_port: &ports_real::RealWriteHandle,
+        dtr: bool,
+        rts: bool,
+    ) -> anyhow::Result<()> {
+        let mut port = write_port
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
+        ports_real::apply_flow_control_to_port(&mut **port, dtr, rts)
+    }
+
+    pub(crate) fn commit_set_flow_control(
+        &mut self,
+        port_id: &str,
+        generation: u64,
+        dtr: bool,
+        rts: bool,
+    ) {
+        if self.connection_matches(port_id, generation) {
+            if let Some(params) = self.last_params.get_mut(port_id) {
+                params.dtr = dtr;
+                params.rts = rts;
+            }
+        }
+    }
+
     /// 修改串口参数（完整）
     pub fn set_params(
         &mut self,

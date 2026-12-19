@@ -8,18 +8,39 @@ use tokio::sync::Notify;
 pub struct SerialWorkState {
     pub(crate) tx: Arc<super::plugin_serial_tasks::TxReservations>,
     pub(crate) shutting_down: AtomicBool,
+    pub(crate) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(crate) active: AtomicUsize,
     pub(crate) drained: Notify,
+    flow_control_locks:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SerialWorkState {
     pub fn new() -> Self {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             tx: Arc::default(),
             shutting_down: AtomicBool::new(false),
+            shutdown_tx,
             active: AtomicUsize::new(0),
             drained: Notify::new(),
+            flow_control_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub(crate) fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub(crate) fn flow_control_lock(&self, port_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .flow_control_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(port_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub(crate) fn admit(self: &Arc<Self>) -> Option<SerialWorkGuard> {
@@ -39,6 +60,7 @@ impl SerialWorkState {
 
     fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.shutdown_tx.send_replace(true);
         // `notify_one` stores a permit when no waiter is registered yet; the
         // shutdown loop can then observe it after checking `active`.
         self.drained.notify_one();
@@ -687,63 +709,88 @@ pub(crate) async fn run_streamed_file_send(
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            let chunk = &buffer[..len];
-            let write_result = {
-                let manager = req
-                    .serial_manager
-                    .lock()
-                    .map_err(|e| CommandError::Lock(e.to_string()))?;
-                if !manager.connection_matches(req.port_id, generation) {
-                    return Err(CommandError::Serial(
-                        "Port connection changed during file send".into(),
-                    ));
-                }
-                if is_real_port {
-                    let write_port = manager
-                        .get_write_handle(req.port_id)
-                        .map_err(|e| CommandError::Serial(e.to_string()))?;
-                    drop(manager);
-                    let mut port = write_port
-                        .lock()
-                        .map_err(|e| CommandError::Lock(e.to_string()))?;
-                    let mut written = 0;
-                    let outcome = serial::write_with_deadline_progress(
-                        req.port_id,
-                        &mut **port,
-                        chunk,
-                        serial::WRITE_TOTAL_DEADLINE,
-                        &mut written,
-                    );
-                    sent += written;
-                    outcome
-                        .map(|_| 0)
-                        .map_err(|e| CommandError::Serial(e.to_string()))
-                } else if serial::PortKind::of(req.port_id) == serial::PortKind::Tty {
-                    let writer = manager
-                        .get_tty_write_handle(req.port_id)
-                        .map_err(|e| CommandError::Serial(e.to_string()))?;
-                    drop(manager);
-                    writer
-                        .write(chunk)
-                        .map_err(|e| CommandError::Serial(e.to_string()))
-                } else {
-                    manager
-                        .write_raw(req.port_id, chunk)
-                        .map_err(|e| CommandError::Serial(e.to_string()))
-                }
-            };
-            sent += write_result?;
-            let timestamp = chrono::Local::now()
-                .format("%Y-%m-%d %H:%M:%S%.3f")
-                .to_string();
-            let log_data = format!("[FILE] chunk {} ({} bytes)", chunk_index, chunk.len());
+            let chunk_bytes = buffer[..len].to_vec();
+            let port_id_owned = req.port_id.to_owned();
+            let serial_manager = Arc::clone(req.serial_manager);
+            let log_manager = Arc::clone(req.log_manager);
+            let log_data = format!("[FILE] chunk {} ({} bytes)", chunk_index, chunk_bytes.len());
             chunk_index += 1;
-            if let Err(e) =
-                req.log_manager
-                    .write(req.port_id, &timestamp, "TX", log_data.as_bytes())
-            {
-                log::warn!("Failed to write file-send log for {}: {}", req.port_id, e);
-            }
+            let (written_delta, write_result) = tokio::task::spawn_blocking(move || {
+                let mut delta = 0usize;
+                let res = {
+                    let manager = match serial_manager.lock() {
+                        Ok(m) => m,
+                        Err(e) => return (0, Err(CommandError::Lock(e.to_string()))),
+                    };
+                    if !manager.connection_matches(&port_id_owned, generation) {
+                        return (
+                            0,
+                            Err(CommandError::Serial(
+                                "Port connection changed during file send".into(),
+                            )),
+                        );
+                    }
+                    if is_real_port {
+                        let write_port = match manager.get_write_handle(&port_id_owned) {
+                            Ok(h) => h,
+                            Err(e) => return (0, Err(CommandError::Serial(e.to_string()))),
+                        };
+                        drop(manager);
+                        let mut port = match write_port.lock() {
+                            Ok(p) => p,
+                            Err(e) => return (0, Err(CommandError::Lock(e.to_string()))),
+                        };
+                        serial::write_with_deadline_progress(
+                            &port_id_owned,
+                            &mut **port,
+                            &chunk_bytes,
+                            serial::WRITE_TOTAL_DEADLINE,
+                            &mut delta,
+                        )
+                        .map_err(|e| CommandError::Serial(e.to_string()))
+                    } else if serial::PortKind::of(&port_id_owned) == serial::PortKind::Tty {
+                        let writer = match manager.get_tty_write_handle(&port_id_owned) {
+                            Ok(h) => h,
+                            Err(e) => return (0, Err(CommandError::Serial(e.to_string()))),
+                        };
+                        drop(manager);
+                        match writer.write(&chunk_bytes) {
+                            Ok(n) => {
+                                delta = n;
+                                Ok(())
+                            }
+                            Err(e) => Err(CommandError::Serial(e.to_string())),
+                        }
+                    } else {
+                        match manager.write_raw(&port_id_owned, &chunk_bytes) {
+                            Ok(n) => {
+                                delta = n;
+                                Ok(())
+                            }
+                            Err(e) => Err(CommandError::Serial(e.to_string())),
+                        }
+                    }
+                };
+                if res.is_ok() {
+                    let timestamp = chrono::Local::now()
+                        .format("%Y-%m-%d %H:%M:%S%.3f")
+                        .to_string();
+                    if let Err(e) =
+                        log_manager.write(&port_id_owned, &timestamp, "TX", log_data.as_bytes())
+                    {
+                        log::warn!(
+                            "Failed to write file-send log for {}: {}",
+                            port_id_owned,
+                            e
+                        );
+                    }
+                }
+                (delta, res)
+            })
+            .await
+            .map_err(|e| CommandError::Other(format!("File send write task panicked: {e}")))?;
+            sent += written_delta;
+            write_result?;
             if let Some(cb) = req.on_progress.as_ref() {
                 cb(sent, total, generation);
             }
@@ -869,29 +916,34 @@ pub async fn set_serial_params(
             let tx_reservation = state.serial_work.tx.legacy(&args.port_id)?;
             tokio::task::spawn_blocking(move || {
                 let _tx_reservation = tx_reservation;
-                let mut manager = serial_manager
-                    .lock()
-                    .map_err(|e| CommandError::Lock(e.to_string()))?;
-                if let Some(expected) = args.expected_generation {
-                    if !manager.connection_matches(&args.port_id, expected) {
-                        return Err(CommandError::Serial(
-                            "Port connection changed before applying parameters".into(),
-                        ));
-                    }
-                }
-                manager
-                    .set_params(
-                        &args.port_id,
-                        args.baud_rate,
-                        args.data_bits,
-                        &args.parity,
-                        &args.stop_bits,
-                        &args.handshake,
-                    )
+                let (generation, write_port, parsed) = {
+                    let manager = serial_manager
+                        .lock()
+                        .map_err(|e| CommandError::Lock(e.to_string()))?;
+                    manager
+                        .prepare_set_params(
+                            &args.port_id,
+                            args.expected_generation,
+                            args.baud_rate,
+                            args.data_bits,
+                            &args.parity,
+                            &args.stop_bits,
+                            &args.handshake,
+                        )
+                        .map_err(|e| {
+                            log::warn!("Failed to set params for {}: {}", args.port_id, e);
+                            CommandError::Serial(e.to_string())
+                        })?
+                };
+                serial::SerialManager::apply_params_unlocked(&write_port, &args.port_id, &parsed)
                     .map_err(|e| {
                         log::warn!("Failed to set params for {}: {}", args.port_id, e);
                         CommandError::Serial(e.to_string())
-                    })
+                    })?;
+                if let Ok(mut manager) = serial_manager.lock() {
+                    manager.commit_set_params(&args.port_id, generation, parsed);
+                }
+                Ok(())
             })
             .await
             .map_err(|e| CommandError::Other(format!("Set params task panicked: {e}")))?
@@ -990,6 +1042,7 @@ async fn apply_flow_control(
     dtr: bool,
     rts: bool,
     expected_generation: Option<u64>,
+    transient: bool,
 ) -> Result<(), CommandError> {
     match hypercom_protocol::PortRef::parse(port_id)
         .map_err(|err| CommandError::Serial(err.to_string()))?
@@ -1009,15 +1062,29 @@ async fn apply_flow_control(
             let tx_reservation = state.serial_work.tx.legacy(&port_id)?;
             tokio::task::spawn_blocking(move || {
                 let _tx_reservation = tx_reservation;
-                let mut manager = serial_manager
-                    .lock()
-                    .map_err(|e| CommandError::Lock(e.to_string()))?;
-                manager
-                    .set_flow_control(&port_id, dtr, rts, expected_generation)
-                    .map_err(|e| {
+                let (generation, write_port) = {
+                    let manager = serial_manager
+                        .lock()
+                        .map_err(|e| CommandError::Lock(e.to_string()))?;
+                    manager
+                        .prepare_set_flow_control(&port_id, expected_generation)
+                        .map_err(|e| {
+                            log::warn!("Failed to set flow control for {}: {}", port_id, e);
+                            CommandError::Serial(e.to_string())
+                        })?
+                };
+                serial::SerialManager::apply_flow_control_unlocked(&write_port, dtr, rts).map_err(
+                    |e| {
                         log::warn!("Failed to set flow control for {}: {}", port_id, e);
                         CommandError::Serial(e.to_string())
-                    })
+                    },
+                )?;
+                if !transient {
+                    if let Ok(mut manager) = serial_manager.lock() {
+                        manager.commit_set_flow_control(&port_id, generation, dtr, rts);
+                    }
+                }
+                Ok(())
             })
             .await
             .map_err(|e| CommandError::Other(format!("Set flow control task panicked: {e}")))?
@@ -1034,7 +1101,9 @@ pub async fn set_flow_control(
     expected_generation: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
-    apply_flow_control(&state, &port_id, dtr, rts, expected_generation).await
+    let port_lock = state.serial_work.flow_control_lock(&port_id);
+    let _guard = port_lock.lock().await;
+    apply_flow_control(&state, &port_id, dtr, rts, expected_generation, false).await
 }
 
 /// 脉冲触发 DTR 或 RTS 信号线并恢复基态。
@@ -1054,9 +1123,65 @@ pub async fn pulse_flow_control(
         .serial_work
         .admit()
         .ok_or_else(|| CommandError::Serial("Serial work is shutting down".into()))?;
-    apply_flow_control(&state, &port_id, pulse_dtr, pulse_rts, expected_generation).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
-    apply_flow_control(&state, &port_id, base_dtr, base_rts, expected_generation).await
+    let port_lock = state.serial_work.flow_control_lock(&port_id);
+    let _guard = port_lock.lock().await;
+    let initial_gen = match hypercom_protocol::PortRef::parse(&port_id)
+        .map_err(|err| CommandError::Serial(err.to_string()))?
+    {
+        hypercom_protocol::PortRef::Remote { .. } => expected_generation,
+        hypercom_protocol::PortRef::Local(local_id) => {
+            let mgr = state
+                .serial_manager
+                .lock()
+                .map_err(|e| CommandError::Lock(e.to_string()))?;
+            let current = mgr.connection_generation(local_id);
+            expected_generation.or(current)
+        }
+    };
+    // Pulse edges must never mutate last_params: if a USB-CDC device resets mid-pulse,
+    // reconnect must keep the baseline pin state rather than holding RESET/BOOT asserted.
+    apply_flow_control(&state, &port_id, pulse_dtr, pulse_rts, initial_gen, true).await?;
+
+    let mut shutdown_rx = state.serial_work.shutdown_rx();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+    let is_local = matches!(
+        hypercom_protocol::PortRef::parse(&port_id),
+        Ok(hypercom_protocol::PortRef::Local(_))
+    );
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(std::time::Duration::from_millis(50));
+        if *shutdown_rx.borrow() {
+            return Err(CommandError::Serial("Serial work is shutting down".into()));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(step) => {
+                if is_local {
+                    if let Some(gen) = initial_gen {
+                        let still_live = state
+                            .serial_manager
+                            .lock()
+                            .map(|m| m.connection_matches(&port_id, gen))
+                            .unwrap_or(false);
+                        if !still_live {
+                            return Err(CommandError::Serial(
+                                "Port connection changed during flow control pulse".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return Err(CommandError::Serial("Serial work is shutting down".into()));
+                }
+            }
+        }
+    }
+    apply_flow_control(&state, &port_id, base_dtr, base_rts, initial_gen, true).await
 }
 
 /// 向指定串口时间线插入旁注事件。
@@ -1320,8 +1445,13 @@ pub async fn run_port_tool(
     }
     .await;
 
-    // Preserve the existing immediate native recovery path, including spawn failure.
-    let result = finish_port_tool(outcome, loan.finish().map(|_| ()));
+    // Preserve the existing immediate native recovery path, including spawn failure,
+    // without blocking the Tokio async worker thread on port reopen/log creation.
+    let recovery = tokio::task::spawn_blocking(move || loan.finish().map(|_| ()))
+        .await
+        .map_err(|e| anyhow::anyhow!("tool finish task panicked: {e}"))
+        .and_then(|res| res);
+    let result = finish_port_tool(outcome, recovery);
     let code = result.as_ref().copied().unwrap_or(-1);
     let _ = app.emit(
         "tool:exit",
@@ -1344,8 +1474,20 @@ fn kill_tool_process_tree(pid: u32) -> std::io::Result<bool> {
     }
     #[cfg(unix)]
     {
-        let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
-        Ok(result == 0)
+        let pgid = -(pid as libc::pid_t);
+        let result = unsafe { libc::kill(pgid, libc::SIGTERM) };
+        if result != 0 {
+            return Ok(false);
+        }
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let alive = unsafe { libc::kill(pgid, 0) } == 0;
+            if !alive {
+                return Ok(true);
+            }
+        }
+        let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
+        Ok(true)
     }
     #[cfg(not(any(windows, unix)))]
     {

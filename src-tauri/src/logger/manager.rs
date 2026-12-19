@@ -109,6 +109,8 @@ pub struct LogManager {
     settings: RwLock<Arc<LogSettings>>,
     /// 活跃 writer，按端口索引；每端口一把独立的锁
     writers: Mutex<HashMap<String, Arc<Mutex<PortLogWriter>>>>,
+    /// 活跃 writer 绑定的串口连接代次（防止旧读线程退出误关新会话日志）。
+    writer_generations: Mutex<HashMap<String, u64>>,
     /// 有界会话登记表 `path → port_id`：最多 MAX_SESSION_PATHS 条，优先保留活跃文件。
     /// 创建 / 分片 / 换目录 / 关闭时登记；旧历史被淘汰后回退既有文件名解析。
     /// 列举日志文件完全不需要碰 writer 锁，也不随分片次数无限保留元数据。
@@ -135,6 +137,7 @@ impl LogManager {
             operations: RwLock::new(()),
             settings: RwLock::new(Arc::new(settings)),
             writers: Mutex::new(HashMap::new()),
+            writer_generations: Mutex::new(HashMap::new()),
             session_paths: Mutex::new(SessionPaths::default()),
             last_flush: Mutex::new(Instant::now()),
         }
@@ -367,7 +370,18 @@ impl LogManager {
         format: &str,
         encoding: &str,
     ) -> anyhow::Result<()> {
-        self.create_writer_inner(port_id, format, encoding, false)
+        self.create_writer_inner(port_id, format, encoding, false, None)
+    }
+
+    /// 为指定连接代次创建日志写入器，供状态事件与过期退出线程做代次匹配关闭。
+    pub fn create_writer_with_encoding_for_generation(
+        &self,
+        port_id: &str,
+        format: &str,
+        encoding: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.create_writer_inner(port_id, format, encoding, false, generation)
     }
 
     fn create_writer_inner(
@@ -376,6 +390,7 @@ impl LogManager {
         format: &str,
         encoding: &str,
         force_new_file: bool,
+        generation: Option<u64>,
     ) -> anyhow::Result<()> {
         let _operation = write_lock(&self.operations);
         let settings = self.settings();
@@ -397,6 +412,14 @@ impl LogManager {
         )?;
         let path = writer.file_path().to_path_buf();
         lock_mutex(&self.writers).insert(port_id.to_string(), Arc::new(Mutex::new(writer)));
+        {
+            let mut gens = lock_mutex(&self.writer_generations);
+            if let Some(gen) = generation {
+                gens.insert(port_id.to_string(), gen);
+            } else {
+                gens.remove(port_id);
+            }
+        }
         self.register_path(path.clone(), port_id, true);
         if let Some((old_path, old_size)) = old_path_and_size {
             // Append mode may reopen the same empty file; it is still owned by the new writer.
@@ -575,9 +598,27 @@ impl LogManager {
         self.close_writer_locked(port_id)
     }
 
+    /// 仅当当前活跃 writer 未绑定更晚的连接代次时才关闭，防止旧读线程 TOCTOU 误关新日志。
+    pub fn close_writer_if_generation(
+        &self,
+        port_id: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let _operation = write_lock(&self.operations);
+        if let Some(expected_gen) = generation {
+            if let Some(&active_gen) = lock_mutex(&self.writer_generations).get(port_id) {
+                if active_gen != expected_gen {
+                    return Ok(());
+                }
+            }
+        }
+        self.close_writer_locked(port_id)
+    }
+
     fn close_writer_locked(&self, port_id: &str) -> anyhow::Result<()> {
         let mut writers = lock_mutex(&self.writers);
         let Some(handle) = writers.get(port_id).cloned() else {
+            lock_mutex(&self.writer_generations).remove(port_id);
             return Ok(());
         };
         let mut writer = lock_mutex(&handle);
@@ -591,6 +632,7 @@ impl LogManager {
         drop(writer);
         // Keep the map lock until removal so no write/replacement can observe a closed handle.
         writers.remove(port_id);
+        lock_mutex(&self.writer_generations).remove(port_id);
         drop(writers);
         self.retire_path(path, port_id, written);
         Ok(())

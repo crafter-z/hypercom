@@ -296,8 +296,15 @@ pub(crate) fn spawn_bash(
                         }
                     }
                 }
-                // 超时是正常现象（pty 无数据可读），继续等待；其它错误退出。
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                // 超时和 POSIX 信号中断（EINTR）均是正常现象，继续等待；其它错误退出。
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
                 Err(e) => {
                     log::warn!("TTY sim read error on {}: {}", port_id, e);
                     break;

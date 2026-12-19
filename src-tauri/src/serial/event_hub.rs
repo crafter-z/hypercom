@@ -391,7 +391,35 @@ impl SerialEventHub {
         wait_ms: u64,
         limit: usize,
     ) -> HubEventPage {
+        struct WaiterCleanup<'a> {
+            hub: &'a SerialEventHub,
+            port_id: &'a str,
+            notify: Option<Arc<Notify>>,
+        }
+        impl Drop for WaiterCleanup<'_> {
+            fn drop(&mut self) {
+                let Some(notify) = self.notify.take() else {
+                    return;
+                };
+                let mut guard = self.hub.ports.lock().unwrap_or_else(|e| e.into_inner());
+                let should_remove = guard.get(self.port_id).is_some_and(|buffer| {
+                    buffer.events.is_empty()
+                        && Arc::ptr_eq(&buffer.notify, &notify)
+                        && Arc::strong_count(&buffer.notify) == 2
+                });
+                if should_remove {
+                    guard.remove(self.port_id);
+                }
+            }
+        }
+
         let notify = self.port_notify(port_id);
+        let cleanup = WaiterCleanup {
+            hub: self,
+            port_id,
+            notify: Some(notify),
+        };
+        let notify = cleanup.notify.as_ref().expect("notify initialized above");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
             let notified = notify.notified();
