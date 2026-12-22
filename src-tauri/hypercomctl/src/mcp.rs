@@ -269,13 +269,12 @@ impl Drop for LoanProcessTreeGuard {
     }
 }
 
+type BoundedPipeCapture = std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>;
+
 fn spawn_bounded_pipe_reader<R>(
     mut pipe: R,
     max_bytes: usize,
-) -> (
-    std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
-    tokio::task::JoinHandle<()>,
-)
+) -> (BoundedPipeCapture, tokio::task::JoinHandle<()>)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -307,7 +306,7 @@ where
 }
 
 async fn drain_pipe_reader(
-    captured: std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+    captured: BoundedPipeCapture,
     handle: tokio::task::JoinHandle<()>,
 ) -> (Vec<u8>, bool) {
     let abort_handle = handle.abort_handle();
@@ -1113,7 +1112,6 @@ async fn invoke_plugin_tool_mcp(state: &mut McpState, args: Value) -> Value {
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 const MAX_ACCUMULATED_JOB_EVENTS: usize = 2_000;
 
 fn append_job_events_bounded(
@@ -1127,6 +1125,7 @@ fn append_job_events_bounded(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn invoke_and_optionally_wait_plugin_tool(
     state: &mut McpState,
     target: Option<String>,
